@@ -31,6 +31,7 @@ struct AccountEditorSheet: View {
     @State private var urlString: String
     @State private var colorHex: String
     @State private var isMuted: Bool
+    @State private var searchQuery: String = ""
     @State private var validationError: String?
 
     init(
@@ -58,60 +59,123 @@ struct AccountEditorSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(mode.title)
-                .font(.title3.weight(.semibold))
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                ChannelLogoView(
+                    template: template,
+                    url: AccountURLValidator.normalizedURL(from: urlString),
+                    colorHex: colorHex,
+                    size: 32,
+                    debounceFaviconFetch: true
+                )
+                Text(mode.title)
+                    .font(.title3.weight(.semibold))
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("Channel")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    TextField("Search channels...", text: $searchQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 210)
+                }
+
+                ScrollView {
+                    if ChannelCategory.allCases.allSatisfy({ filteredTemplates(in: $0).isEmpty }) {
+                        ContentUnavailableView(
+                            "No Matching Channels",
+                            systemImage: "magnifyingglass",
+                            description: Text("Try a different name or select Custom Website.")
+                        )
+                        .frame(maxWidth: .infinity, minHeight: 200)
+                    } else {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(ChannelCategory.allCases) { category in
+                                let items = filteredTemplates(in: category)
+                                if !items.isEmpty {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text(category.displayName)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+
+                                        LazyVGrid(
+                                            columns: [
+                                                GridItem(.adaptive(minimum: 126), spacing: 8)
+                                            ],
+                                            spacing: 8
+                                        ) {
+                                            ForEach(items) { item in
+                                                Button {
+                                                    selectTemplate(item)
+                                                } label: {
+                                                    HStack(spacing: 8) {
+                                                        ChannelLogoView(
+                                                            template: item,
+                                                            url: item.defaultURL,
+                                                            colorHex: item.defaultColorHex,
+                                                            size: 22
+                                                        )
+                                                        Text(item.displayName)
+                                                            .font(.system(size: 12, weight: template == item ? .semibold : .regular))
+                                                            .lineLimit(1)
+                                                        Spacer(minLength: 0)
+                                                    }
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 6)
+                                                    .background(
+                                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                            .fill(template == item ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08))
+                                                    )
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                            .strokeBorder(template == item ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                                                    )
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(8)
+                    }
+                }
+                .frame(height: 220)
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
 
             Form {
-                Picker("Channel", selection: $template) {
-                    ForEach(ChannelTemplate.allCases) { item in
-                        Label(item.displayName, systemImage: item.symbolName)
-                            .tag(item)
-                    }
-                }
-                .onChange(of: template) { oldValue, newValue in
-                    if case .add = mode {
-                        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmedName.isEmpty || trimmedName == oldValue.displayName {
-                            name = newValue == .custom ? "" : newValue.displayName
-                        }
-                        let trimmedURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmedURL.isEmpty || trimmedURL == "https://" || trimmedURL == oldValue.defaultURL.absoluteString {
-                            urlString = newValue == .custom ? "https://" : newValue.defaultURL.absoluteString
-                        }
-                        if colorHex.caseInsensitiveCompare(oldValue.defaultColorHex) == .orderedSame {
-                            colorHex = newValue.defaultColorHex
-                        }
-                    }
-                }
-
                 TextField("Account Name", text: $name)
 
                 TextField("URL", text: $urlString)
-                    .textFieldStyle(.roundedBorder)
                     .onChange(of: urlString) { _, _ in
                         validationError = nil
                     }
 
-                LabeledContent("Badge Color") {
-                    HStack(spacing: 8) {
-                        ForEach(AccountColorPalette.presets, id: \.hex) { preset in
-                            Button {
-                                colorHex = preset.hex
-                            } label: {
-                                Circle()
-                                    .fill(Color(hex: preset.hex))
-                                    .frame(width: 20, height: 20)
-                                    .overlay {
-                                        if colorHex.caseInsensitiveCompare(preset.hex) == .orderedSame {
-                                            Circle()
-                                                .strokeBorder(.white, lineWidth: 2)
-                                                .padding(1)
+                if template == .custom {
+                    LabeledContent("Fallback Badge Color") {
+                        HStack(spacing: 8) {
+                            ForEach(AccountColorPalette.presets, id: \.hex) { preset in
+                                Button {
+                                    colorHex = preset.hex
+                                } label: {
+                                    Circle()
+                                        .fill(Color(hex: preset.hex))
+                                        .frame(width: 20, height: 20)
+                                        .overlay {
+                                            if colorHex.caseInsensitiveCompare(preset.hex) == .orderedSame {
+                                                Circle()
+                                                    .strokeBorder(.white, lineWidth: 2)
+                                                    .padding(1)
+                                            }
                                         }
-                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .help(preset.name)
                             }
-                            .buttonStyle(.plain)
-                            .help(preset.name)
                         }
                     }
                 }
@@ -119,6 +183,7 @@ struct AccountEditorSheet: View {
                 Toggle("Mute desktop notifications", isOn: $isMuted)
             }
             .formStyle(.grouped)
+            .scrollDisabled(true)
 
             if let validationError {
                 Text(validationError)
@@ -144,7 +209,33 @@ struct AccountEditorSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 470)
+        .frame(width: 560)
+    }
+
+    private func filteredTemplates(in category: ChannelCategory) -> [ChannelTemplate] {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let templates = ChannelTemplate.templates(in: category)
+        guard !query.isEmpty else { return templates }
+        return templates.filter {
+            $0.displayName.lowercased().contains(query)
+                || $0.defaultURL.absoluteString.lowercased().contains(query)
+        }
+    }
+
+    private func selectTemplate(_ newValue: ChannelTemplate) {
+        let oldValue = template
+        template = newValue
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedName.isEmpty || trimmedName == oldValue.displayName {
+            name = newValue == .custom ? "" : newValue.displayName
+        }
+        let trimmedURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedURL.isEmpty || trimmedURL == "https://" || trimmedURL == oldValue.defaultURL.absoluteString {
+            urlString = newValue == .custom ? "https://" : newValue.defaultURL.absoluteString
+        }
+        if colorHex.caseInsensitiveCompare(oldValue.defaultColorHex) == .orderedSame {
+            colorHex = newValue.defaultColorHex
+        }
     }
 
     private func submit() {

@@ -1,12 +1,50 @@
 import Foundation
 
-/// Built-in chat and sales channel presets for GV MultiChat (strictly chat/sales channels; no AI providers).
+/// Logical grouping for built-in channels in the Add/Edit Chat Account picker.
+public enum ChannelCategory: String, CaseIterable, Sendable, Identifiable {
+    case messagingAndWork
+    case socialAndSeller
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .messagingAndWork: return "Messaging & Work"
+        case .socialAndSeller: return "Popular Socials & Seller Hubs"
+        case .custom: return "Custom"
+        }
+    }
+}
+
+/// Built-in chat, social, and seller channel presets for GV MultiChat (strictly non-AI channels).
 public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiable {
+    // Messaging & Work
     case zalo
     case zaloOA
     case messenger
     case lark
     case pancake
+    case telegram
+    case whatsapp
+    case discord
+    case slack
+    case teams
+    case gmail
+
+    // Popular Socials & Seller Hubs
+    case facebook
+    case instagram
+    case tiktok
+    case tiktokShop
+    case threads
+    case x
+    case youtube
+    case metaBusiness
+    case shopeeSeller
+    case lazadaSeller
+
+    // Custom
     case custom
 
     public var id: String { rawValue }
@@ -20,6 +58,23 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         .pancake
     ]
 
+    public static func templates(in category: ChannelCategory) -> [ChannelTemplate] {
+        allCases.filter { $0.category == category }
+    }
+
+    public var category: ChannelCategory {
+        switch self {
+        case .zalo, .zaloOA, .messenger, .lark, .pancake,
+             .telegram, .whatsapp, .discord, .slack, .teams, .gmail:
+            return .messagingAndWork
+        case .facebook, .instagram, .tiktok, .tiktokShop, .threads,
+             .x, .youtube, .metaBusiness, .shopeeSeller, .lazadaSeller:
+            return .socialAndSeller
+        case .custom:
+            return .custom
+        }
+    }
+
     public var displayName: String {
         switch self {
         case .zalo: return "Zalo"
@@ -27,7 +82,23 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .messenger: return "Messenger"
         case .lark: return "Lark"
         case .pancake: return "Pancake"
-        case .custom: return "Custom Channel"
+        case .telegram: return "Telegram"
+        case .whatsapp: return "WhatsApp"
+        case .discord: return "Discord"
+        case .slack: return "Slack"
+        case .teams: return "Microsoft Teams"
+        case .gmail: return "Gmail"
+        case .facebook: return "Facebook"
+        case .instagram: return "Instagram"
+        case .tiktok: return "TikTok"
+        case .tiktokShop: return "TikTok Shop"
+        case .threads: return "Threads"
+        case .x: return "X"
+        case .youtube: return "YouTube"
+        case .metaBusiness: return "Meta Business"
+        case .shopeeSeller: return "Shopee Seller"
+        case .lazadaSeller: return "Lazada Seller"
+        case .custom: return "Custom Website"
         }
     }
 
@@ -38,6 +109,22 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .messenger: return URL(string: "https://www.messenger.com")!
         case .lark: return URL(string: "https://hjpfp47tqaja.jp.larksuite.com/next/messenger")!
         case .pancake: return URL(string: "https://pancake.vn")!
+        case .telegram: return URL(string: "https://web.telegram.org")!
+        case .whatsapp: return URL(string: "https://web.whatsapp.com")!
+        case .discord: return URL(string: "https://discord.com/app")!
+        case .slack: return URL(string: "https://app.slack.com")!
+        case .teams: return URL(string: "https://teams.microsoft.com")!
+        case .gmail: return URL(string: "https://mail.google.com")!
+        case .facebook: return URL(string: "https://www.facebook.com")!
+        case .instagram: return URL(string: "https://www.instagram.com")!
+        case .tiktok: return URL(string: "https://www.tiktok.com")!
+        case .tiktokShop: return URL(string: "https://seller-vn.tiktok.com")!
+        case .threads: return URL(string: "https://www.threads.net")!
+        case .x: return URL(string: "https://x.com")!
+        case .youtube: return URL(string: "https://www.youtube.com")!
+        case .metaBusiness: return URL(string: "https://business.facebook.com")!
+        case .shopeeSeller: return URL(string: "https://banhang.shopee.vn")!
+        case .lazadaSeller: return URL(string: "https://sellercenter.lazada.vn")!
         case .custom: return URL(string: "https://example.com")!
         }
     }
@@ -49,6 +136,22 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .messenger: return "#0084FF"
         case .lark: return "#1456F0"
         case .pancake: return "#FF6B2C"
+        case .telegram: return "#229ED9"
+        case .whatsapp: return "#25D366"
+        case .discord: return "#5865F2"
+        case .slack: return "#4A154B"
+        case .teams: return "#6264A7"
+        case .gmail: return "#EA4335"
+        case .facebook: return "#1877F2"
+        case .instagram: return "#E4405F"
+        case .tiktok: return "#0F0F0F"
+        case .tiktokShop: return "#FE2C55"
+        case .threads: return "#101010"
+        case .x: return "#0F1419"
+        case .youtube: return "#FF0000"
+        case .metaBusiness: return "#0081FB"
+        case .shopeeSeller: return "#EE4D2D"
+        case .lazadaSeller: return "#0F146D"
         case .custom: return "#5E5CE6"
         }
     }
@@ -60,19 +163,42 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .messenger: return "MS"
         case .lark: return "LK"
         case .pancake: return "PK"
-        case .custom: return "CH"
+        case .telegram: return "TG"
+        case .whatsapp: return "WA"
+        case .discord: return "DC"
+        case .slack: return "SL"
+        case .teams: return "TM"
+        case .gmail: return "GM"
+        case .facebook: return "FB"
+        case .instagram: return "IG"
+        case .tiktok: return "TT"
+        case .tiktokShop: return "TS"
+        case .threads: return "TH"
+        case .x: return "X"
+        case .youtube: return "YT"
+        case .metaBusiness: return "MB"
+        case .shopeeSeller: return "SP"
+        case .lazadaSeller: return "LZ"
+        case .custom: return "WB"
         }
     }
 
     public var symbolName: String {
         switch self {
-        case .zalo: return "message.fill"
-        case .zaloOA: return "building.2.crop.circle.fill"
-        case .messenger: return "bubble.left.and.bubble.right.fill"
-        case .lark: return "paperplane.fill"
-        case .pancake: return "bag.fill"
+        case .zalo, .messenger, .telegram, .whatsapp, .discord: return "message.fill"
+        case .zaloOA, .metaBusiness: return "building.2.crop.circle.fill"
+        case .lark, .slack, .teams: return "paperplane.fill"
+        case .pancake, .tiktokShop, .shopeeSeller, .lazadaSeller: return "bag.fill"
+        case .gmail: return "envelope.fill"
+        case .facebook, .instagram, .threads, .x: return "at"
+        case .tiktok, .youtube: return "play.rectangle.fill"
         case .custom: return "globe"
         }
+    }
+
+    /// Bundled PNG filename (without extension) under `Resources/ChannelIcons/`.
+    public var iconResourceName: String? {
+        self == .custom ? nil : rawValue
     }
 
     /// Host suffixes considered part of this channel's native web application family.
@@ -83,13 +209,79 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .zaloOA:
             return ["oa.zalo.me", "zalo.me", "zaloapp.com"]
         case .messenger:
-            return ["messenger.com"]
+            return ["messenger.com", "facebook.com", "fb.com"]
         case .lark:
             return ["larksuite.com", "feishu.cn"]
         case .pancake:
             return ["pancake.vn", "pages.fm"]
+        case .telegram:
+            return ["telegram.org", "t.me"]
+        case .whatsapp:
+            return ["whatsapp.com", "whatsapp.net"]
+        case .discord:
+            return ["discord.com", "discordapp.com", "discord.gg"]
+        case .slack:
+            return ["slack.com", "slack-edge.com"]
+        case .teams:
+            return ["teams.microsoft.com", "teams.live.com", "cloud.microsoft", "microsoft.com", "live.com", "office.com", "microsoftonline.com"]
+        case .gmail:
+            return ["mail.google.com", "accounts.google.com"]
+        case .facebook:
+            return ["facebook.com", "fb.com", "messenger.com"]
+        case .instagram:
+            return ["instagram.com", "facebook.com", "fb.com"]
+        case .tiktok:
+            return ["tiktok.com", "tiktokcdn.com", "tiktokv.com"]
+        case .tiktokShop:
+            return ["tiktok.com", "tiktokglobalshop.com", "tiktokshop.com"]
+        case .threads:
+            return ["threads.net", "threads.com", "instagram.com"]
+        case .x:
+            return ["x.com", "twitter.com", "t.co"]
+        case .youtube:
+            return ["youtube.com", "youtu.be", "accounts.google.com"]
+        case .metaBusiness:
+            return ["business.facebook.com", "facebook.com", "fb.com", "instagram.com"]
+        case .shopeeSeller:
+            return ["banhang.shopee.vn", "shopee.vn", "shopee.com"]
+        case .lazadaSeller:
+            return ["sellercenter.lazada.vn", "lazada.vn", "lazada.com"]
         case .custom:
             return []
         }
+    }
+}
+
+/// Resolves bundled PNG brand icons for built-in channels across `.app` bundles and SwiftPM tests.
+public enum ChannelIconCatalog {
+    public static func iconURL(for template: ChannelTemplate) -> URL? {
+        guard let name = template.iconResourceName else { return nil }
+
+        if let appIconURL = Bundle.main.url(
+            forResource: name,
+            withExtension: "png",
+            subdirectory: "ChannelIcons"
+        ) {
+            return appIconURL
+        }
+
+        if let coreBundleURL = Bundle.main.url(
+            forResource: "GVMultiChat_GVMultiChatCore",
+            withExtension: "bundle"
+        ),
+           let coreBundle = Bundle(url: coreBundleURL),
+           let bundledIconURL = coreBundle.url(
+               forResource: name,
+               withExtension: "png",
+               subdirectory: "ChannelIcons"
+           ) {
+            return bundledIconURL
+        }
+
+        return Bundle.module.url(
+            forResource: name,
+            withExtension: "png",
+            subdirectory: "ChannelIcons"
+        )
     }
 }

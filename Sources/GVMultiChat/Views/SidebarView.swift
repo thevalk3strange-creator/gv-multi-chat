@@ -62,13 +62,13 @@ struct SidebarView: View {
                 .help("Add chat or sales account (Cmd+N)")
 
                 if viewModel.totalUnreadCount > 0 {
-                    Text("\(viewModel.totalUnreadCount)")
+                    Text(UnreadTitleParser.formatBadgeText(viewModel.totalUnreadCount))
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Capsule().fill(.red))
-                        .help("Total unread messages")
+                        .help("Total unread messages: \(viewModel.totalUnreadCount)")
                 }
             }
             .padding(.horizontal, 12)
@@ -87,15 +87,12 @@ private struct AccountRowView: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(hex: account.colorHex).gradient)
-                    .frame(width: 28, height: 28)
-
-                Text(account.template.shortBadgeText)
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white)
-            }
+            ChannelLogoView(
+                template: account.template,
+                url: account.url,
+                colorHex: account.colorHex,
+                size: 28
+            )
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
@@ -119,7 +116,7 @@ private struct AccountRowView: View {
             Spacer(minLength: 4)
 
             if unreadCount > 0 {
-                Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
+                Text(UnreadTitleParser.formatBadgeText(unreadCount))
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 6)

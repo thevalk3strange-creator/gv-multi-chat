@@ -29,6 +29,11 @@ public enum UnreadTitleParser {
         return max(parseCount(from: title), clampedDom)
     }
 
+    public static func formatBadgeText(_ count: Int) -> String {
+        let clamped = max(0, count)
+        return clamped > 99 ? "99+" : "\(clamped)"
+    }
+
     private static func matchInteger(
         regex: NSRegularExpression,
         in text: String,

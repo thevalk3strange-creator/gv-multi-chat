@@ -22,6 +22,7 @@ public enum NavigationPolicyRouter {
         "accounts.google.com",
         "appleid.apple.com",
         "login.microsoftonline.com",
+        "login.live.com",
         "id.zalo.me",
         "oauth.zaloapp.com",
         "login.facebook.com",
@@ -30,7 +31,12 @@ public enum NavigationPolicyRouter {
         "accounts.larksuite.com",
         "passport.feishu.cn",
         "id.pancake.vn",
-        "auth.pancake.vn"
+        "auth.pancake.vn",
+        "oauth.telegram.org",
+        "auth.tiktok.com",
+        "accounts.shopee.vn",
+        "id.shopee.vn",
+        "auth.lazada.vn"
     ]
 
     private static let safeEmbeddedSchemes: Set<String> = [
@@ -132,7 +138,7 @@ public enum NavigationPolicyRouter {
         // Facebook OAuth & login paths used by Messenger / Pancake
         if host == "www.facebook.com" || host == "facebook.com" {
             let path = url.path.lowercased()
-            if path.hasPrefix("/login") || path.contains("/dialog/oauth") || path.hasPrefix("/v") && path.contains("/dialog/oauth") {
+            if path.hasPrefix("/login") || path.contains("/dialog/oauth") {
                 return true
             }
         }

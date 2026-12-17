@@ -119,8 +119,14 @@ final class PopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationDelegate {
         }
         let route = NavigationPolicyRouter.route(url: url, for: account, isNewWindow: true)
         switch route {
-        case .openExternalBrowser, .openPopup, .allowInApp:
-            if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" || scheme == "sms" || scheme == "facetime" || scheme == "facetime-audio" {
+        case .openPopup, .allowInApp:
+            if url.absoluteString.lowercased() != "about:blank" {
+                // Keep nested OAuth / auth flows inside the controlled popup sheet and isolated data store.
+                webView.load(navigationAction.request)
+            }
+        case .openExternalBrowser:
+            if let scheme = url.scheme?.lowercased(),
+               ["http", "https", "mailto", "tel", "sms", "facetime", "facetime-audio"].contains(scheme) {
                 NSWorkspace.shared.open(url)
             }
         case .block:
@@ -436,7 +442,6 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         switch route {
         case .openPopup, .allowInApp:
             let popupWebView = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 680), configuration: configuration)
-            popupWebView.customUserAgent = DesktopUserAgent.safariMacOS
             onOpenPopup(account.id, popupWebView)
             return popupWebView
         case .openExternalBrowser:
@@ -506,7 +511,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         _ webView: WKWebView,
         runJavaScriptAlertPanelWithMessage message: String,
         initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor () -> Void
+        completionHandler: @escaping @MainActor @Sendable () -> Void
     ) {
         let alert = NSAlert()
         alert.messageText = accountProvider()?.name ?? "GV MultiChat"
@@ -521,7 +526,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         _ webView: WKWebView,
         runJavaScriptConfirmPanelWithMessage message: String,
         initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor (Bool) -> Void
+        completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         let alert = NSAlert()
         alert.messageText = accountProvider()?.name ?? "GV MultiChat"
@@ -538,7 +543,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         runJavaScriptTextInputPanelWithPrompt prompt: String,
         defaultText: String?,
         initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor (String?) -> Void
+        completionHandler: @escaping @MainActor @Sendable (String?) -> Void
     ) {
         let alert = NSAlert()
         alert.messageText = accountProvider()?.name ?? "GV MultiChat"

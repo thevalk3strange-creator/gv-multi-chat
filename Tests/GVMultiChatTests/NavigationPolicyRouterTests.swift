@@ -72,4 +72,22 @@ struct NavigationPolicyRouterTests {
         #expect(!NavigationPolicyRouter.isTrustedChannelOrigin(host: "evilzalo.me", for: zalo))
         #expect(!NavigationPolicyRouter.isTrustedChannelOrigin(host: nil, for: zalo))
     }
+
+    @Test("Expanded social and work channels route OAuth popups and family links accurately")
+    func expandedChannelRouting() {
+        let messenger = ChatAccount(name: "Messenger", template: .messenger)
+        let facebookCheckpoint = URL(string: "https://www.facebook.com/checkpoint/?next")!
+        #expect(NavigationPolicyRouter.route(url: facebookCheckpoint, for: messenger, isNewWindow: false) == .allowInApp)
+        #expect(NavigationPolicyRouter.route(url: facebookCheckpoint, for: messenger, isNewWindow: true) == .openPopup)
+
+        let tiktokShop = ChatAccount(name: "TikTok Shop", template: .tiktokShop)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "https://seller-vn.tiktok.com/orders")!, for: tiktokShop, isNewWindow: true) == .openPopup)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "https://evil.example.com")!, for: tiktokShop, isNewWindow: true) == .openExternalBrowser)
+
+        let telegram = ChatAccount(name: "Telegram", template: .telegram)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "https://oauth.telegram.org/auth")!, for: telegram, isNewWindow: true) == .openPopup)
+
+        let shopee = ChatAccount(name: "Shopee", template: .shopeeSeller)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "https://accounts.shopee.vn/login")!, for: shopee, isNewWindow: true) == .openPopup)
+    }
 }

@@ -42,6 +42,9 @@ final class WebViewPool {
 
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = SessionIdentity.websiteDataStore(for: account)
+        configuration.applicationNameForUserAgent = DesktopUserAgent.safariApplicationName
+        configuration.defaultWebpagePreferences.preferredContentMode = .desktop
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
 
@@ -59,7 +62,6 @@ final class WebViewPool {
         configuration.userContentController = userContentController
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.customUserAgent = DesktopUserAgent.safariMacOS
         webView.allowsBackForwardNavigationGestures = true
         webView.navigationDelegate = coordinator
         webView.uiDelegate = coordinator

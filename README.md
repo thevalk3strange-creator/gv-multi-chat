@@ -4,13 +4,10 @@ Clean-room native macOS (15.0+) multi-account chat & sales channel wrapper built
 
 ## Features
 
-- **Built-in chat & sales presets:**
-  - **Zalo** (`https://chat.zalo.me`)
-  - **Zalo OA** (`https://oa.zalo.me/manage/oa`)
-  - **Messenger** (`https://www.messenger.com`)
-  - **Lark** (`https://hjpfp47tqaja.jp.larksuite.com/next/messenger`)
-  - **Pancake** (`https://pancake.vn`)
-  - **Custom Channel** (any `http://` or `https://` URL)
+- **Built-in messaging, work, social & seller presets (with bundled official brand logos):**
+  - **Messaging & Work (default 5 seeded on first launch + addable presets):** Zalo, Zalo OA, Messenger, Lark, Pancake, Telegram, WhatsApp, Discord, Slack, Microsoft Teams, Gmail
+  - **Popular Socials & Seller Hubs:** Facebook, Instagram, TikTok, TikTok Shop, Threads, X, YouTube, Meta Business, Shopee Seller, Lazada Seller
+  - **Custom Website:** any `http://` or `https://` URL (automatically fetches site favicon with colored monogram fallback)
 - **Multi-account session isolation:** Add multiple accounts for the same service (e.g., 2 Zalo accounts, 2 Messenger accounts). Each account uses an isolated persistent `WKWebsiteDataStore(forIdentifier: account.id)` so cookies and logins never collide.
 - **Instant switching:** Cached `WKWebView` pool keeps active channels loaded in memory.
 - **Desktop WebKit integration:**
@@ -59,7 +56,7 @@ open dist/GVMultiChat.app
 ## Multi-Account Setup
 
 1. Click **Add Account** (or press `Cmd+N`) in the sidebar footer or toolbar.
-2. Choose a channel preset (**Zalo**, **Zalo OA**, **Messenger**, **Lark**, **Pancake**, or **Custom Channel**), give it a distinct name and badge color, and save.
+2. Search or select from **Messaging & Work**, **Popular Socials & Seller Hubs** (each shown with its brand logo), or **Custom Website**, give it a distinct name and badge color, and save.
 3. Right-click any channel row in the sidebar to **Reload**, **Mute/Unmute Notifications**, **Edit**, **Move Up/Down**, or **Remove Account** (clearing its isolated WebKit cookies and storage).
 
 ## Troubleshooting

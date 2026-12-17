@@ -53,8 +53,10 @@ final class AppViewModel {
     }
 
     var totalUnreadCount: Int {
-        unreadCounts.values.reduce(0) { partial, count in
-            min(partial + max(0, count), UnreadTitleParser.maxUnreadCount)
+        accounts.reduce(0) { partial, account in
+            guard !account.isMuted else { return partial }
+            let count = unreadCounts[account.id] ?? 0
+            return min(partial + max(0, count), UnreadTitleParser.maxUnreadCount)
         }
     }
 
@@ -167,6 +169,7 @@ final class AppViewModel {
 
         persistAccounts()
         webViewPool.updateAccountURLIfNeeded(for: accounts[index])
+        notificationBridge.updateDockBadge(totalUnread: totalUnreadCount)
     }
 
     func removeAccount(id: UUID, clearSessionData: Bool = true) {
@@ -195,6 +198,7 @@ final class AppViewModel {
         guard let index = accounts.firstIndex(where: { $0.id == accountID }) else { return }
         accounts[index].isMuted.toggle()
         persistAccounts()
+        notificationBridge.updateDockBadge(totalUnread: totalUnreadCount)
     }
 
     func moveAccounts(from source: IndexSet, to destination: Int) {
