@@ -19,6 +19,9 @@ let package = Package(
     targets: [
         .target(
             name: "GVMultiChatCore",
+            resources: [
+                .copy("Resources/ChannelIcons")
+            ],
             linkerSettings: [
                 .linkedFramework("Foundation"),
                 .linkedFramework("WebKit")

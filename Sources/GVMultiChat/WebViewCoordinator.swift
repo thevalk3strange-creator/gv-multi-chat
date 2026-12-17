@@ -22,11 +22,25 @@ final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 
 /// Represents an active in-app OAuth or channel popup window sharing the parent account's session.
 struct PopupSession: Identifiable {
-    let id = UUID()
+    let id: UUID
     let accountID: UUID
     let webView: WKWebView
     let delegate: PopupWebViewDelegate
     var title: String
+
+    init(
+        id: UUID = UUID(),
+        accountID: UUID,
+        webView: WKWebView,
+        delegate: PopupWebViewDelegate,
+        title: String
+    ) {
+        self.id = id
+        self.accountID = accountID
+        self.webView = webView
+        self.delegate = delegate
+        self.title = title
+    }
 }
 
 /// Delegate for controlled OAuth / auth popup sheets.
@@ -71,18 +85,16 @@ final class PopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
     ) {
-        guard let url = navigationAction.request.url else {
-            decisionHandler(.allow)
+        guard let url = navigationAction.request.url,
+              let account = accountProvider() else {
+            decisionHandler(.cancel)
             return
         }
-        guard let account = accountProvider() else {
-            decisionHandler(.allow)
-            return
-        }
-        let route = NavigationPolicyRouter.route(
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        let route = NavigationPolicyRouter.routeInPopup(
             url: url,
             for: account,
-            isNewWindow: navigationAction.targetFrame == nil
+            isMainFrame: isMainFrame
         )
         switch route {
         case .allowInApp, .openPopup:
@@ -101,8 +113,24 @@ final class PopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationDelegate {
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            NSWorkspace.shared.open(url)
+        guard let url = navigationAction.request.url,
+              let account = accountProvider() else {
+            return nil
+        }
+        let route = NavigationPolicyRouter.route(url: url, for: account, isNewWindow: true)
+        switch route {
+        case .openPopup, .allowInApp:
+            if url.absoluteString.lowercased() != "about:blank" {
+                // Keep nested OAuth / auth flows inside the controlled popup sheet and isolated data store.
+                webView.load(navigationAction.request)
+            }
+        case .openExternalBrowser:
+            if let scheme = url.scheme?.lowercased(),
+               ["http", "https", "mailto", "tel", "sms", "facetime", "facetime-audio"].contains(scheme) {
+                NSWorkspace.shared.open(url)
+            }
+        case .block:
+            break
         }
         return nil
     }
@@ -115,6 +143,7 @@ struct WebNavigationState: Equatable {
     var estimatedProgress: Double = 0
     var canGoBack: Bool = false
     var canGoForward: Bool = false
+    var lastError: String?
 }
 
 /// Coordinates WebKit navigation, OAuth popups, uploads, downloads, media permissions, and unread bridging.
@@ -129,8 +158,11 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     private let onStatusMessage: (String, Bool) -> Void
     private let onNavigationStateChange: (UUID, WebNavigationState) -> Void
 
+    private weak var observedWebView: WKWebView?
     private var observations: [NSKeyValueObservation] = []
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
+    private var mediaCaptureDecisions: [String: WKPermissionDecision] = [:]
+    private var lastDomCount: Int = 0
     private var navState = WebNavigationState()
 
     init(
@@ -154,13 +186,14 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
     func attachObservers(to webView: WKWebView) {
         observations.removeAll()
+        observedWebView = webView
 
         observations.append(observeMainActor(webView, keyPath: \.title) { [weak self] view in
             guard let self else { return }
             let title = view.title
             self.navState.title = title ?? ""
             self.onNavigationStateChange(self.accountID, self.navState)
-            self.onUnreadSignal(self.accountID, title, 0)
+            self.onUnreadSignal(self.accountID, title, self.lastDomCount)
         })
 
         observations.append(observeMainActor(webView, keyPath: \.url) { [weak self] view in
@@ -213,6 +246,9 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         }
         observations.removeAll()
         downloadDestinations.removeAll()
+        mediaCaptureDecisions.removeAll()
+        observedWebView = nil
+        lastDomCount = 0
     }
 
     // MARK: - WKScriptMessageHandler
@@ -222,6 +258,8 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         didReceive message: WKScriptMessage
     ) {
         guard message.name == WebViewScripts.bridgeHandlerName,
+              message.frameInfo.isMainFrame,
+              message.webView === observedWebView,
               let dict = message.body as? [String: Any],
               let type = dict["type"] as? String else {
             return
@@ -230,8 +268,10 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         switch type {
         case "unread":
             let title = dict["title"] as? String
-            let domCount = (dict["domCount"] as? NSNumber)?.intValue ?? 0
-            onUnreadSignal(accountID, title, domCount)
+            let rawDomCount = (dict["domCount"] as? NSNumber)?.intValue ?? 0
+            let clampedDomCount = min(max(0, rawDomCount), UnreadTitleParser.maxUnreadCount)
+            lastDomCount = clampedDomCount
+            onUnreadSignal(accountID, title, clampedDomCount)
         case "notification":
             let title = dict["title"] as? String ?? ""
             let body = dict["body"] as? String ?? ""
@@ -255,12 +295,18 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
         guard let url = navigationAction.request.url,
               let account = accountProvider() else {
-            decisionHandler(.allow)
+            decisionHandler(.cancel)
             return
         }
 
         let isNewWindow = navigationAction.targetFrame == nil
-        let route = NavigationPolicyRouter.route(url: url, for: account, isNewWindow: isNewWindow)
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? false
+        let route = NavigationPolicyRouter.route(
+            url: url,
+            for: account,
+            isNewWindow: isNewWindow,
+            isMainFrame: isMainFrame
+        )
         switch route {
         case .allowInApp:
             decisionHandler(.allow)
@@ -302,6 +348,21 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         download.delegate = self
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        lastDomCount = 0
+        if navState.lastError != nil {
+            navState.lastError = nil
+            onNavigationStateChange(accountID, navState)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if navState.lastError != nil {
+            navState.lastError = nil
+            onNavigationStateChange(accountID, navState)
+        }
+    }
+
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         reportNavigationErrorIfRelevant(error)
     }
@@ -319,6 +380,8 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             // Frame load interrupted by policy change (e.g., download or external browser redirect).
             return
         }
+        navState.lastError = error.localizedDescription
+        onNavigationStateChange(accountID, navState)
         onStatusMessage("Failed to load page: \(error.localizedDescription)", true)
     }
 
@@ -335,7 +398,8 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             try FileManager.default.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
             let dest = DownloadPathResolver.uniqueDestinationURL(
                 in: downloadsDir,
-                suggestedFilename: suggestedFilename
+                suggestedFilename: suggestedFilename,
+                reservedURLs: Set(downloadDestinations.values)
             )
             downloadDestinations[ObjectIdentifier(download)] = dest
             onStatusMessage("Downloading \(dest.lastPathComponent)...", false)
@@ -378,7 +442,6 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         switch route {
         case .openPopup, .allowInApp:
             let popupWebView = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 680), configuration: configuration)
-            popupWebView.customUserAgent = DesktopUserAgent.safariMacOS
             onOpenPopup(account.id, popupWebView)
             return popupWebView
         case .openExternalBrowser:
@@ -402,7 +465,8 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         panel.resolvesAliases = true
 
         if let window = webView.window ?? NSApp.keyWindow {
-            panel.beginSheetModal(for: window) { response in
+            Task { @MainActor in
+                let response = await panel.beginSheetModal(for: window)
                 completionHandler(response == .OK ? panel.urls : nil)
             }
         } else {
@@ -418,14 +482,36 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         type: WKMediaCaptureType,
         decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
     ) {
-        decisionHandler(.grant)
+        guard frame.isMainFrame,
+              let account = accountProvider(),
+              NavigationPolicyRouter.isTrustedChannelOrigin(host: origin.host, for: account) else {
+            decisionHandler(.deny)
+            return
+        }
+
+        let cacheKey = "\(origin.protocol)://\(origin.host):\(origin.port)#\(type.rawValue)"
+        if let cached = mediaCaptureDecisions[cacheKey] {
+            decisionHandler(cached)
+            return
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "Allow Camera & Microphone Access?"
+        alert.informativeText = "\"\(account.name)\" (\(origin.host)) is requesting access to your camera or microphone for a call."
+        alert.addButton(withTitle: "Allow")
+        alert.addButton(withTitle: "Deny")
+        presentAlert(alert, attachedTo: webView.window) { [weak self] response in
+            let decision: WKPermissionDecision = (response == .alertFirstButtonReturn) ? .grant : .deny
+            self?.mediaCaptureDecisions[cacheKey] = decision
+            decisionHandler(decision)
+        }
     }
 
     func webView(
         _ webView: WKWebView,
         runJavaScriptAlertPanelWithMessage message: String,
         initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor () -> Void
+        completionHandler: @escaping @MainActor @Sendable () -> Void
     ) {
         let alert = NSAlert()
         alert.messageText = accountProvider()?.name ?? "GV MultiChat"
@@ -440,7 +526,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         _ webView: WKWebView,
         runJavaScriptConfirmPanelWithMessage message: String,
         initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor (Bool) -> Void
+        completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         let alert = NSAlert()
         alert.messageText = accountProvider()?.name ?? "GV MultiChat"
@@ -457,7 +543,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         runJavaScriptTextInputPanelWithPrompt prompt: String,
         defaultText: String?,
         initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor (String?) -> Void
+        completionHandler: @escaping @MainActor @Sendable (String?) -> Void
     ) {
         let alert = NSAlert()
         alert.messageText = accountProvider()?.name ?? "GV MultiChat"
@@ -478,10 +564,9 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void
     ) {
         if let window {
-            alert.beginSheetModal(for: window) { response in
-                Task { @MainActor in
-                    completion(response)
-                }
+            Task { @MainActor in
+                let response = await alert.beginSheetModal(for: window)
+                completion(response)
             }
         } else {
             completion(alert.runModal())

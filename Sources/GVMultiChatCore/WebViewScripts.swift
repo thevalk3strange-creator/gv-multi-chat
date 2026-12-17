@@ -1,9 +1,31 @@
 import Foundation
 
-/// Desktop Safari/macOS User-Agent string compatible with Zalo, Messenger, Lark, and Pancake.
+/// Desktop Safari/macOS User-Agent string compatible with Zalo, Messenger, Lark, Pancake, and Meta/Social platforms.
 public enum DesktopUserAgent {
-    public static let safariMacOS =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
+    private static let fallbackSafariVersion = "18.6"
+
+    /// Dynamically reads the installed Safari short version (e.g., `18.6` on macOS 15.7.2),
+    /// falling back to `18.6` when Safari is unavailable.
+    public static let installedSafariVersion: String = {
+        let plistURL = URL(fileURLWithPath: "/Applications/Safari.app/Contents/Info.plist")
+        guard let data = try? Data(contentsOf: plistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let rawVersion = plist["CFBundleShortVersionString"] as? String else {
+            return fallbackSafariVersion
+        }
+        let trimmed = rawVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == ".") }) else {
+            return fallbackSafariVersion
+        }
+        return trimmed
+    }()
+
+    public static let safariApplicationName: String =
+        "Version/\(installedSafariVersion) Safari/605.1.15"
+
+    public static let safariMacOS: String =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) \(safariApplicationName)"
 }
 
 /// Lightweight injected user script bridging unread badge signals and Web Notifications to native Swift.
@@ -26,9 +48,17 @@ public enum WebViewScripts {
       function extractNumericBadge(text) {
         if (!text) return 0;
         var trimmed = String(text).trim();
+        if (trimmed.length === 0 || trimmed.length > 8) return 0;
         if (!/^[0-9][0-9,]*\+?$/.test(trimmed)) return 0;
         var n = parseInt(trimmed.replace(/[,+]/g, ''), 10);
-        return Number.isFinite(n) && n > 0 ? n : 0;
+        return Number.isFinite(n) && n > 0 ? Math.min(n, 99999) : 0;
+      }
+
+      function isElementVisible(el) {
+        if (!el || el.closest('[aria-hidden="true"]')) return false;
+        if (el.getClientRects().length === 0) return false;
+        var style = window.getComputedStyle(el);
+        return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
       }
 
       function scanDomUnreadCount() {
@@ -46,7 +76,9 @@ public enum WebViewScripts {
             var el = nodes[j];
             var attr = el.getAttribute('data-unread-count') || el.getAttribute('data-unread');
             var c = extractNumericBadge(attr || el.textContent);
-            if (c > maxCount) maxCount = c;
+            if (c <= maxCount) continue;
+            if (!isElementVisible(el)) continue;
+            maxCount = c;
           }
         }
         return maxCount;
@@ -70,7 +102,7 @@ public enum WebViewScripts {
       function scheduleReport() {
         if (scheduled) return;
         scheduled = true;
-        setTimeout(reportUnread, 250);
+        setTimeout(reportUnread, 750);
       }
 
       var titleEl = document.querySelector('title');
@@ -112,6 +144,9 @@ public enum WebViewScripts {
         return Promise.resolve('granted');
       };
       NativeNotification.prototype.close = function () {};
+      NativeNotification.prototype.addEventListener = function () {};
+      NativeNotification.prototype.removeEventListener = function () {};
+      NativeNotification.prototype.dispatchEvent = function () { return false; };
       window.Notification = NativeNotification;
     })();
     """#

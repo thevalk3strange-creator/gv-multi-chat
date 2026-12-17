@@ -20,6 +20,9 @@ public enum AccountURLValidator {
             candidate = trimmed
         } else if trimmed.contains("://") {
             return nil
+        } else if let colonIndex = trimmed.firstIndex(of: ":"),
+                  isNonPortSchemePrefix(in: trimmed, colonIndex: colonIndex) {
+            return nil
         } else {
             candidate = "https://\(trimmed)"
         }
@@ -33,6 +36,19 @@ public enum AccountURLValidator {
         }
 
         return components.url
+    }
+
+    private static func isNonPortSchemePrefix(in raw: String, colonIndex: String.Index) -> Bool {
+        let prefix = raw[..<colonIndex]
+        guard !prefix.isEmpty,
+              prefix.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "+" || $0 == "-" || $0 == ".") }) else {
+            return false
+        }
+        let afterColon = raw[raw.index(after: colonIndex)...]
+        // Distinguish `localhost:3000/path` (host:port) from `mailto:user@example.com` or `tel:+123`.
+        let portSegment = afterColon.prefix(while: { $0 != "/" && $0 != "?" && $0 != "#" })
+        let isPort = !portSegment.isEmpty && portSegment.allSatisfy(\.isNumber)
+        return !isPort
     }
 }
 

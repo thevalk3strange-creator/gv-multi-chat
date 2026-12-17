@@ -52,6 +52,12 @@ cp "$EXECUTABLE_PATH" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 cp "$ICNS_PATH" "$RESOURCES_DIR/AppIcon.icns"
 
+ICON_ASSETS_DIR="$ROOT_DIR/Sources/GVMultiChatCore/Resources/ChannelIcons"
+if [[ -d "$ICON_ASSETS_DIR" ]]; then
+    mkdir -p "$RESOURCES_DIR/ChannelIcons"
+    cp "$ICON_ASSETS_DIR"/*.png "$RESOURCES_DIR/ChannelIcons/"
+fi
+
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -89,6 +95,11 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoadsInWebContent</key>
+        <true/>
+    </dict>
 </dict>
 </plist>
 EOF

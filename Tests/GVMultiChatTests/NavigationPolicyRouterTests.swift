@@ -42,4 +42,52 @@ struct NavigationPolicyRouterTests {
         #expect(NavigationPolicyRouter.route(url: URL(string: "javascript:alert(1)")!, for: account, isNewWindow: false) == .block)
         #expect(NavigationPolicyRouter.route(url: URL(string: "file:///Users/test/secret")!, for: account, isNewWindow: false) == .block)
     }
+
+    @Test("Popup sheets restrict navigation to auth and channel origins and reject about:blank redirects")
+    func popupNavigationIsolation() {
+        let zalo = ChatAccount(name: "Zalo", template: .zalo)
+        let authURL = URL(string: "https://id.zalo.me/account")!
+        let externalURL = URL(string: "https://untrusted.example.com/phish")!
+        let blankURL = URL(string: "about:blank")!
+
+        #expect(NavigationPolicyRouter.routeInPopup(url: blankURL, for: zalo) == .allowInApp)
+        #expect(NavigationPolicyRouter.routeInPopup(url: authURL, for: zalo) == .allowInApp)
+        #expect(NavigationPolicyRouter.routeInPopup(url: externalURL, for: zalo) == .openExternalBrowser)
+    }
+
+    @Test("Subframes allow safe embedded schemes and block background mailto auto-open")
+    func subframeNavigationRules() {
+        let zalo = ChatAccount(name: "Zalo", template: .zalo)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "about:srcdoc")!, for: zalo, isNewWindow: false, isMainFrame: false) == .allowInApp)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "blob:https://chat.zalo.me/123")!, for: zalo, isNewWindow: false, isMainFrame: false) == .allowInApp)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "data:text/html,hi")!, for: zalo, isNewWindow: false, isMainFrame: false) == .allowInApp)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "mailto:x@y.com")!, for: zalo, isNewWindow: false, isMainFrame: false) == .block)
+    }
+
+    @Test("Trusted channel origin rejects suffix spoofing")
+    func trustedOriginChecks() {
+        let zalo = ChatAccount(name: "Zalo", template: .zalo)
+        #expect(NavigationPolicyRouter.isTrustedChannelOrigin(host: "chat.zalo.me", for: zalo))
+        #expect(NavigationPolicyRouter.isTrustedChannelOrigin(host: "zalo.me", for: zalo))
+        #expect(!NavigationPolicyRouter.isTrustedChannelOrigin(host: "evilzalo.me", for: zalo))
+        #expect(!NavigationPolicyRouter.isTrustedChannelOrigin(host: nil, for: zalo))
+    }
+
+    @Test("Expanded social and work channels route OAuth popups and family links accurately")
+    func expandedChannelRouting() {
+        let messenger = ChatAccount(name: "Messenger", template: .messenger)
+        let facebookCheckpoint = URL(string: "https://www.facebook.com/checkpoint/?next")!
+        #expect(NavigationPolicyRouter.route(url: facebookCheckpoint, for: messenger, isNewWindow: false) == .allowInApp)
+        #expect(NavigationPolicyRouter.route(url: facebookCheckpoint, for: messenger, isNewWindow: true) == .openPopup)
+
+        let tiktokShop = ChatAccount(name: "TikTok Shop", template: .tiktokShop)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "https://seller-vn.tiktok.com/orders")!, for: tiktokShop, isNewWindow: true) == .openPopup)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "https://evil.example.com")!, for: tiktokShop, isNewWindow: true) == .openExternalBrowser)
+
+        let telegram = ChatAccount(name: "Telegram", template: .telegram)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "https://oauth.telegram.org/auth")!, for: telegram, isNewWindow: true) == .openPopup)
+
+        let shopee = ChatAccount(name: "Shopee", template: .shopeeSeller)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "https://accounts.shopee.vn/login")!, for: shopee, isNewWindow: true) == .openPopup)
+    }
 }

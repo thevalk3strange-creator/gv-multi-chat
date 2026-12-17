@@ -1,5 +1,18 @@
 import Foundation
 
+/// Result of loading persisted accounts with optional corruption recovery metadata.
+public struct AccountLoadResult: Sendable {
+    public let accounts: [ChatAccount]
+    public let backupURL: URL?
+    public let recoveryErrorDescription: String?
+
+    public init(accounts: [ChatAccount], backupURL: URL? = nil, recoveryErrorDescription: String? = nil) {
+        self.accounts = accounts
+        self.backupURL = backupURL
+        self.recoveryErrorDescription = recoveryErrorDescription
+    }
+}
+
 /// Atomic JSON persistence for `ChatAccount` configurations.
 public struct AccountStore: Sendable {
     public let storageURL: URL
@@ -47,6 +60,39 @@ public struct AccountStore: Sendable {
                 return $0.sortOrder < $1.sortOrder
             }
             return $0.createdAt < $1.createdAt
+        }
+    }
+
+    /// Loads accounts and, if the persisted file is unreadable or corrupted, backs it up
+    /// before seeding and persisting fresh defaults so account UUIDs stay stable across launches.
+    public func loadWithRecovery() -> AccountLoadResult {
+        do {
+            return AccountLoadResult(accounts: try load())
+        } catch {
+            let fileManager = FileManager.default
+            var backupURL: URL?
+            if fileManager.fileExists(atPath: storageURL.path) {
+                let timestamp = ISO8601DateFormatter()
+                    .string(from: Date())
+                    .replacingOccurrences(of: ":", with: "-")
+                let candidate = storageURL
+                    .deletingLastPathComponent()
+                    .appendingPathComponent("accounts.corrupt-\(timestamp)-\(UUID().uuidString.prefix(6)).json")
+                do {
+                    try fileManager.moveItem(at: storageURL, to: candidate)
+                    backupURL = candidate
+                } catch {
+                    // Best-effort backup; proceed to seed clean defaults.
+                }
+            }
+
+            let defaults = Self.defaultSeedAccounts()
+            try? save(defaults)
+            return AccountLoadResult(
+                accounts: defaults,
+                backupURL: backupURL,
+                recoveryErrorDescription: error.localizedDescription
+            )
         }
     }
 

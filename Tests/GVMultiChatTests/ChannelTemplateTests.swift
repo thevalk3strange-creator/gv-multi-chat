@@ -20,9 +20,41 @@ struct ChannelTemplateTests {
     @Test("No AI channels are included in templates")
     func noAIChannelsExist() {
         let allNames = ChannelTemplate.allCases.map { $0.displayName.lowercased() }
-        let forbidden = ["chatgpt", "claude", "gemini", "perplexity", "grok", "copilot"]
+        let forbidden = ["chatgpt", "claude", "gemini", "perplexity", "grok", "copilot", "openai", "anthropic", "deepseek"]
         for item in forbidden {
             #expect(!allNames.contains(where: { $0.contains(item) }))
+        }
+    }
+
+    @Test("All 21 built-in channels bundle valid PNG brand logos and categories cover all cases")
+    func bundledChannelIconsAndCategories() throws {
+        let categorized = ChannelCategory.allCases.flatMap { ChannelTemplate.templates(in: $0) }
+        #expect(categorized.count == ChannelTemplate.allCases.count)
+        #expect(Set(categorized) == Set(ChannelTemplate.allCases))
+        #expect(ChannelTemplate.allCases.count == 22)
+
+        let pngSignature = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        for template in ChannelTemplate.allCases {
+            if template == .custom {
+                #expect(template.iconResourceName == nil)
+                #expect(ChannelIconCatalog.iconURL(for: template) == nil)
+            } else {
+                #expect(template.iconResourceName == template.rawValue)
+                let iconURL = try #require(ChannelIconCatalog.iconURL(for: template))
+                #expect(FileManager.default.fileExists(atPath: iconURL.path))
+                let data = try Data(contentsOf: iconURL)
+                #expect(data.prefix(8) == pngSignature)
+            }
+        }
+    }
+
+    @Test("DesktopUserAgent reflects modern Safari version instead of outdated hardcoded 18.3")
+    func desktopUserAgentMatchesModernSafari() {
+        #expect(DesktopUserAgent.safariApplicationName.hasPrefix("Version/"))
+        #expect(DesktopUserAgent.safariApplicationName.hasSuffix("Safari/605.1.15"))
+        #expect(DesktopUserAgent.safariMacOS.contains(DesktopUserAgent.safariApplicationName))
+        if FileManager.default.fileExists(atPath: "/Applications/Safari.app/Contents/Info.plist") {
+            #expect(DesktopUserAgent.installedSafariVersion != "18.3")
         }
     }
 }

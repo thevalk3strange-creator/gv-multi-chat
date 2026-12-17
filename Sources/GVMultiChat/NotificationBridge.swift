@@ -6,25 +6,32 @@ import UserNotifications
 /// Bridges web notifications and unread increases to macOS `UNUserNotificationCenter` and Dock badge.
 @MainActor
 final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
-    private let onSelectAccount: (UUID) -> Void
+    private let onSelectAccount: @MainActor (UUID) -> Void
     private var recentNotificationsByAccount: [UUID: Date] = [:]
     private let dedupInterval: TimeInterval = 1.5
+    private var isConfigured = false
 
     /// `UNUserNotificationCenter.current()` asserts if called from an unbundled binary without `.app` + bundle ID.
     private var canUseNotificationCenter: Bool {
-        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+        NotificationCenterSupport.isAvailable(
+            bundleURL: Bundle.main.bundleURL,
+            bundleIdentifier: Bundle.main.bundleIdentifier
+        )
     }
 
-    init(onSelectAccount: @escaping (UUID) -> Void) {
+    init(onSelectAccount: @escaping @MainActor (UUID) -> Void) {
         self.onSelectAccount = onSelectAccount
         super.init()
     }
 
     func configure() {
-        guard canUseNotificationCenter else { return }
+        guard !isConfigured, canUseNotificationCenter else { return }
+        isConfigured = true
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        Task {
+            _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+        }
     }
 
     func updateDockBadge(totalUnread: Int) {
@@ -69,9 +76,12 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
     private func deliver(account: ChatAccount, title: String, body: String) {
         guard canUseNotificationCenter else { return }
 
+        let cleanTitle = truncated(title.isEmpty ? account.name : "\(account.name) — \(title)", limit: 200)
+        let cleanBody = truncated(body.isEmpty ? "New message received" : body, limit: 500)
+
         let content = UNMutableNotificationContent()
-        content.title = title.isEmpty ? account.name : "\(account.name) — \(title)"
-        content.body = body.isEmpty ? "New message received" : body
+        content.title = cleanTitle
+        content.body = cleanBody
         content.sound = .default
         content.userInfo = ["accountID": account.id.uuidString]
 
@@ -102,8 +112,14 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
             return
         }
         await MainActor.run {
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
+            AppDelegate.restoreMainWindowIfPresent()
             self.onSelectAccount(accountID)
         }
+    }
+
+    private func truncated(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        return String(text.prefix(limit - 1)) + "…"
     }
 }
