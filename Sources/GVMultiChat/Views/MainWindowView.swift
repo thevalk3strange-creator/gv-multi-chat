@@ -5,126 +5,82 @@ struct MainWindowView: View {
     @Bindable var viewModel: AppViewModel
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $viewModel.columnVisibility) {
+        HStack(spacing: 0) {
             SidebarView(viewModel: viewModel)
-        } detail: {
-            ZStack(alignment: .bottom) {
-                if let account = viewModel.selectedAccount {
-                    VStack(spacing: 0) {
-                        if viewModel.selectedNavigationState.isLoading {
-                            ProgressView(value: max(0.05, viewModel.selectedNavigationState.estimatedProgress))
-                                .progressViewStyle(.linear)
-                                .frame(height: 2)
-                        }
 
-                        WebViewContainerView(account: account, viewModel: viewModel)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .overlay {
-                                if let errorMessage = viewModel.selectedNavigationState.lastError,
-                                   !viewModel.selectedNavigationState.isLoading {
-                                    ContentUnavailableView {
-                                        Label("Unable to Load \(account.name)", systemImage: "wifi.exclamationmark")
-                                    } description: {
-                                        Text(errorMessage)
-                                    } actions: {
-                                        Button("Retry") {
-                                            viewModel.reloadSelectedAccount(bypassCache: true)
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                    }
-                                    .background(.background)
-                                }
-                            }
-                    }
-                } else {
-                    ContentUnavailableView {
-                        Label("No Chat Accounts", systemImage: "bubble.left.and.bubble.right")
-                    } description: {
-                        Text("Add a Zalo, Zalo OA, Messenger, Lark, Pancake, or custom chat account to begin.")
-                    } actions: {
-                        Button("Add Account") {
-                            viewModel.isAddingAccount = true
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                }
+            Divider()
 
-                if let banner = viewModel.statusBanner {
-                    HStack(spacing: 8) {
-                        Image(systemName: banner.isError ? "exclamationmark.triangle.fill" : "arrow.down.circle.fill")
-                            .foregroundStyle(banner.isError ? .red : .accentColor)
-                        Text(banner.message)
-                            .font(.caption)
-                            .lineLimit(2)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(.regularMaterial, in: Capsule())
-                    .shadow(radius: 4)
-                    .padding(.bottom, 16)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            detailPane
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .animation(.easeInOut(duration: 0.2), value: viewModel.sidebarMode)
+        .navigationTitle(viewModel.selectedAccount?.name ?? "GV MultiChat")
+        .navigationSubtitle(subtitleText)
+        .toolbar {
+            ToolbarItemGroup(placement: .navigation) {
+                Button {
+                    viewModel.toggleSidebar()
+                } label: {
+                    Image(systemName: "sidebar.left")
                 }
+                .help(viewModel.sidebarMode.isCompact ? "Expand Channels Sidebar (Cmd+\\)" : "Compact Channels Sidebar (Cmd+\\)")
+                .accessibilityLabel(viewModel.sidebarMode.isCompact ? "Expand Channels Sidebar" : "Compact Channels Sidebar")
+
+                Button {
+                    viewModel.goBackSelectedAccount()
+                } label: {
+                    Image(systemName: "chevron.left")
+                }
+                .disabled(!viewModel.selectedNavigationState.canGoBack)
+                .help("Back (Cmd+[)")
+
+                Button {
+                    viewModel.goForwardSelectedAccount()
+                } label: {
+                    Image(systemName: "chevron.right")
+                }
+                .disabled(!viewModel.selectedNavigationState.canGoForward)
+                .help("Forward (Cmd+])")
+
+                Button {
+                    viewModel.reloadSelectedAccount()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .disabled(viewModel.selectedAccount == nil)
+                .help("Reload Active Channel (Cmd+R)")
             }
-            .navigationTitle(viewModel.selectedAccount?.name ?? "GV MultiChat")
-            .navigationSubtitle(subtitleText)
-            .toolbar {
-                ToolbarItemGroup(placement: .navigation) {
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                if let account = viewModel.selectedAccount {
                     Button {
-                        viewModel.goBackSelectedAccount()
+                        viewModel.toggleMute(accountID: account.id)
                     } label: {
-                        Image(systemName: "chevron.left")
+                        Image(systemName: account.isMuted ? "bell.slash.fill" : "bell.fill")
                     }
-                    .disabled(!viewModel.selectedNavigationState.canGoBack)
-                    .help("Back (Cmd+[)")
+                    .help(account.isMuted ? "Unmute Notifications" : "Mute Notifications")
 
                     Button {
-                        viewModel.goForwardSelectedAccount()
+                        viewModel.editingAccount = account
                     } label: {
-                        Image(systemName: "chevron.right")
+                        Image(systemName: "slider.horizontal.3")
                     }
-                    .disabled(!viewModel.selectedNavigationState.canGoForward)
-                    .help("Forward (Cmd+])")
+                    .help("Edit Account")
 
                     Button {
-                        viewModel.reloadSelectedAccount()
+                        viewModel.openSelectedAccountInBrowser()
                     } label: {
-                        Image(systemName: "arrow.clockwise")
+                        Image(systemName: "safari")
                     }
-                    .disabled(viewModel.selectedAccount == nil)
-                    .help("Reload Active Channel (Cmd+R)")
+                    .help("Open Current Page in Default Browser")
                 }
 
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if let account = viewModel.selectedAccount {
-                        Button {
-                            viewModel.toggleMute(accountID: account.id)
-                        } label: {
-                            Image(systemName: account.isMuted ? "bell.slash.fill" : "bell.fill")
-                        }
-                        .help(account.isMuted ? "Unmute Notifications" : "Mute Notifications")
-
-                        Button {
-                            viewModel.editingAccount = account
-                        } label: {
-                            Image(systemName: "slider.horizontal.3")
-                        }
-                        .help("Edit Account")
-
-                        Button {
-                            viewModel.openSelectedAccountInBrowser()
-                        } label: {
-                            Image(systemName: "safari")
-                        }
-                        .help("Open Current Page in Default Browser")
-                    }
-
-                    Button {
-                        viewModel.isAddingAccount = true
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .help("Add Account (Cmd+N)")
+                Button {
+                    viewModel.isAddingAccount = true
+                } label: {
+                    Image(systemName: "plus")
                 }
+                .help("Add Account (Cmd+N)")
             }
         }
         .sheet(isPresented: $viewModel.isAddingAccount) {
@@ -181,6 +137,126 @@ struct MainWindowView: View {
             }
         } message: { account in
             Text("This removes \"\(account.name)\" from the sidebar and clears its isolated WebKit cookies and storage.")
+        }
+    }
+
+    private var detailPane: some View {
+        ZStack(alignment: .bottom) {
+            if let account = viewModel.selectedAccount {
+                VStack(spacing: 0) {
+                    if viewModel.selectedNavigationState.isLoading {
+                        ProgressView(value: max(0.05, viewModel.selectedNavigationState.estimatedProgress))
+                            .progressViewStyle(.linear)
+                            .frame(height: 2)
+                    }
+
+                    WebViewContainerView(account: account, viewModel: viewModel)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .overlay {
+                            if let errorMessage = viewModel.selectedNavigationState.lastError,
+                               !viewModel.selectedNavigationState.isLoading {
+                                ContentUnavailableView {
+                                    Label("Unable to Load \(account.name)", systemImage: "wifi.exclamationmark")
+                                } description: {
+                                    Text(errorMessage)
+                                } actions: {
+                                    Button("Retry") {
+                                        viewModel.reloadSelectedAccount(bypassCache: true)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                }
+                                .background(.background)
+                            }
+                        }
+                }
+            } else {
+                ContentUnavailableView {
+                    Label("No Chat Accounts", systemImage: "bubble.left.and.bubble.right")
+                } description: {
+                    Text("Add a Zalo, Zalo OA, Messenger, Lark, Pancake, or custom chat account to begin.")
+                } actions: {
+                    Button("Add Account") {
+                        viewModel.isAddingAccount = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+
+            VStack(spacing: 8) {
+                if let fallback = viewModel.quickReplyFallbackBanner {
+                    HStack(alignment: .center, spacing: 10) {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .foregroundStyle(.orange)
+                            .font(.system(size: 16))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Quick Reply paused for \(fallback.accountName)")
+                                .font(.caption.weight(.semibold))
+                            Text(fallback.reasonMessage)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                            Text("“\(fallback.replyText)”")
+                                .font(.caption)
+                                .lineLimit(2)
+                                .foregroundStyle(.primary)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Button("Copy Reply") {
+                            viewModel.copyQuickReplyFallback()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        Button {
+                            viewModel.dismissQuickReplyFallback()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Dismiss")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: 580)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(.orange.opacity(0.35), lineWidth: 1)
+                    )
+                    .shadow(radius: 6)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                if let banner = viewModel.statusBanner {
+                    HStack(spacing: 8) {
+                        Image(systemName: banner.isError ? "exclamationmark.triangle.fill" : "arrow.down.circle.fill")
+                            .foregroundStyle(banner.isError ? .red : .accentColor)
+                        Text(banner.message)
+                            .font(.caption)
+                            .lineLimit(2)
+
+                        if let actionTitle = banner.actionTitle, let actionKind = banner.actionKind {
+                            Button(actionTitle) {
+                                viewModel.performBannerAction(actionKind)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(radius: 4)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .padding(.bottom, 16)
+            .padding(.horizontal, 16)
         }
     }
 

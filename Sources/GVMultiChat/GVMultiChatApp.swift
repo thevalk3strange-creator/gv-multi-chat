@@ -36,7 +36,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct GVMultiChatApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var viewModel = AppViewModel()
+    @State private var viewModel = AppViewModel(
+        userDefaults: {
+            if let suite = ProcessInfo.processInfo.environment["GVMULTICHAT_DEFAULTS_SUITE"],
+               !suite.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return UserDefaults(suiteName: suite) ?? .standard
+            }
+            return .standard
+        }()
+    )
 
     var body: some Scene {
         WindowGroup("GV MultiChat") {
@@ -45,6 +53,7 @@ struct GVMultiChatApp: App {
                 .onAppear {
                     appDelegate.viewModel = viewModel
                     viewModel.notificationBridge.configure()
+                    viewModel.runVerificationProbeIfRequested()
                 }
         }
         .defaultSize(width: 1240, height: 820)
@@ -56,8 +65,8 @@ struct GVMultiChatApp: App {
                 .keyboardShortcut("n", modifiers: .command)
             }
 
-            CommandGroup(after: .sidebar) {
-                Button("Toggle Channels Sidebar") {
+            CommandGroup(replacing: .sidebar) {
+                Button(viewModel.sidebarMode.isCompact ? "Expand Channels Sidebar" : "Compact Channels Sidebar") {
                     viewModel.toggleSidebar()
                 }
                 .keyboardShortcut("\\", modifiers: .command)
@@ -97,6 +106,10 @@ struct GVMultiChatApp: App {
                 }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
                 .disabled(viewModel.selectedAccount == nil)
+
+                Button("Send Test Notification") {
+                    viewModel.sendTestNotification()
+                }
 
                 Divider()
 
