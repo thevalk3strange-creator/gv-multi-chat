@@ -45,6 +45,22 @@ public struct WebNotificationSignal: Equatable, Sendable {
     }
 }
 
+/// Signal emitted by the realtime DOM conversation-list observer when a new unread message arrives
+/// (including when `window.Notification` is skipped by the web app or total unread is capped at `99+`).
+public struct IncomingDomMessageSignal: Equatable, Sendable {
+    public let sender: String
+    public let body: String
+    public let badgeText: String
+    public let rowKey: String
+
+    public init(sender: String, body: String, badgeText: String = "", rowKey: String = "") {
+        self.sender = sender
+        self.body = body
+        self.badgeText = badgeText
+        self.rowKey = rowKey
+    }
+}
+
 /// Metadata attached to every delivered macOS notification so Quick Reply and click-through
 /// route strictly to the originating account and conversation.
 public struct NotificationPayload: Codable, Equatable, Sendable {
@@ -121,28 +137,44 @@ public struct NotificationPayload: Codable, Equatable, Sendable {
 }
 
 /// Determines whether a desktop notification should be delivered given mute, app activity,
-/// and active-tab focus state.
+/// and active-tab/conversation focus state.
 public enum NotificationDeliveryPolicy {
+    public static func isWindowActive(
+        isAppActive: Bool,
+        isWindowVisible: Bool,
+        isWindowMiniaturized: Bool,
+        isWindowOccluded: Bool
+    ) -> Bool {
+        isAppActive && isWindowVisible && !isWindowMiniaturized && !isWindowOccluded
+    }
+
     public static func shouldDeliver(
         isAccountMuted: Bool,
         isAppActive: Bool,
-        isSelectedAccount: Bool
+        isSelectedAccount: Bool,
+        hasSpecificSender: Bool = false,
+        activeConversationMatchesSender: Bool = false
     ) -> Bool {
         guard !isAccountMuted else { return false }
-        if !isAppActive {
+        if !isAppActive || !isSelectedAccount {
             return true
         }
-        // Keep notifying for background/non-selected channels even while GV MultiChat is active.
-        return !isSelectedAccount
+        // Keep notifying for the selected channel when the user is viewing a different chat thread
+        // or the conversation list/home screen; only suppress when the matching chat is open.
+        if hasSpecificSender {
+            return !activeConversationMatchesSender
+        }
+        return false
     }
 }
 
-/// Coordinates startup-settle suppression and smart deduplication between Web Notifications
-/// and unread-count delta fallback notifications.
+/// Coordinates startup-settle suppression and smart deduplication across Web Notifications,
+/// realtime DOM message detections, and unread-count delta fallback notifications.
 public struct UnreadNotificationGate: Sendable {
     public let settleInterval: TimeInterval
     public let webDedupInterval: TimeInterval
     public let unreadDedupInterval: TimeInterval
+    public let domDedupInterval: TimeInterval
 
     private struct WebKey: Hashable, Sendable {
         let accountID: UUID
@@ -150,18 +182,27 @@ public struct UnreadNotificationGate: Sendable {
         let body: String
     }
 
+    private struct RichKey: Hashable, Sendable {
+        let accountID: UUID
+        let sender: String
+        let body: String
+    }
+
     private var monitorStartedAt: [UUID: Date] = [:]
     private var recentWebByKey: [WebKey: Date] = [:]
+    private var recentRichByKey: [RichKey: Date] = [:]
     private var lastNotificationByAccount: [UUID: Date] = [:]
 
     public init(
         settleInterval: TimeInterval = 5.0,
         webDedupInterval: TimeInterval = 1.5,
-        unreadDedupInterval: TimeInterval = 2.0
+        unreadDedupInterval: TimeInterval = 2.0,
+        domDedupInterval: TimeInterval = 3.0
     ) {
         self.settleInterval = settleInterval
         self.webDedupInterval = webDedupInterval
         self.unreadDedupInterval = unreadDedupInterval
+        self.domDedupInterval = domDedupInterval
     }
 
     public mutating func markMonitorStarted(for accountID: UUID, at now: Date = Date()) {
@@ -174,6 +215,7 @@ public struct UnreadNotificationGate: Sendable {
         monitorStartedAt.removeValue(forKey: accountID)
         lastNotificationByAccount.removeValue(forKey: accountID)
         recentWebByKey = recentWebByKey.filter { $0.key.accountID != accountID }
+        recentRichByKey = recentRichByKey.filter { $0.key.accountID != accountID }
     }
 
     public mutating func shouldDeliverWebNotification(
@@ -186,9 +228,46 @@ public struct UnreadNotificationGate: Sendable {
         if let previous = recentWebByKey[key], now.timeIntervalSince(previous) < webDedupInterval {
             return false
         }
+        let candidates = richKeys(accountID: accountID, senderOrTitle: title, body: body)
+        if candidates.contains(where: { candidate in
+            guard let previous = recentRichByKey[candidate] else { return false }
+            return now.timeIntervalSince(previous) < webDedupInterval
+        }) {
+            return false
+        }
         recentWebByKey[key] = now
+        for candidate in candidates {
+            recentRichByKey[candidate] = now
+        }
         lastNotificationByAccount[accountID] = now
-        pruneExpiredWebKeys(now: now)
+        pruneExpiredKeys(now: now)
+        return true
+    }
+
+    public mutating func shouldDeliverDomMessage(
+        accountID: UUID,
+        sender: String,
+        body: String,
+        at now: Date = Date()
+    ) -> Bool {
+        let trimmedSender = sender.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSender.isEmpty else { return false }
+
+        let candidates = richKeys(accountID: accountID, senderOrTitle: trimmedSender, body: body)
+        guard !candidates.isEmpty else { return false }
+
+        if candidates.contains(where: { candidate in
+            guard let previous = recentRichByKey[candidate] else { return false }
+            return now.timeIntervalSince(previous) < domDedupInterval
+        }) {
+            return false
+        }
+
+        for candidate in candidates {
+            recentRichByKey[candidate] = now
+        }
+        lastNotificationByAccount[accountID] = now
+        pruneExpiredKeys(now: now)
         return true
     }
 
@@ -214,9 +293,24 @@ public struct UnreadNotificationGate: Sendable {
         return true
     }
 
-    private mutating func pruneExpiredWebKeys(now: Date) {
-        guard recentWebByKey.count > 64 else { return }
-        recentWebByKey = recentWebByKey.filter { now.timeIntervalSince($0.value) < webDedupInterval }
+    private func richKeys(accountID: UUID, senderOrTitle: String, body: String) -> [RichKey] {
+        let normalizedBody = ConversationMatcher.normalizeText(body)
+        var senderVariants = ConversationMatcher.normalizedSenderCandidates(from: senderOrTitle)
+        let fallbackSender = ConversationMatcher.normalizeText(senderOrTitle)
+        if !fallbackSender.isEmpty && !senderVariants.contains(fallbackSender) {
+            senderVariants.append(fallbackSender)
+        }
+        return senderVariants.map { RichKey(accountID: accountID, sender: $0, body: normalizedBody) }
+    }
+
+    private mutating func pruneExpiredKeys(now: Date) {
+        if recentWebByKey.count > 64 {
+            recentWebByKey = recentWebByKey.filter { now.timeIntervalSince($0.value) < webDedupInterval }
+        }
+        if recentRichByKey.count > 128 {
+            let maxTTL = max(webDedupInterval, domDedupInterval)
+            recentRichByKey = recentRichByKey.filter { now.timeIntervalSince($0.value) < maxTTL }
+        }
     }
 }
 

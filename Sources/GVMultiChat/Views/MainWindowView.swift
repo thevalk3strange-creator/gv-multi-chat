@@ -52,6 +52,16 @@ struct MainWindowView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
+                if let issue = viewModel.notificationSettingsIssue {
+                    Button {
+                        viewModel.openSystemNotificationSettings()
+                    } label: {
+                        Label(issue.toolbarTitle, systemImage: "bell.badge.slash")
+                            .foregroundStyle(.orange)
+                    }
+                    .help("\(issue.statusMessage) Click to open macOS Notification Settings.")
+                }
+
                 if let account = viewModel.selectedAccount {
                     Button {
                         viewModel.toggleMute(accountID: account.id)

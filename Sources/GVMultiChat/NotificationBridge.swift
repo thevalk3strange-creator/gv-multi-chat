@@ -17,10 +17,12 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
     private let onMuteAccount: @MainActor (UUID) -> Void
     private let onAuthorizationDenied: @MainActor () -> Void
     private let onDeliveryStatus: @MainActor (String, Bool) -> Void
+    private let onSettingsIssueChange: @MainActor (NotificationSettingsIssue?) -> Void
 
     private var unreadGate = UnreadNotificationGate()
     private var isConfigured = false
     private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
+    private(set) var settingsIssue: NotificationSettingsIssue?
 
     /// `UNUserNotificationCenter.current()` asserts if called from an unbundled binary without `.app` + bundle ID.
     var canUseNotificationCenter: Bool {
@@ -35,13 +37,15 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         onQuickReply: @escaping @MainActor (NotificationPayload, String) async -> Void,
         onMuteAccount: @escaping @MainActor (UUID) -> Void,
         onAuthorizationDenied: @escaping @MainActor () -> Void,
-        onDeliveryStatus: @escaping @MainActor (String, Bool) -> Void
+        onDeliveryStatus: @escaping @MainActor (String, Bool) -> Void,
+        onSettingsIssueChange: @escaping @MainActor (NotificationSettingsIssue?) -> Void = { _ in }
     ) {
         self.onOpenNotification = onOpenNotification
         self.onQuickReply = onQuickReply
         self.onMuteAccount = onMuteAccount
         self.onAuthorizationDenied = onAuthorizationDenied
         self.onDeliveryStatus = onDeliveryStatus
+        self.onSettingsIssueChange = onSettingsIssueChange
         super.init()
     }
 
@@ -54,12 +58,36 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let initial = await Self.fetchAuthorizationStatus(from: center)
-            self.authorizationStatus = initial
-            if initial == .notDetermined {
+            var snapshot = await Self.fetchSettingsSnapshot(from: center)
+            self.applySettingsSnapshot(snapshot)
+            if snapshot.authorizationStatus == .notDetermined {
                 _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
-                self.authorizationStatus = await Self.fetchAuthorizationStatus(from: center)
+                snapshot = await Self.fetchSettingsSnapshot(from: center)
+                self.applySettingsSnapshot(snapshot)
             }
+        }
+    }
+
+    func refreshNotificationSettings() {
+        guard canUseNotificationCenter else { return }
+        let center = UNUserNotificationCenter.current()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let snapshot = await Self.fetchSettingsSnapshot(from: center)
+            self.applySettingsSnapshot(snapshot)
+        }
+    }
+
+    private func applySettingsSnapshot(_ snapshot: NotificationSettingsSnapshot) {
+        authorizationStatus = snapshot.authorizationStatus
+        let issue = NotificationCenterSupport.diagnose(
+            authorizationStatus: snapshot.authorizationStatus,
+            alertStyle: snapshot.alertStyle,
+            notificationCenterSetting: snapshot.notificationCenterSetting
+        )
+        if settingsIssue != issue {
+            settingsIssue = issue
+            onSettingsIssueChange(issue)
         }
     }
 
@@ -79,12 +107,16 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         for account: ChatAccount,
         signal: WebNotificationSignal,
         isAppWindowActive: Bool,
-        isSelectedAccount: Bool
+        isSelectedAccount: Bool,
+        activeConversationMatchesSender: Bool = false
     ) {
+        let hasSender = !signal.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard NotificationDeliveryPolicy.shouldDeliver(
             isAccountMuted: account.isMuted,
             isAppActive: isAppWindowActive,
-            isSelectedAccount: isSelectedAccount
+            isSelectedAccount: isSelectedAccount,
+            hasSpecificSender: hasSender,
+            activeConversationMatchesSender: activeConversationMatchesSender
         ) else { return }
 
         guard unreadGate.shouldDeliverWebNotification(
@@ -104,6 +136,45 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         deliver(
             account: account,
             rawTitle: signal.title,
+            rawBody: signal.body,
+            payload: payload,
+            reportErrors: false
+        )
+    }
+
+    func postDomIncomingMessageIfEligible(
+        for account: ChatAccount,
+        signal: IncomingDomMessageSignal,
+        isAppWindowActive: Bool,
+        isSelectedAccount: Bool,
+        activeConversationMatchesSender: Bool = false
+    ) {
+        let hasSender = !signal.sender.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard NotificationDeliveryPolicy.shouldDeliver(
+            isAccountMuted: account.isMuted,
+            isAppActive: isAppWindowActive,
+            isSelectedAccount: isSelectedAccount,
+            hasSpecificSender: hasSender,
+            activeConversationMatchesSender: activeConversationMatchesSender
+        ) else { return }
+
+        guard unreadGate.shouldDeliverDomMessage(
+            accountID: account.id,
+            sender: signal.sender,
+            body: signal.body
+        ) else { return }
+
+        let payload = NotificationPayload(
+            accountID: account.id,
+            notificationTitle: signal.sender,
+            notificationTag: signal.rowKey,
+            channelTemplate: account.template.rawValue,
+            notificationId: "",
+            isUnreadSummary: false
+        )
+        deliver(
+            account: account,
+            rawTitle: signal.sender,
             rawBody: signal.body,
             payload: payload,
             reportErrors: false
@@ -199,6 +270,8 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         content.title = cleanDisplayTitle
         content.body = cleanBody
         content.sound = .default
+        content.interruptionLevel = .active
+        content.relevanceScore = 1.0
         payload.apply(to: content)
 
         let request = UNNotificationRequest(
@@ -212,16 +285,16 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            var status = await Self.fetchAuthorizationStatus(from: center)
-            self.authorizationStatus = status
+            var snapshot = await Self.fetchSettingsSnapshot(from: center)
+            self.applySettingsSnapshot(snapshot)
 
-            if status == .notDetermined {
+            if snapshot.authorizationStatus == .notDetermined {
                 _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
-                status = await Self.fetchAuthorizationStatus(from: center)
-                self.authorizationStatus = status
+                snapshot = await Self.fetchSettingsSnapshot(from: center)
+                self.applySettingsSnapshot(snapshot)
             }
 
-            if status == .denied {
+            if snapshot.authorizationStatus == .denied {
                 if reportErrors {
                     self.onAuthorizationDenied()
                 }
@@ -330,6 +403,8 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         content.title = "\(account.name) — \(title)"
         content.body = body
         content.sound = .default
+        content.interruptionLevel = .active
+        content.relevanceScore = 1.0
         payload.apply(to: content)
 
         let request = UNNotificationRequest(
@@ -345,12 +420,30 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    private struct NotificationSettingsSnapshot: Sendable {
+        let authorizationStatus: UNAuthorizationStatus
+        let alertStyle: UNAlertStyle
+        let notificationCenterSetting: UNNotificationSetting
+    }
+
     private nonisolated static func fetchAuthorizationStatus(
         from center: UNUserNotificationCenter
     ) async -> UNAuthorizationStatus {
+        await fetchSettingsSnapshot(from: center).authorizationStatus
+    }
+
+    private nonisolated static func fetchSettingsSnapshot(
+        from center: UNUserNotificationCenter
+    ) async -> NotificationSettingsSnapshot {
         await withCheckedContinuation { continuation in
             center.getNotificationSettings { settings in
-                continuation.resume(returning: settings.authorizationStatus)
+                continuation.resume(
+                    returning: NotificationSettingsSnapshot(
+                        authorizationStatus: settings.authorizationStatus,
+                        alertStyle: settings.alertStyle,
+                        notificationCenterSetting: settings.notificationCenterSetting
+                    )
+                )
             }
         }
     }

@@ -154,6 +154,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     private let accountProvider: () -> ChatAccount?
     private let onUnreadSignal: (UUID, String?, Int) -> Void
     private let onWebNotification: (UUID, WebNotificationSignal) -> Void
+    private let onDomIncomingMessage: (UUID, IncomingDomMessageSignal) -> Void
     private let onOpenPopup: (UUID, WKWebView) -> Void
     private let onStatusMessage: (String, Bool) -> Void
     private let onNavigationStateChange: (UUID, WebNavigationState) -> Void
@@ -170,6 +171,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         accountProvider: @escaping () -> ChatAccount?,
         onUnreadSignal: @escaping (UUID, String?, Int) -> Void,
         onWebNotification: @escaping (UUID, WebNotificationSignal) -> Void,
+        onDomIncomingMessage: @escaping (UUID, IncomingDomMessageSignal) -> Void,
         onOpenPopup: @escaping (UUID, WKWebView) -> Void,
         onStatusMessage: @escaping (String, Bool) -> Void,
         onNavigationStateChange: @escaping (UUID, WebNavigationState) -> Void
@@ -178,6 +180,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         self.accountProvider = accountProvider
         self.onUnreadSignal = onUnreadSignal
         self.onWebNotification = onWebNotification
+        self.onDomIncomingMessage = onDomIncomingMessage
         self.onOpenPopup = onOpenPopup
         self.onStatusMessage = onStatusMessage
         self.onNavigationStateChange = onNavigationStateChange
@@ -280,6 +283,17 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             onWebNotification(
                 accountID,
                 WebNotificationSignal(title: title, body: body, tag: tag, notificationId: notificationId)
+            )
+        case "incomingMessage":
+            guard message.frameInfo.isMainFrame else { return }
+            let sender = (dict["sender"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sender.isEmpty else { return }
+            let body = (dict["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let badgeText = (dict["badgeText"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rowKey = (dict["rowKey"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            onDomIncomingMessage(
+                accountID,
+                IncomingDomMessageSignal(sender: sender, body: body, badgeText: badgeText, rowKey: rowKey)
             )
         default:
             break
