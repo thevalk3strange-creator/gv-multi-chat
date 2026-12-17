@@ -53,6 +53,7 @@ final class AppViewModel {
 
     private var bannerDismissTask: Task<Void, Never>?
     private var preloadTask: Task<Void, Never>?
+    private var unreadFallbackTasks: [UUID: Task<Void, Never>] = [:]
     private var didRunVerificationProbe = false
 
     init(
@@ -269,6 +270,7 @@ final class AppViewModel {
         accounts.removeAll(where: { $0.id == id })
         unreadCounts.removeValue(forKey: id)
         navigationStates.removeValue(forKey: id)
+        unreadFallbackTasks.removeValue(forKey: id)?.cancel()
         notificationBridge.resetAccountMonitor(accountID: id)
         if activePopup?.accountID == id {
             dismissPopup()
@@ -338,6 +340,7 @@ final class AppViewModel {
     func reloadSelectedAccount(bypassCache: Bool = false) {
         guard let selectedAccountID else { return }
         if bypassCache {
+            unreadFallbackTasks.removeValue(forKey: selectedAccountID)?.cancel()
             notificationBridge.resetAccountMonitor(accountID: selectedAccountID)
             notificationBridge.markAccountMonitorStarted(accountID: selectedAccountID)
         }
@@ -436,17 +439,18 @@ final class AppViewModel {
 
     // MARK: - Notification Click & Quick Reply
 
-    private func handleOpenNotification(payload: NotificationPayload) {
+    func handleOpenNotification(payload: NotificationPayload) {
         NSApp.activate()
         AppDelegate.restoreMainWindowIfPresent()
         selectAccount(id: payload.accountID)
 
         guard !payload.isUnreadSummary,
+              let account = account(withID: payload.accountID),
               let webView = webViewPool.existingWebView(for: payload.accountID) else {
             return
         }
-        Task { @MainActor in
-            await triggerStoredWebNotificationClick(in: webView, payload: payload)
+        Task { @MainActor [weak self] in
+            await self?.openConversation(in: webView, payload: payload, account: account)
         }
     }
 
@@ -493,11 +497,11 @@ final class AppViewModel {
             account: account
         )
 
-        // If the open chat doesn't match yet, try triggering the stored Web Notification's
-        // onclick handler so the SPA navigates directly to the notification's conversation.
+        // If the open chat doesn't match yet, open the exact notification conversation first,
+        // then re-verify the active conversation header before inserting or submitting any reply.
         if !matchResult.isMatched {
-            let triggered = await triggerStoredWebNotificationClick(in: webView, payload: payload)
-            if triggered {
+            let opened = await openConversation(in: webView, payload: payload, account: account)
+            if opened {
                 for delayMs in [450, 350] {
                     try? await Task.sleep(for: .milliseconds(delayMs))
                     matchResult = await evaluateConversationMatch(
@@ -578,20 +582,153 @@ final class AppViewModel {
         )
     }
 
+    private enum LatestUnreadScrapeOutcome {
+        case incoming(IncomingDomMessageSignal)
+        case suppressedMutedOrOutgoing
+        case none
+    }
+
+    private struct NotificationDomLookup {
+        let sender: String
+        let body: String
+        let conversationHref: String?
+        let conversationId: String?
+        let isMuted: Bool
+        let isOutgoing: Bool
+    }
+
+    private struct OpenConversationScriptResult {
+        let ok: Bool
+        let strategy: String
+        let needsConfirm: Bool
+    }
+
     @discardableResult
-    private func triggerStoredWebNotificationClick(
+    func openConversation(
         in webView: WKWebView,
-        payload: NotificationPayload
+        payload: NotificationPayload,
+        account: ChatAccount
     ) async -> Bool {
-        let js = QuickReplyScriptBuilder.triggerNotificationClickJS(
-            notificationId: payload.notificationId,
-            tag: payload.notificationTag,
-            title: payload.notificationTitle
+        let validatedThreadURL = ConversationNavigationValidator.validatedSameOriginThreadURL(
+            payload.conversationHref,
+            currentPageURL: webView.url,
+            accountURL: account.url
         )
-        guard let result = try? await webView.evaluateJavaScript(js) else {
-            return false
+
+        let firstResult = await runOpenConversationScript(
+            in: webView,
+            template: account.template,
+            payload: payload,
+            validatedThreadURL: validatedThreadURL,
+            allowNotificationClick: true
+        )
+
+        if firstResult.ok {
+            if firstResult.strategy == "webNotificationClick" && firstResult.needsConfirm {
+                try? await Task.sleep(for: .milliseconds(120))
+                let match = await evaluateConversationMatch(
+                    in: webView,
+                    payload: payload,
+                    account: account
+                )
+                if match.isMatched {
+                    return true
+                }
+            } else {
+                return true
+            }
         }
-        return (result as? Bool) ?? (result as? NSNumber)?.boolValue ?? false
+
+        try? await Task.sleep(for: .milliseconds(250))
+        let retryResult = await runOpenConversationScript(
+            in: webView,
+            template: account.template,
+            payload: payload,
+            validatedThreadURL: validatedThreadURL,
+            allowNotificationClick: false
+        )
+        return retryResult.ok
+    }
+
+    private func runOpenConversationScript(
+        in webView: WKWebView,
+        template: ChannelTemplate,
+        payload: NotificationPayload,
+        validatedThreadURL: String?,
+        allowNotificationClick: Bool
+    ) async -> OpenConversationScriptResult {
+        let js = QuickReplyScriptBuilder.openConversationJS(
+            for: template,
+            payload: payload,
+            validatedThreadURL: validatedThreadURL,
+            allowNotificationClick: allowNotificationClick
+        )
+        guard let raw = try? await webView.evaluateJavaScript(js) as? [String: Any] else {
+            return OpenConversationScriptResult(ok: false, strategy: "evalFailed", needsConfirm: false)
+        }
+        let ok = (raw["ok"] as? Bool) ?? (raw["ok"] as? NSNumber)?.boolValue ?? false
+        let strategy = raw["strategy"] as? String ?? ""
+        let needsConfirm = (raw["needsConfirm"] as? Bool) ?? (raw["needsConfirm"] as? NSNumber)?.boolValue ?? false
+        return OpenConversationScriptResult(ok: ok, strategy: strategy, needsConfirm: needsConfirm)
+    }
+
+    private func scrapeLatestUnread(
+        in webView: WKWebView,
+        template: ChannelTemplate
+    ) async -> LatestUnreadScrapeOutcome {
+        let js = QuickReplyScriptBuilder.scrapeLatestUnreadJS(for: template)
+        guard let dict = try? await webView.evaluateJavaScript(js) as? [String: Any],
+              let kind = dict["kind"] as? String else {
+            return .none
+        }
+        switch kind {
+        case "suppressed_muted":
+            return .suppressedMutedOrOutgoing
+        case "incoming":
+            let sender = (dict["sender"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sender.isEmpty else { return .none }
+            let signal = IncomingDomMessageSignal(
+                sender: sender,
+                body: (dict["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                badgeText: (dict["badgeText"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                rowKey: (dict["rowKey"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                conversationHref: dict["conversationHref"] as? String,
+                conversationId: dict["conversationId"] as? String
+            )
+            return .incoming(signal)
+        default:
+            return .none
+        }
+    }
+
+    private func scrapeConversationForNotification(
+        in webView: WKWebView,
+        template: ChannelTemplate,
+        title: String,
+        tag: String
+    ) async -> NotificationDomLookup? {
+        let js = QuickReplyScriptBuilder.scrapeConversationForNotificationJS(
+            for: template,
+            title: title,
+            tag: tag
+        )
+        guard let dict = try? await webView.evaluateJavaScript(js) as? [String: Any] else {
+            return nil
+        }
+        let sender = (dict["sender"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = (dict["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let href = NotificationPayload.normalizedOptional(dict["conversationHref"] as? String)
+        let convId = NotificationPayload.normalizedOptional(dict["conversationId"] as? String)
+        let isMuted = (dict["isMuted"] as? Bool) ?? (dict["isMuted"] as? NSNumber)?.boolValue ?? false
+        let isOutgoing = (dict["isOutgoing"] as? Bool) ?? (dict["isOutgoing"] as? NSNumber)?.boolValue ?? false
+        return NotificationDomLookup(
+            sender: sender,
+            body: body,
+            conversationHref: href,
+            conversationId: convId,
+            isMuted: isMuted,
+            isOutgoing: isOutgoing
+        )
     }
 
     private func evaluateConversationMatch(
@@ -657,25 +794,142 @@ final class AppViewModel {
     private func handleUnreadSignal(accountID: UUID, title: String?, domCount: Int) {
         let previous = unreadCounts[accountID] ?? 0
         let updated = UnreadTitleParser.effectiveCount(title: title, domCount: domCount)
-        if previous != updated {
-            unreadCounts[accountID] = updated
-            notificationBridge.updateDockBadge(totalUnread: totalUnreadCount)
-            if let account = account(withID: accountID) {
-                notificationBridge.postUnreadIncreaseIfEligible(
-                    for: account,
+        guard previous != updated else { return }
+
+        unreadCounts[accountID] = updated
+        notificationBridge.updateDockBadge(totalUnread: totalUnreadCount)
+
+        guard updated > previous else {
+            unreadFallbackTasks.removeValue(forKey: accountID)?.cancel()
+            return
+        }
+
+        unreadFallbackTasks.removeValue(forKey: accountID)?.cancel()
+        unreadFallbackTasks[accountID] = Task { @MainActor [weak self] in
+            // Allow real-time DOM observer / Web Notification signals to arrive and win first.
+            try? await Task.sleep(for: .milliseconds(420))
+            guard !Task.isCancelled, let self else { return }
+            self.unreadFallbackTasks.removeValue(forKey: accountID)
+
+            guard let account = self.account(withID: accountID), !account.isMuted else { return }
+            guard self.notificationBridge.isPastSettleWindow(for: accountID) else { return }
+            guard !self.notificationBridge.hasRecentRichNotification(for: accountID, within: 3.0) else {
+                return
+            }
+
+            if let webView = self.webViewPool.existingWebView(for: accountID) {
+                let outcome = await self.scrapeLatestUnread(in: webView, template: account.template)
+                guard !Task.isCancelled else { return }
+                switch outcome {
+                case .incoming(let domSignal):
+                    self.handleDomIncomingMessage(accountID: accountID, signal: domSignal)
+                    return
+                case .suppressedMutedOrOutgoing:
+                    // Unread increase came from a muted or self-sent thread — strictly suppress generic fallback.
+                    return
+                case .none:
+                    break
+                }
+            }
+
+            guard !self.notificationBridge.hasRecentRichNotification(for: accountID, within: 3.0) else {
+                return
+            }
+            if let freshAccount = self.account(withID: accountID) {
+                self.notificationBridge.postUnreadIncreaseIfEligible(
+                    for: freshAccount,
                     previousCount: previous,
                     newCount: updated,
-                    isAppWindowActive: isAppWindowActive,
-                    isSelectedAccount: selectedAccountID == accountID
+                    isAppWindowActive: self.isAppWindowActive,
+                    isSelectedAccount: self.selectedAccountID == accountID
                 )
             }
         }
     }
 
     private func handleWebNotification(accountID: UUID, signal: WebNotificationSignal) {
-        evaluateSenderAndDeliver(accountID: accountID, senderTitle: signal.title) { [weak self] account, active, selected, matched in
+        unreadFallbackTasks.removeValue(forKey: accountID)?.cancel()
+        guard let account = account(withID: accountID) else { return }
+
+        let needsBodyOrTitle = NotificationContentFormatter.isGenericBody(signal.body)
+            || NotificationContentFormatter.isGenericSenderTitle(
+                signal.title,
+                accountName: account.name,
+                templateDisplayName: account.template.displayName
+            )
+        let needsNavMeta = signal.conversationHref == nil && signal.conversationId == nil
+
+        if (needsBodyOrTitle || needsNavMeta),
+           let webView = webViewPool.existingWebView(for: accountID) {
+            Task { @MainActor [weak self] in
+                guard let self, let freshAccount = self.account(withID: accountID) else { return }
+                var resolvedSignal = signal
+
+                if let domMatch = await self.scrapeConversationForNotification(
+                    in: webView,
+                    template: freshAccount.template,
+                    title: signal.title,
+                    tag: signal.tag
+                ) {
+                    if domMatch.isOutgoing || (needsBodyOrTitle && domMatch.isMuted) {
+                        return
+                    }
+                    let nextTitle = NotificationContentFormatter.isGenericSenderTitle(
+                        signal.title,
+                        accountName: freshAccount.name,
+                        templateDisplayName: freshAccount.template.displayName
+                    ) && !domMatch.sender.isEmpty ? domMatch.sender : signal.title
+                    let nextBody = NotificationContentFormatter.isGenericBody(signal.body) && !domMatch.body.isEmpty
+                        ? domMatch.body
+                        : signal.body
+                    resolvedSignal = WebNotificationSignal(
+                        title: nextTitle,
+                        body: nextBody,
+                        tag: signal.tag,
+                        notificationId: signal.notificationId,
+                        conversationHref: signal.conversationHref ?? domMatch.conversationHref,
+                        conversationId: signal.conversationId ?? domMatch.conversationId
+                    )
+                } else if NotificationContentFormatter.isGenericSenderTitle(
+                    signal.title,
+                    accountName: freshAccount.name,
+                    templateDisplayName: freshAccount.template.displayName
+                ) {
+                    switch await self.scrapeLatestUnread(in: webView, template: freshAccount.template) {
+                    case .suppressedMutedOrOutgoing:
+                        return
+                    case .incoming(let latest):
+                        resolvedSignal = WebNotificationSignal(
+                            title: latest.sender,
+                            body: NotificationContentFormatter.isGenericBody(signal.body) && !latest.body.isEmpty
+                                ? latest.body
+                                : signal.body,
+                            tag: signal.tag,
+                            notificationId: signal.notificationId,
+                            conversationHref: signal.conversationHref ?? latest.conversationHref,
+                            conversationId: signal.conversationId ?? latest.conversationId
+                        )
+                    case .none:
+                        break
+                    }
+                }
+
+                self.evaluateSenderAndDeliver(accountID: accountID, senderTitle: resolvedSignal.title) { [weak self] acc, active, selected, matched in
+                    self?.notificationBridge.postWebNotificationIfEligible(
+                        for: acc,
+                        signal: resolvedSignal,
+                        isAppWindowActive: active,
+                        isSelectedAccount: selected,
+                        activeConversationMatchesSender: matched
+                    )
+                }
+            }
+            return
+        }
+
+        evaluateSenderAndDeliver(accountID: accountID, senderTitle: signal.title) { [weak self] acc, active, selected, matched in
             self?.notificationBridge.postWebNotificationIfEligible(
-                for: account,
+                for: acc,
                 signal: signal,
                 isAppWindowActive: active,
                 isSelectedAccount: selected,
@@ -685,6 +939,7 @@ final class AppViewModel {
     }
 
     private func handleDomIncomingMessage(accountID: UUID, signal: IncomingDomMessageSignal) {
+        unreadFallbackTasks.removeValue(forKey: accountID)?.cancel()
         evaluateSenderAndDeliver(accountID: accountID, senderTitle: signal.sender) { [weak self] account, active, selected, matched in
             self?.notificationBridge.postDomIncomingMessageIfEligible(
                 for: account,
@@ -914,14 +1169,16 @@ final class AppViewModel {
             <head><title>Messenger</title></head>
             <body>
               <div style="display:flex;height:600px;">
-                <div role="navigation" aria-label="Chats" style="width:300px;">
-                  <div role="row" data-thread-id="thread-bot">
-                    <span style="font-weight:400;">Support Bot</span>
-                    <span style="font-weight:400;">Đã giải quyết xong</span>
+                <div role="grid" aria-label="Chats" style="width:300px;">
+                  <div role="row" data-thread-id="thread-cskh">
+                    <a href="/t/11223344/" role="link" onclick="event.preventDefault(); document.getElementById('msg-active-header').textContent='Chăm sóc khách hàng - Gấm Vóc';">
+                      <span style="font-weight:400;">Chăm sóc khách hàng - Gấm Vóc</span><br>
+                      <span style="font-weight:400;">Đang hỗ trợ khách</span>
+                    </a>
                   </div>
                 </div>
                 <div role="main" style="flex:1;">
-                  <header><h1>Team Chat</h1></header>
+                  <header><h1 id="msg-active-header">Chăm sóc khách hàng - Gấm Vóc</h1></header>
                   <div role="textbox" contenteditable="true" style="width:300px;height:40px;"></div>
                 </div>
               </div>
@@ -930,10 +1187,10 @@ final class AppViewModel {
             """
 
             selectedWebView.stopLoading()
-            selectedWebView.loadHTMLString(zaloMockHTML, baseURL: selectedAccount.url)
+            selectedWebView.loadHTMLString(zaloMockHTML, baseURL: selectedAccount.template.defaultURL)
             if backgroundWebView !== selectedWebView {
                 backgroundWebView.stopLoading()
-                backgroundWebView.loadHTMLString(messengerMockHTML, baseURL: backgroundAccount.url)
+                backgroundWebView.loadHTMLString(messengerMockHTML, baseURL: backgroundAccount.template.defaultURL)
             }
 
             try? await Task.sleep(for: .milliseconds(1200))
@@ -942,7 +1199,7 @@ final class AppViewModel {
             let initialDelivered = await self.notificationBridge.fetchDeliveredNotificationsSummary()
             var seenIdentifiers = Set(initialDelivered.compactMap { $0["identifier"] })
 
-            // 1. Trigger incoming message from "Phúc Vinh" on the SELECTED tab while "Nguyễn Văn Ánh" is open.
+            // 1. Trigger incoming message from "Phúc Vinh" on the SELECTED Zalo tab while "Nguyễn Văn Ánh" is open.
             let tStartSameTab = Date()
             let injectSelectedJS = """
             (function() {
@@ -951,6 +1208,9 @@ final class AppViewModel {
               row.className = 'conv-item unread';
               row.setAttribute('data-id', 'conv-phuc-vinh-1');
               row.setAttribute('data-unread', 'true');
+              row.onclick = function() {
+                document.querySelector('main .header-title').textContent = 'Phúc Vinh';
+              };
               row.innerHTML = '<div class="conv-item-title__name">Phúc Vinh</div>' +
                 '<div class="conv-item-body__main">Chào shop, tin nhắn mới của Phúc Vinh đây!</div>' +
                 '<span class="conv-unread">1</span>';
@@ -979,18 +1239,24 @@ final class AppViewModel {
                 }
             }
 
-            // 2. Trigger incoming message from "Phúc Vinh" on the BACKGROUND Messenger tab while Zalo is active.
+            // 2. Trigger incoming message from "Phúc Vinh" on the BACKGROUND Messenger tab
+            // while "Chăm sóc khách hàng - Gấm Vóc" is open in Messenger and Zalo is selected.
             let tStartBackground = Date()
             let injectBackgroundJS = """
             (function() {
-              var nav = document.querySelector('[role="navigation"]');
+              var grid = document.querySelector('[role="grid"]');
               var row = document.createElement('div');
               row.setAttribute('role', 'row');
               row.setAttribute('data-thread-id', 'thread-phuc-vinh-bg');
-              row.setAttribute('aria-label', '1 unread message');
-              row.innerHTML = '<span style="font-weight:700;">Phúc Vinh</span><br>' +
-                '<span style="font-weight:700;">Tin nhắn Messenger mới từ Phúc Vinh!</span>';
-              nav.insertBefore(row, nav.firstChild);
+              row.innerHTML = '<a href="/t/99887766/" role="link">' +
+                '<span style="font-weight:700;">Phúc Vinh</span><br>' +
+                '<span style="font-weight:700;">Anh ơi kiểm tra giúp em đơn 1952 nhé</span>' +
+                '</a>';
+              row.querySelector('a').addEventListener('click', function(ev) {
+                ev.preventDefault();
+                document.getElementById('msg-active-header').textContent = 'Phúc Vinh';
+              });
+              grid.insertBefore(row, grid.firstChild);
             })();
             """
             _ = try? await backgroundWebView.evaluateJavaScript(injectBackgroundJS)
@@ -1015,7 +1281,58 @@ final class AppViewModel {
                 }
             }
 
-            // 3. Verify same-conversation suppression when viewing "Nguyễn Văn Ánh" actively.
+            // 3. Verify muted Zalo group, muted Messenger thread, and outgoing messages emit 0 notifications.
+            let injectMutedAndOutgoingJS = """
+            (function() {
+              var zaloList = document.getElementById('conv-list');
+              var mutedZalo = document.createElement('div');
+              mutedZalo.className = 'conv-item unread';
+              mutedZalo.setAttribute('data-id', 'conv-zalo-muted');
+              mutedZalo.setAttribute('data-unread', 'true');
+              mutedZalo.innerHTML = '<div class="conv-item-title__name">Nhóm Sale Đã Mute <i class="fa fa-bell-slash" title="Tắt thông báo"></i></div>' +
+                '<div class="conv-item-body__main">Tin nhắn từ nhóm đã tắt thông báo</div>' +
+                '<span class="conv-unread --grey">5</span>';
+              zaloList.insertBefore(mutedZalo, zaloList.firstChild);
+
+              var selfZalo = document.createElement('div');
+              selfZalo.className = 'conv-item unread';
+              selfZalo.setAttribute('data-id', 'conv-zalo-self');
+              selfZalo.setAttribute('data-unread', 'true');
+              selfZalo.innerHTML = '<div class="conv-item-title__name">Khách Tự Gửi</div>' +
+                '<div class="conv-item-body__main">Bạn: Ok shop gửi ngay</div>' +
+                '<span class="conv-unread">1</span>';
+              zaloList.insertBefore(selfZalo, zaloList.firstChild);
+              document.title = '(105) Zalo';
+            })();
+            """
+            _ = try? await selectedWebView.evaluateJavaScript(injectMutedAndOutgoingJS)
+
+            let injectMutedMessengerJS = """
+            (function() {
+              var grid = document.querySelector('[role="grid"]');
+              var mutedMsg = document.createElement('div');
+              mutedMsg.setAttribute('role', 'row');
+              mutedMsg.setAttribute('data-thread-id', 'thread-muted-msg');
+              mutedMsg.innerHTML = '<a href="/t/555555/" role="link">' +
+                '<span style="font-weight:700;">Nhóm Messenger Mute</span><br>' +
+                '<span style="font-weight:700;">Spam từ nhóm mute</span>' +
+                '</a><div aria-label="Muted" title="Notifications off"></div>';
+              grid.insertBefore(mutedMsg, grid.firstChild);
+            })();
+            """
+            _ = try? await backgroundWebView.evaluateJavaScript(injectMutedMessengerJS)
+            try? await Task.sleep(for: .milliseconds(1100))
+            let afterMutedAndOutgoing = await self.notificationBridge.fetchDeliveredNotificationsSummary()
+            let newAfterMuted = afterMutedAndOutgoing.filter {
+                let id = $0["identifier"] ?? ""
+                return !seenIdentifiers.contains(id)
+            }
+            let mutedOrOutgoingLeaked = !newAfterMuted.isEmpty
+            for item in newAfterMuted {
+                if let id = item["identifier"] { seenIdentifiers.insert(id) }
+            }
+
+            // 4. Verify same-conversation suppression when viewing "Nguyễn Văn Ánh" actively.
             NSApp.activate()
             try? await Task.sleep(for: .milliseconds(150))
             let injectSameThreadJS = """
@@ -1039,6 +1356,31 @@ final class AppViewModel {
                 return !seenIdentifiers.contains(id) && ($0["title"] ?? "").contains("Nguyễn Văn Ánh")
             })
 
+            // 5. Simulate clicking the delivered background Messenger notification and verify exact thread opens.
+            let messengerActiveHeaderBeforeClick = (try? await backgroundWebView.evaluateJavaScript(
+                "document.getElementById('msg-active-header').textContent"
+            ) as? String) ?? ""
+            var messengerActiveHeaderAfterClick = ""
+            var clickSwitchedAccount = false
+            if let bgMatch = backgroundMatch {
+                let clickPayload = NotificationPayload(
+                    accountID: backgroundAccount.id,
+                    notificationTitle: bgMatch["title"] ?? "Phúc Vinh",
+                    notificationTag: bgMatch["notificationTag"] ?? "",
+                    channelTemplate: backgroundAccount.template.rawValue,
+                    notificationId: "",
+                    isUnreadSummary: false,
+                    conversationHref: bgMatch["conversationHref"],
+                    conversationId: bgMatch["conversationId"]
+                )
+                self.handleOpenNotification(payload: clickPayload)
+                try? await Task.sleep(for: .milliseconds(500))
+                clickSwitchedAccount = (self.selectedAccountID == backgroundAccount.id)
+                messengerActiveHeaderAfterClick = (try? await backgroundWebView.evaluateJavaScript(
+                    "document.getElementById('msg-active-header').textContent"
+                ) as? String) ?? ""
+            }
+
             let report: [String: Any] = [
                 "authorizationStatusRaw": authStatus.rawValue,
                 "totalAccounts": self.accounts.count,
@@ -1050,14 +1392,22 @@ final class AppViewModel {
                 "sameTabDifferentThreadDelivered": sameTabMatch != nil,
                 "sameTabDifferentThreadLatencyMs": sameTabLatencyMs,
                 "sameTabTitle": sameTabMatch?["title"] ?? "",
+                "sameTabSubtitle": sameTabMatch?["subtitle"] ?? "",
                 "sameTabBody": sameTabMatch?["body"] ?? "",
                 "sameTabCategory": sameTabMatch?["categoryIdentifier"] ?? "",
                 "backgroundTabDelivered": backgroundMatch != nil,
                 "backgroundTabLatencyMs": backgroundLatencyMs,
                 "backgroundTabTitle": backgroundMatch?["title"] ?? "",
+                "backgroundTabSubtitle": backgroundMatch?["subtitle"] ?? "",
                 "backgroundTabBody": backgroundMatch?["body"] ?? "",
+                "backgroundTabConversationHref": backgroundMatch?["conversationHref"] ?? "",
+                "backgroundTabConversationId": backgroundMatch?["conversationId"] ?? "",
                 "backgroundTabCategory": backgroundMatch?["categoryIdentifier"] ?? "",
-                "sameThreadSuppressed": self.isAppWindowActive ? !sameThreadDelivered : true
+                "mutedAndOutgoingSuppressed": !mutedOrOutgoingLeaked,
+                "sameThreadSuppressed": self.isAppWindowActive ? !sameThreadDelivered : true,
+                "clickSwitchedAccount": clickSwitchedAccount,
+                "messengerHeaderBeforeClick": messengerActiveHeaderBeforeClick,
+                "messengerHeaderAfterClick": messengerActiveHeaderAfterClick
             ]
             if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
                 try? data.write(to: URL(fileURLWithPath: outputPath), options: .atomic)

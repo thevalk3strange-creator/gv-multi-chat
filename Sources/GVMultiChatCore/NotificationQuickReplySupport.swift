@@ -36,12 +36,23 @@ public struct WebNotificationSignal: Equatable, Sendable {
     public let body: String
     public let tag: String
     public let notificationId: String
+    public let conversationHref: String?
+    public let conversationId: String?
 
-    public init(title: String, body: String, tag: String = "", notificationId: String = "") {
+    public init(
+        title: String,
+        body: String,
+        tag: String = "",
+        notificationId: String = "",
+        conversationHref: String? = nil,
+        conversationId: String? = nil
+    ) {
         self.title = title
         self.body = body
         self.tag = tag
         self.notificationId = notificationId
+        self.conversationHref = NotificationPayload.normalizedOptional(conversationHref)
+        self.conversationId = NotificationPayload.normalizedOptional(conversationId)
     }
 }
 
@@ -52,12 +63,23 @@ public struct IncomingDomMessageSignal: Equatable, Sendable {
     public let body: String
     public let badgeText: String
     public let rowKey: String
+    public let conversationHref: String?
+    public let conversationId: String?
 
-    public init(sender: String, body: String, badgeText: String = "", rowKey: String = "") {
+    public init(
+        sender: String,
+        body: String,
+        badgeText: String = "",
+        rowKey: String = "",
+        conversationHref: String? = nil,
+        conversationId: String? = nil
+    ) {
         self.sender = sender
         self.body = body
         self.badgeText = badgeText
         self.rowKey = rowKey
+        self.conversationHref = NotificationPayload.normalizedOptional(conversationHref)
+        self.conversationId = NotificationPayload.normalizedOptional(conversationId)
     }
 }
 
@@ -71,6 +93,8 @@ public struct NotificationPayload: Codable, Equatable, Sendable {
         public static let channelTemplate = "channelTemplate"
         public static let notificationId = "notificationId"
         public static let isUnreadSummary = "isUnreadSummary"
+        public static let conversationHref = "conversationHref"
+        public static let conversationId = "conversationId"
     }
 
     public let accountID: UUID
@@ -79,6 +103,18 @@ public struct NotificationPayload: Codable, Equatable, Sendable {
     public let channelTemplate: String
     public let notificationId: String
     public let isUnreadSummary: Bool
+    public let conversationHref: String?
+    public let conversationId: String?
+
+    public var senderName: String { notificationTitle }
+
+    public static func normalizedOptional(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
 
     public init(
         accountID: UUID,
@@ -86,7 +122,9 @@ public struct NotificationPayload: Codable, Equatable, Sendable {
         notificationTag: String = "",
         channelTemplate: String,
         notificationId: String = "",
-        isUnreadSummary: Bool = false
+        isUnreadSummary: Bool = false,
+        conversationHref: String? = nil,
+        conversationId: String? = nil
     ) {
         self.accountID = accountID
         self.notificationTitle = notificationTitle
@@ -94,6 +132,8 @@ public struct NotificationPayload: Codable, Equatable, Sendable {
         self.channelTemplate = channelTemplate
         self.notificationId = notificationId
         self.isUnreadSummary = isUnreadSummary
+        self.conversationHref = Self.normalizedOptional(conversationHref)
+        self.conversationId = Self.normalizedOptional(conversationId)
     }
 
     public init?(userInfo: [AnyHashable: Any]) {
@@ -108,6 +148,8 @@ public struct NotificationPayload: Codable, Equatable, Sendable {
         let isUnreadSummary = (userInfo[UserInfoKey.isUnreadSummary] as? Bool)
             ?? (userInfo[UserInfoKey.isUnreadSummary] as? NSNumber)?.boolValue
             ?? false
+        let conversationHref = Self.normalizedOptional(userInfo[UserInfoKey.conversationHref] as? String)
+        let conversationId = Self.normalizedOptional(userInfo[UserInfoKey.conversationId] as? String)
 
         self.init(
             accountID: accountID,
@@ -115,12 +157,14 @@ public struct NotificationPayload: Codable, Equatable, Sendable {
             notificationTag: tag,
             channelTemplate: template,
             notificationId: notificationId,
-            isUnreadSummary: isUnreadSummary
+            isUnreadSummary: isUnreadSummary,
+            conversationHref: conversationHref,
+            conversationId: conversationId
         )
     }
 
     public func toUserInfo() -> [String: Any] {
-        [
+        var info: [String: Any] = [
             UserInfoKey.accountID: accountID.uuidString,
             UserInfoKey.notificationTitle: notificationTitle,
             UserInfoKey.notificationTag: notificationTag,
@@ -128,11 +172,195 @@ public struct NotificationPayload: Codable, Equatable, Sendable {
             UserInfoKey.notificationId: notificationId,
             UserInfoKey.isUnreadSummary: isUnreadSummary
         ]
+        if let conversationHref {
+            info[UserInfoKey.conversationHref] = conversationHref
+        }
+        if let conversationId {
+            info[UserInfoKey.conversationId] = conversationId
+        }
+        return info
     }
 
     public func apply(to content: UNMutableNotificationContent) {
         content.categoryIdentifier = NotificationCategoryConfig.categoryIdentifier
         content.userInfo = toUserInfo()
+    }
+}
+
+/// Formats desktop notification `title`, `subtitle`, and `body` consistently so sender name,
+/// channel/account name, and real message text are presented cleanly without generic placeholders.
+public enum NotificationContentFormatter {
+    public struct FormattedContent: Equatable, Sendable {
+        public let title: String
+        public let subtitle: String
+        public let body: String
+    }
+
+    private static let genericBodies: Set<String> = [
+        "new message",
+        "new messages",
+        "new message received",
+        "you have a new message",
+        "you received a new message",
+        "tin nhắn mới",
+        "bạn có tin nhắn mới",
+        "có tin nhắn mới",
+        "notification",
+        "new notification"
+    ]
+
+    private static let genericCountBodyRegex = try! NSRegularExpression(
+        pattern: #"^(?:you have\s+)?\d+\s+new\s+messages?$|^(?:bạn có\s+)?\d+\s+tin nhắn mới$"#,
+        options: [.caseInsensitive]
+    )
+
+    public static func format(
+        accountName: String,
+        senderTitle: String,
+        messageBody: String,
+        isUnreadSummary: Bool
+    ) -> FormattedContent {
+        let cleanAccount = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSender = senderTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBody = messageBody.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let title: String
+        let subtitle: String
+        if !isUnreadSummary, !cleanSender.isEmpty {
+            title = truncated(cleanSender, limit: 200)
+            if !cleanAccount.isEmpty,
+               cleanSender.caseInsensitiveCompare(cleanAccount) != .orderedSame {
+                subtitle = truncated(cleanAccount, limit: 120)
+            } else {
+                subtitle = ""
+            }
+        } else {
+            title = truncated(cleanAccount.isEmpty ? "GV MultiChat" : cleanAccount, limit: 200)
+            subtitle = ""
+        }
+
+        let body = truncated(cleanBody.isEmpty ? "New message" : cleanBody, limit: 500)
+        return FormattedContent(title: title, subtitle: subtitle, body: body)
+    }
+
+    public static func isGenericBody(_ body: String) -> Bool {
+        let normalized = ConversationMatcher.normalizeText(body)
+        if normalized.isEmpty || genericBodies.contains(normalized) {
+            return true
+        }
+        let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        return genericCountBodyRegex.firstMatch(in: normalized, range: range) != nil
+    }
+
+    public static func isGenericSenderTitle(
+        _ title: String,
+        accountName: String,
+        templateDisplayName: String
+    ) -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let normalizedAccount = ConversationMatcher.normalizeText(accountName)
+        let normalizedTitle = ConversationMatcher.normalizeText(trimmed)
+        if !normalizedAccount.isEmpty && normalizedTitle == normalizedAccount {
+            return true
+        }
+        return ConversationMatcher.normalizedSenderCandidates(
+            from: trimmed,
+            templateDisplayName: templateDisplayName
+        ).isEmpty
+    }
+
+    private static func truncated(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        return String(text.prefix(limit - 1)) + "…"
+    }
+}
+
+/// Validates thread URLs/hrefs extracted from DOM or Web Notifications before SPA/location fallback navigation.
+public enum ConversationNavigationValidator {
+    private static let blockedSchemes: Set<String> = [
+        "javascript", "data", "vbscript", "file", "blob", "about"
+    ]
+
+    /// Returns a safe same-origin URL string (relative `#hash`, relative `/path...`, or verified same-origin `http(s)` URL),
+    /// or `nil` if the input is unsafe, malformed, or cross-origin.
+    public static func validatedSameOriginThreadURL(
+        _ rawHref: String?,
+        currentPageURL: URL?,
+        accountURL: URL?
+    ) -> String? {
+        guard let raw = rawHref?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+
+        if raw.contains(where: { $0.isNewline || $0.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) }) {
+            return nil
+        }
+
+        let lower = raw.lowercased()
+        for blocked in blockedSchemes {
+            if lower.hasPrefix("\(blocked):") {
+                return nil
+            }
+        }
+
+        if raw.hasPrefix("//") || raw.contains("\\") {
+            return nil
+        }
+
+        if raw.hasPrefix("#") {
+            return raw.count > 1 && !raw.contains(where: \.isWhitespace) ? raw : nil
+        }
+
+        guard let baseURL = preferredOriginBase(currentPageURL: currentPageURL, accountURL: accountURL) else {
+            // Without a known HTTP(S) origin, only safe relative paths are permitted.
+            if raw.hasPrefix("/"), !raw.contains(where: \.isWhitespace) {
+                return raw
+            }
+            return nil
+        }
+
+        guard let resolved = URL(string: raw, relativeTo: baseURL)?.absoluteURL,
+              let scheme = resolved.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              isSameOrigin(resolved, baseURL) else {
+            return nil
+        }
+
+        return resolved.absoluteString
+    }
+
+    private static func preferredOriginBase(currentPageURL: URL?, accountURL: URL?) -> URL? {
+        for candidate in [currentPageURL, accountURL] {
+            guard let url = candidate,
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = url.host,
+                  !host.isEmpty else {
+                continue
+            }
+            return url
+        }
+        return nil
+    }
+
+    private static func isSameOrigin(_ lhs: URL, _ rhs: URL) -> Bool {
+        guard let lhsScheme = lhs.scheme?.lowercased(),
+              let rhsScheme = rhs.scheme?.lowercased(),
+              lhsScheme == rhsScheme,
+              let lhsHost = lhs.host?.lowercased(),
+              let rhsHost = rhs.host?.lowercased(),
+              lhsHost == rhsHost else {
+            return false
+        }
+        let lhsPort = lhs.port ?? defaultPort(for: lhsScheme)
+        let rhsPort = rhs.port ?? defaultPort(for: rhsScheme)
+        return lhsPort == rhsPort
+    }
+
+    private static func defaultPort(for scheme: String) -> Int {
+        scheme == "https" ? 443 : 80
     }
 }
 
@@ -192,6 +420,7 @@ public struct UnreadNotificationGate: Sendable {
     private var recentWebByKey: [WebKey: Date] = [:]
     private var recentRichByKey: [RichKey: Date] = [:]
     private var lastNotificationByAccount: [UUID: Date] = [:]
+    private var lastRichNotificationByAccount: [UUID: Date] = [:]
 
     public init(
         settleInterval: TimeInterval = 5.0,
@@ -214,8 +443,23 @@ public struct UnreadNotificationGate: Sendable {
     public mutating func reset(for accountID: UUID) {
         monitorStartedAt.removeValue(forKey: accountID)
         lastNotificationByAccount.removeValue(forKey: accountID)
+        lastRichNotificationByAccount.removeValue(forKey: accountID)
         recentWebByKey = recentWebByKey.filter { $0.key.accountID != accountID }
         recentRichByKey = recentRichByKey.filter { $0.key.accountID != accountID }
+    }
+
+    public func isPastSettleWindow(for accountID: UUID, at now: Date = Date()) -> Bool {
+        guard let started = monitorStartedAt[accountID] else { return true }
+        return now.timeIntervalSince(started) >= settleInterval
+    }
+
+    public func hasRecentRichNotification(
+        for accountID: UUID,
+        within interval: TimeInterval = 3.0,
+        at now: Date = Date()
+    ) -> Bool {
+        guard let previous = lastRichNotificationByAccount[accountID] else { return false }
+        return now.timeIntervalSince(previous) < interval
     }
 
     public mutating func shouldDeliverWebNotification(
@@ -240,6 +484,7 @@ public struct UnreadNotificationGate: Sendable {
             recentRichByKey[candidate] = now
         }
         lastNotificationByAccount[accountID] = now
+        lastRichNotificationByAccount[accountID] = now
         pruneExpiredKeys(now: now)
         return true
     }
@@ -267,6 +512,7 @@ public struct UnreadNotificationGate: Sendable {
             recentRichByKey[candidate] = now
         }
         lastNotificationByAccount[accountID] = now
+        lastRichNotificationByAccount[accountID] = now
         pruneExpiredKeys(now: now)
         return true
     }
@@ -700,6 +946,104 @@ public enum QuickReplyScriptBuilder {
         """
     }
 
+    public static func scrapeLatestUnreadJS(for template: ChannelTemplate) -> String {
+        let templateLiteral = jsStringLiteral(template.rawValue)
+        return """
+        (function () {
+          try {
+            if (typeof window.__gvScrapeLatestUnread === 'function') {
+              return window.__gvScrapeLatestUnread(\(templateLiteral));
+            }
+          } catch (_) {}
+          return null;
+        })();
+        """
+    }
+
+    public static func scrapeConversationForNotificationJS(
+        for template: ChannelTemplate,
+        title: String,
+        tag: String
+    ) -> String {
+        let templateLiteral = jsStringLiteral(template.rawValue)
+        return """
+        (function () {
+          try {
+            if (typeof window.__gvFindConversationForNotification === 'function') {
+              return window.__gvFindConversationForNotification(\(templateLiteral), \(jsStringLiteral(title)), \(jsStringLiteral(tag)));
+            }
+          } catch (_) {}
+          return null;
+        })();
+        """
+    }
+
+    /// Builds a safe, multi-strategy script that opens the exact conversation thread matching
+    /// a notification payload:
+    /// 1) Stored Web Notification `onclick` (if `allowNotificationClick` is true)
+    /// 2) Direct DOM row click by `conversationHref` / `conversationId` / `rowKey`
+    /// 3) Exact / normalized `senderName` match in the conversation list
+    /// 4) Verified same-origin `validatedThreadURL` fallback when the row is virtualized out of DOM.
+    public static func openConversationJS(
+        for template: ChannelTemplate,
+        payload: NotificationPayload,
+        validatedThreadURL: String? = nil,
+        allowNotificationClick: Bool = true
+    ) -> String {
+        let senderCandidates = ConversationMatcher.normalizedSenderCandidates(
+            from: payload.notificationTitle,
+            templateDisplayName: template.displayName
+        )
+        let candidatesData = (try? JSONEncoder().encode(senderCandidates)) ?? Data("[]".utf8)
+        let candidatesLiteral = String(decoding: candidatesData, as: UTF8.self)
+            .replacingOccurrences(of: "</", with: "<\\/")
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+
+        return """
+        (function () {
+          var template = \(jsStringLiteral(template.rawValue));
+          var notificationId = \(jsStringLiteral(payload.notificationId));
+          var notificationTag = \(jsStringLiteral(payload.notificationTag));
+          var rawTitle = \(jsStringLiteral(payload.notificationTitle));
+          var conversationHref = \(jsStringLiteral(payload.conversationHref ?? ""));
+          var conversationId = \(jsStringLiteral(payload.conversationId ?? ""));
+          var validatedThreadURL = \(jsStringLiteral(validatedThreadURL ?? ""));
+          var senderCandidates = \(candidatesLiteral);
+          var allowNotifClick = \(allowNotificationClick ? "true" : "false");
+
+          if (typeof window.__gvOpenConversation === 'function') {
+            try {
+              var bridged = window.__gvOpenConversation({
+                template: template,
+                notificationId: notificationId,
+                notificationTag: notificationTag,
+                title: rawTitle,
+                conversationHref: conversationHref,
+                conversationId: conversationId,
+                validatedThreadURL: validatedThreadURL,
+                senderCandidates: senderCandidates,
+                allowNotificationClick: allowNotifClick
+              });
+              if (bridged) {
+                return bridged;
+              }
+            } catch (_) {}
+          }
+
+          if (allowNotifClick && typeof window.__gvTriggerNotificationClick === 'function') {
+            try {
+              if (window.__gvTriggerNotificationClick(notificationId, notificationTag, rawTitle)) {
+                return { ok: true, strategy: 'webNotificationClick', switched: true };
+              }
+            } catch (_) {}
+          }
+
+          return { ok: false, strategy: 'unavailable', switched: false };
+        })();
+        """
+    }
+
     public static func inspectActiveConversationJS(for template: ChannelTemplate) -> String {
         let templateLiteral = jsStringLiteral(template.rawValue)
         return """
@@ -741,7 +1085,7 @@ public enum QuickReplyScriptBuilder {
           var siteHeaderSelectors = {
             zalo: ['#header .header-title', '[data-id="div_Header_Title"]', '.chat-header .title', 'header .truncate', 'header h1', 'header h2'],
             zaloOA: ['.conv-header .name', '.chat-header .name', '.header-title', 'header h1', 'header h2'],
-            messenger: ['[role="main"] h1', '[role="main"] header [role="heading"]', '[role="main"] header a[role="link"] span'],
+            messenger: ['[role="main"] h1', '[role="main"] h2', '[role="main"] [role="heading"]', '[role="main"] header [role="heading"]', '[role="main"] header a[role="link"] span'],
             lark: ['[class*="chat-header"] [class*="name"]', '[class*="chatWindow_header"] [class*="name"]', '[data-testid*="chat-header"] [class*="name"]', '.header-title'],
             pancake: ['.conversation-header [class*="name"]', '[class*="customer-name"]', '[class*="chat-header"] [class*="name"]', 'header .title'],
             telegram: ['.ChatInfo .title', '.top .peer-title', '#MiddleColumn .top .title', '.chat-info .user-title'],
