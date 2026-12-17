@@ -402,7 +402,8 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         panel.resolvesAliases = true
 
         if let window = webView.window ?? NSApp.keyWindow {
-            panel.beginSheetModal(for: window) { response in
+            Task { @MainActor in
+                let response = await panel.beginSheetModal(for: window)
                 completionHandler(response == .OK ? panel.urls : nil)
             }
         } else {
@@ -478,10 +479,9 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void
     ) {
         if let window {
-            alert.beginSheetModal(for: window) { response in
-                Task { @MainActor in
-                    completion(response)
-                }
+            Task { @MainActor in
+                let response = await alert.beginSheetModal(for: window)
+                completion(response)
             }
         } else {
             completion(alert.runModal())
