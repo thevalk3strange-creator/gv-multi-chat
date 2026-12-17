@@ -1,0 +1,89 @@
+import { describe, expect, it } from 'vitest';
+import {
+  isSafeExternalUrl,
+  isTrustedChannelOrigin,
+  routeInPopup,
+  routeNavigation
+} from '../src/shared/navigationPolicy';
+import type { ChatAccount } from '../src/shared/types';
+
+function makeAccount(overrides: Partial<ChatAccount> = {}): ChatAccount {
+  return {
+    id: 'acc-1',
+    name: 'Test Account',
+    template: 'tiktok',
+    urlString: 'https://www.tiktok.com',
+    colorHex: '#0F0F0F',
+    isMuted: false,
+    sortOrder: 0,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    ...overrides
+  };
+}
+
+describe('NavigationPolicyRouter', () => {
+  it('opens OAuth popups in-app for Google, TikTok Passport, Facebook, Zalo, and Lark', () => {
+    const tiktok = makeAccount({ template: 'tiktok', urlString: 'https://www.tiktok.com' });
+    expect(
+      routeNavigation('https://accounts.google.com/o/oauth2/v2/auth', tiktok, { isNewWindow: true })
+    ).toBe('openPopup');
+    expect(
+      routeNavigation('https://www.tiktok.com/passport/web/login/', tiktok, { isNewWindow: true })
+    ).toBe('openPopup');
+    expect(
+      routeNavigation('https://passport.tiktok.com/account/login', tiktok, { isNewWindow: true })
+    ).toBe('openPopup');
+
+    const messenger = makeAccount({ template: 'messenger', urlString: 'https://www.messenger.com' });
+    expect(
+      routeNavigation('https://www.facebook.com/login.php', messenger, { isNewWindow: true })
+    ).toBe('openPopup');
+    expect(
+      routeNavigation('https://www.facebook.com/v18.0/dialog/oauth', messenger, { isNewWindow: true })
+    ).toBe('openPopup');
+    expect(
+      routeNavigation('https://id.zalo.me/account', makeAccount({ template: 'zalo', urlString: 'https://chat.zalo.me' }), {
+        isNewWindow: true
+      })
+    ).toBe('openPopup');
+    expect(
+      routeNavigation(
+        'https://passport.larksuite.com/accounts/page/login',
+        makeAccount({ template: 'lark', urlString: 'https://www.larksuite.com/messenger' }),
+        { isNewWindow: true }
+      )
+    ).toBe('openPopup');
+  });
+
+  it('opens unrelated new-window links in external browser and blocks dangerous schemes', () => {
+    const zalo = makeAccount({ template: 'zalo', urlString: 'https://chat.zalo.me' });
+    expect(
+      routeNavigation('https://news.example.com/article', zalo, { isNewWindow: true })
+    ).toBe('openExternalBrowser');
+    expect(routeNavigation('mailto:hi@example.com', zalo, { isNewWindow: true })).toBe(
+      'openExternalBrowser'
+    );
+    expect(routeNavigation('javascript:alert(1)', zalo, { isNewWindow: false })).toBe('block');
+    expect(routeNavigation('file:///C:/Windows/win.ini', zalo, { isNewWindow: false })).toBe('block');
+    expect(routeNavigation('about:blank', zalo, { isNewWindow: true })).toBe('openPopup');
+  });
+
+  it('keeps popup navigations constrained to auth or channel-family origins', () => {
+    const tiktok = makeAccount({ template: 'tiktok', urlString: 'https://www.tiktok.com' });
+    expect(routeInPopup('https://accounts.google.com/signin/v2', tiktok, true)).toBe('allowInApp');
+    expect(routeInPopup('https://www.tiktok.com/foryou', tiktok, true)).toBe('allowInApp');
+    expect(routeInPopup('https://terms.thirdparty.example/privacy', tiktok, true)).toBe(
+      'openExternalBrowser'
+    );
+  });
+
+  it('validates trusted channel origins and safe external URLs', () => {
+    const lark = makeAccount({ template: 'lark', urlString: 'https://www.larksuite.com/messenger' });
+    expect(isTrustedChannelOrigin('https://open.larksuite.com/app', lark)).toBe(true);
+    expect(isTrustedChannelOrigin('https://evil-larksuite.com/phish', lark)).toBe(false);
+    expect(isSafeExternalUrl('https://example.com')).toBe(true);
+    expect(isSafeExternalUrl('mailto:user@example.com')).toBe(true);
+    expect(isSafeExternalUrl('file:///etc/passwd')).toBe(false);
+    expect(isSafeExternalUrl('javascript:alert(1)')).toBe(false);
+  });
+});
