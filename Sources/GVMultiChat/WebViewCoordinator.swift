@@ -1,0 +1,490 @@
+import AppKit
+import Foundation
+import GVMultiChatCore
+import WebKit
+
+/// Weak wrapper preventing retain cycles between `WKUserContentController` and coordinators.
+final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: WKScriptMessageHandler?
+
+    init(_ target: WKScriptMessageHandler) {
+        self.target = target
+        super.init()
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+/// Represents an active in-app OAuth or channel popup window sharing the parent account's session.
+struct PopupSession: Identifiable {
+    let id = UUID()
+    let accountID: UUID
+    let webView: WKWebView
+    let delegate: PopupWebViewDelegate
+    var title: String
+}
+
+/// Delegate for controlled OAuth / auth popup sheets.
+@MainActor
+final class PopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationDelegate {
+    private let accountProvider: () -> ChatAccount?
+    private let onTitleChange: (String) -> Void
+    private let onClose: () -> Void
+    private var titleObservation: NSKeyValueObservation?
+
+    init(
+        accountProvider: @escaping () -> ChatAccount?,
+        onTitleChange: @escaping (String) -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.accountProvider = accountProvider
+        self.onTitleChange = onTitleChange
+        self.onClose = onClose
+        super.init()
+    }
+
+    func observe(webView: WKWebView) {
+        titleObservation = webView.observe(\.title, options: [.new]) { [weak self, weak webView] _, _ in
+            Task { @MainActor in
+                guard let self, let webView else { return }
+                self.onTitleChange(webView.title ?? "")
+            }
+        }
+    }
+
+    func teardown() {
+        titleObservation?.invalidate()
+        titleObservation = nil
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        onClose()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        guard let account = accountProvider() else {
+            decisionHandler(.allow)
+            return
+        }
+        let route = NavigationPolicyRouter.route(
+            url: url,
+            for: account,
+            isNewWindow: navigationAction.targetFrame == nil
+        )
+        switch route {
+        case .allowInApp, .openPopup:
+            decisionHandler(.allow)
+        case .openExternalBrowser:
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+        case .block:
+            decisionHandler(.cancel)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            NSWorkspace.shared.open(url)
+        }
+        return nil
+    }
+}
+
+struct WebNavigationState: Equatable {
+    var title: String = ""
+    var currentURL: URL?
+    var isLoading: Bool = false
+    var estimatedProgress: Double = 0
+    var canGoBack: Bool = false
+    var canGoForward: Bool = false
+}
+
+/// Coordinates WebKit navigation, OAuth popups, uploads, downloads, media permissions, and unread bridging.
+@MainActor
+final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
+    let accountID: UUID
+
+    private let accountProvider: () -> ChatAccount?
+    private let onUnreadSignal: (UUID, String?, Int) -> Void
+    private let onWebNotification: (UUID, String, String) -> Void
+    private let onOpenPopup: (UUID, WKWebView) -> Void
+    private let onStatusMessage: (String, Bool) -> Void
+    private let onNavigationStateChange: (UUID, WebNavigationState) -> Void
+
+    private var observations: [NSKeyValueObservation] = []
+    private var downloadDestinations: [ObjectIdentifier: URL] = [:]
+    private var navState = WebNavigationState()
+
+    init(
+        accountID: UUID,
+        accountProvider: @escaping () -> ChatAccount?,
+        onUnreadSignal: @escaping (UUID, String?, Int) -> Void,
+        onWebNotification: @escaping (UUID, String, String) -> Void,
+        onOpenPopup: @escaping (UUID, WKWebView) -> Void,
+        onStatusMessage: @escaping (String, Bool) -> Void,
+        onNavigationStateChange: @escaping (UUID, WebNavigationState) -> Void
+    ) {
+        self.accountID = accountID
+        self.accountProvider = accountProvider
+        self.onUnreadSignal = onUnreadSignal
+        self.onWebNotification = onWebNotification
+        self.onOpenPopup = onOpenPopup
+        self.onStatusMessage = onStatusMessage
+        self.onNavigationStateChange = onNavigationStateChange
+        super.init()
+    }
+
+    func attachObservers(to webView: WKWebView) {
+        observations.removeAll()
+
+        observations.append(observeMainActor(webView, keyPath: \.title) { [weak self] view in
+            guard let self else { return }
+            let title = view.title
+            self.navState.title = title ?? ""
+            self.onNavigationStateChange(self.accountID, self.navState)
+            self.onUnreadSignal(self.accountID, title, 0)
+        })
+
+        observations.append(observeMainActor(webView, keyPath: \.url) { [weak self] view in
+            guard let self else { return }
+            self.navState.currentURL = view.url
+            self.onNavigationStateChange(self.accountID, self.navState)
+        })
+
+        observations.append(observeMainActor(webView, keyPath: \.isLoading) { [weak self] view in
+            guard let self else { return }
+            self.navState.isLoading = view.isLoading
+            self.onNavigationStateChange(self.accountID, self.navState)
+        })
+
+        observations.append(observeMainActor(webView, keyPath: \.estimatedProgress) { [weak self] view in
+            guard let self else { return }
+            self.navState.estimatedProgress = view.estimatedProgress
+            self.onNavigationStateChange(self.accountID, self.navState)
+        })
+
+        observations.append(observeMainActor(webView, keyPath: \.canGoBack) { [weak self] view in
+            guard let self else { return }
+            self.navState.canGoBack = view.canGoBack
+            self.onNavigationStateChange(self.accountID, self.navState)
+        })
+
+        observations.append(observeMainActor(webView, keyPath: \.canGoForward) { [weak self] view in
+            guard let self else { return }
+            self.navState.canGoForward = view.canGoForward
+            self.onNavigationStateChange(self.accountID, self.navState)
+        })
+    }
+
+    private func observeMainActor<Value>(
+        _ webView: WKWebView,
+        keyPath: KeyPath<WKWebView, Value>,
+        handler: @escaping @MainActor (WKWebView) -> Void
+    ) -> NSKeyValueObservation {
+        webView.observe(keyPath, options: [.new]) { [weak webView] _, _ in
+            Task { @MainActor in
+                guard let webView else { return }
+                handler(webView)
+            }
+        }
+    }
+
+    func teardown() {
+        for observation in observations {
+            observation.invalidate()
+        }
+        observations.removeAll()
+        downloadDestinations.removeAll()
+    }
+
+    // MARK: - WKScriptMessageHandler
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard message.name == WebViewScripts.bridgeHandlerName,
+              let dict = message.body as? [String: Any],
+              let type = dict["type"] as? String else {
+            return
+        }
+
+        switch type {
+        case "unread":
+            let title = dict["title"] as? String
+            let domCount = (dict["domCount"] as? NSNumber)?.intValue ?? 0
+            onUnreadSignal(accountID, title, domCount)
+        case "notification":
+            let title = dict["title"] as? String ?? ""
+            let body = dict["body"] as? String ?? ""
+            onWebNotification(accountID, title, body)
+        default:
+            break
+        }
+    }
+
+    // MARK: - WKNavigationDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+            return
+        }
+
+        guard let url = navigationAction.request.url,
+              let account = accountProvider() else {
+            decisionHandler(.allow)
+            return
+        }
+
+        let isNewWindow = navigationAction.targetFrame == nil
+        let route = NavigationPolicyRouter.route(url: url, for: account, isNewWindow: isNewWindow)
+        switch route {
+        case .allowInApp:
+            decisionHandler(.allow)
+        case .openPopup:
+            decisionHandler(.allow)
+        case .openExternalBrowser:
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+        case .block:
+            decisionHandler(.cancel)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void
+    ) {
+        if !navigationResponse.canShowMIMEType {
+            decisionHandler(.download)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        navigationAction: WKNavigationAction,
+        didBecome download: WKDownload
+    ) {
+        download.delegate = self
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        navigationResponse: WKNavigationResponse,
+        didBecome download: WKDownload
+    ) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        reportNavigationErrorIfRelevant(error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        reportNavigationErrorIfRelevant(error)
+    }
+
+    private func reportNavigationErrorIfRelevant(_ error: Error) {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return
+        }
+        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
+            // Frame load interrupted by policy change (e.g., download or external browser redirect).
+            return
+        }
+        onStatusMessage("Failed to load page: \(error.localizedDescription)", true)
+    }
+
+    // MARK: - WKDownloadDelegate
+
+    func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String,
+        completionHandler: @escaping @MainActor (URL?) -> Void
+    ) {
+        let downloadsDir = DownloadPathResolver.defaultDownloadsDirectory()
+        do {
+            try FileManager.default.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+            let dest = DownloadPathResolver.uniqueDestinationURL(
+                in: downloadsDir,
+                suggestedFilename: suggestedFilename
+            )
+            downloadDestinations[ObjectIdentifier(download)] = dest
+            onStatusMessage("Downloading \(dest.lastPathComponent)...", false)
+            completionHandler(dest)
+        } catch {
+            onStatusMessage("Could not prepare Downloads folder: \(error.localizedDescription)", true)
+            completionHandler(nil)
+        }
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        let key = ObjectIdentifier(download)
+        let dest = downloadDestinations.removeValue(forKey: key)
+        if let dest {
+            onStatusMessage("Saved to Downloads: \(dest.lastPathComponent)", false)
+        } else {
+            onStatusMessage("Download finished", false)
+        }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        downloadDestinations.removeValue(forKey: ObjectIdentifier(download))
+        onStatusMessage("Download failed: \(error.localizedDescription)", true)
+    }
+
+    // MARK: - WKUIDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        guard let url = navigationAction.request.url ?? URL(string: "about:blank"),
+              let account = accountProvider() else {
+            return nil
+        }
+
+        let route = NavigationPolicyRouter.route(url: url, for: account, isNewWindow: true)
+        switch route {
+        case .openPopup, .allowInApp:
+            let popupWebView = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 680), configuration: configuration)
+            popupWebView.customUserAgent = DesktopUserAgent.safariMacOS
+            onOpenPopup(account.id, popupWebView)
+            return popupWebView
+        case .openExternalBrowser:
+            NSWorkspace.shared.open(url)
+            return nil
+        case .block:
+            return nil
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runOpenPanelWith parameters: WKOpenPanelParameters,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor ([URL]?) -> Void
+    ) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.resolvesAliases = true
+
+        if let window = webView.window ?? NSApp.keyWindow {
+            panel.beginSheetModal(for: window) { response in
+                completionHandler(response == .OK ? panel.urls : nil)
+            }
+        } else {
+            let response = panel.runModal()
+            completionHandler(response == .OK ? panel.urls : nil)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
+    ) {
+        decisionHandler(.grant)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = accountProvider()?.name ?? "GV MultiChat"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        presentAlert(alert, attachedTo: webView.window) { _ in
+            completionHandler()
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor (Bool) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = accountProvider()?.name ?? "GV MultiChat"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        presentAlert(alert, attachedTo: webView.window) { response in
+            completionHandler(response == .alertFirstButtonReturn)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor (String?) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = accountProvider()?.name ?? "GV MultiChat"
+        alert.informativeText = prompt
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        input.stringValue = defaultText ?? ""
+        alert.accessoryView = input
+        presentAlert(alert, attachedTo: webView.window) { response in
+            completionHandler(response == .alertFirstButtonReturn ? input.stringValue : nil)
+        }
+    }
+
+    private func presentAlert(
+        _ alert: NSAlert,
+        attachedTo window: NSWindow?,
+        completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void
+    ) {
+        if let window {
+            alert.beginSheetModal(for: window) { response in
+                Task { @MainActor in
+                    completion(response)
+                }
+            }
+        } else {
+            completion(alert.runModal())
+        }
+    }
+}

@@ -1,0 +1,45 @@
+import Testing
+import Foundation
+@testable import GVMultiChatCore
+
+@Suite("NavigationPolicyRouter")
+struct NavigationPolicyRouterTests {
+    @Test("Same host and subdomains stay in app for regular navigation")
+    func sameHostAllowedInApp() {
+        let account = ChatAccount(name: "Lark", template: .lark)
+        let sameOrigin = URL(string: "https://hjpfp47tqaja.jp.larksuite.com/next/messenger/123")!
+        let subdomain = URL(string: "https://open.larksuite.com/auth")!
+
+        #expect(NavigationPolicyRouter.route(url: sameOrigin, for: account, isNewWindow: false) == .allowInApp)
+        #expect(NavigationPolicyRouter.route(url: subdomain, for: account, isNewWindow: false) == .allowInApp)
+    }
+
+    @Test("OAuth and channel auth popups open inside controlled popup sheet")
+    func oauthPopupsOpenInSheet() {
+        let lark = ChatAccount(name: "Lark", template: .lark)
+        let googleAuth = URL(string: "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc")!
+        let zaloAuth = URL(string: "https://id.zalo.me/account?continue=https://chat.zalo.me")!
+        let fbAuth = URL(string: "https://www.facebook.com/login.php")!
+
+        #expect(NavigationPolicyRouter.route(url: googleAuth, for: lark, isNewWindow: true) == .openPopup)
+        #expect(NavigationPolicyRouter.route(url: zaloAuth, for: ChatAccount(name: "Zalo", template: .zalo), isNewWindow: true) == .openPopup)
+        #expect(NavigationPolicyRouter.route(url: fbAuth, for: ChatAccount(name: "Messenger", template: .messenger), isNewWindow: true) == .openPopup)
+    }
+
+    @Test("External new-window links open in default browser")
+    func externalLinksOpenInBrowser() {
+        let zalo = ChatAccount(name: "Zalo", template: .zalo)
+        let external = URL(string: "https://docs.google.com/document/d/123")!
+
+        #expect(NavigationPolicyRouter.route(url: external, for: zalo, isNewWindow: true) == .openExternalBrowser)
+    }
+
+    @Test("Supports mailto/tel externally and blocks unsafe schemes")
+    func schemeHandling() {
+        let account = ChatAccount(name: "Pancake", template: .pancake)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "mailto:sales@example.com")!, for: account, isNewWindow: false) == .openExternalBrowser)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "tel:+84901234567")!, for: account, isNewWindow: false) == .openExternalBrowser)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "javascript:alert(1)")!, for: account, isNewWindow: false) == .block)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "file:///Users/test/secret")!, for: account, isNewWindow: false) == .block)
+    }
+}
