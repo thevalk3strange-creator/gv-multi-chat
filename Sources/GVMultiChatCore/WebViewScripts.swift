@@ -40,7 +40,7 @@ public enum WebViewScripts {
 
     public static let unreadAndNotificationBridgeJS = #"""
     (function () {
-      if (window.__gvMultiChatInjected) return;
+      if (window.__gvMultiChatInjected || window.opener) return;
       window.__gvMultiChatInjected = true;
 
       function post(payload) {

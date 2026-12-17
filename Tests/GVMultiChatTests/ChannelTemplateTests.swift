@@ -56,5 +56,15 @@ struct ChannelTemplateTests {
         if FileManager.default.fileExists(atPath: "/Applications/Safari.app/Contents/Info.plist") {
             #expect(DesktopUserAgent.installedSafariVersion != "18.3")
         }
+        #expect(!DesktopUserAgent.safariMacOS.contains("GVMultiChat"))
+    }
+
+    @Test("TikTok and TikTok Shop templates include tiktokv.com SSO family and bridge JS skips OAuth popups")
+    func tiktokFamilyAndPopupScriptGuard() {
+        #expect(ChannelTemplate.tiktok.allowedHostSuffixes.contains("tiktok.com"))
+        #expect(ChannelTemplate.tiktok.allowedHostSuffixes.contains("tiktokv.com"))
+        #expect(ChannelTemplate.tiktokShop.allowedHostSuffixes.contains("tiktok.com"))
+        #expect(ChannelTemplate.tiktokShop.allowedHostSuffixes.contains("tiktokv.com"))
+        #expect(WebViewScripts.unreadAndNotificationBridgeJS.contains("window.opener"))
     }
 }

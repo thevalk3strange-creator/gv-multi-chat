@@ -233,7 +233,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .tiktok:
             return ["tiktok.com", "tiktokcdn.com", "tiktokv.com"]
         case .tiktokShop:
-            return ["tiktok.com", "tiktokglobalshop.com", "tiktokshop.com"]
+            return ["tiktok.com", "tiktokglobalshop.com", "tiktokshop.com", "tiktokv.com"]
         case .threads:
             return ["threads.net", "threads.com", "instagram.com"]
         case .x:

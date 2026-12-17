@@ -37,19 +37,21 @@ final class AppViewModel {
     var selectedAccountID: UUID?
     var unreadCounts: [UUID: Int] = [:]
     var navigationStates: [UUID: WebNavigationState] = [:]
-    var activePopup: PopupSession?
+    var popupStack: [PopupSession] = []
     var statusBanner: StatusBanner?
     var quickReplyFallbackBanner: QuickReplyFallbackBanner?
     var notificationSettingsIssue: NotificationSettingsIssue?
 
     var sidebarMode: SidebarMode
+    var activePopup: PopupSession? {
+        popupStack.last
+    }
     var isAddingAccount: Bool = false
     var editingAccount: ChatAccount?
     var accountPendingDeletion: ChatAccount?
     private(set) var preloadedWebViewCount: Int = 0
 
     private var bannerDismissTask: Task<Void, Never>?
-    private var pendingPopupTask: Task<Void, Never>?
     private var preloadTask: Task<Void, Never>?
     private var didRunVerificationProbe = false
 
@@ -162,6 +164,9 @@ final class AppViewModel {
             accountProvider: { [weak self] id in
                 self?.account(withID: id)
             },
+            canOpenPopup: { [weak self] id in
+                self?.selectedAccountID == id
+            },
             onUnreadSignal: { [weak self] id, title, domCount in
                 self?.handleUnreadSignal(accountID: id, title: title, domCount: domCount)
             },
@@ -171,8 +176,8 @@ final class AppViewModel {
             onDomIncomingMessage: { [weak self] id, signal in
                 self?.handleDomIncomingMessage(accountID: id, signal: signal)
             },
-            onOpenPopup: { [weak self] id, popupWebView in
-                self?.presentPopup(accountID: id, webView: popupWebView)
+            onOpenPopup: { [weak self] id, popupWebView, preferredSize in
+                self?.presentPopup(accountID: id, webView: popupWebView, preferredSize: preferredSize)
             },
             onStatusMessage: { [weak self] message, isError in
                 self?.showStatus(message, isError: isError)
@@ -386,16 +391,26 @@ final class AppViewModel {
         quickReplyFallbackBanner = nil
     }
 
-    func dismissPopup() {
-        pendingPopupTask?.cancel()
-        pendingPopupTask = nil
-        if let popup = activePopup {
-            popup.webView.stopLoading()
-            popup.webView.uiDelegate = nil
-            popup.webView.navigationDelegate = nil
-            popup.delegate.teardown()
+    func dismissPopup(id: UUID? = nil) {
+        if let id {
+            guard let index = popupStack.lastIndex(where: { $0.id == id }) else { return }
+            let popup = popupStack.remove(at: index)
+            teardownPopupSession(popup)
+        } else {
+            let popups = popupStack
+            popupStack.removeAll()
+            for popup in popups.reversed() {
+                teardownPopupSession(popup)
+            }
         }
-        activePopup = nil
+    }
+
+    private func teardownPopupSession(_ popup: PopupSession) {
+        popup.webView.stopLoading()
+        popup.webView.uiDelegate = nil
+        popup.webView.navigationDelegate = nil
+        popup.delegate.teardown()
+        popup.webView.removeFromSuperview()
     }
 
     func showStatus(
@@ -718,55 +733,44 @@ final class AppViewModel {
         }
     }
 
-    private func presentPopup(accountID: UUID, webView popupWebView: WKWebView) {
-        let hadActivePopup = activePopup != nil
-        dismissPopup()
+    private func presentPopup(accountID: UUID, webView popupWebView: WKWebView, preferredSize: CGSize) {
+        guard accountID == selectedAccountID else {
+            popupWebView.stopLoading()
+            return
+        }
+        if let existingAccountID = popupStack.first?.accountID, existingAccountID != accountID {
+            dismissPopup()
+        }
         let sessionID = UUID()
         let delegate = PopupWebViewDelegate(
             accountProvider: { [weak self] in
                 self?.account(withID: accountID)
             },
-            onTitleChange: { [weak self] newTitle in
-                guard let self, self.activePopup?.id == sessionID else { return }
-                if !newTitle.isEmpty {
-                    self.activePopup?.title = newTitle
-                }
+            canOpenPopup: { [weak self] in
+                self?.selectedAccountID == accountID
+            },
+            onOpenPopup: { [weak self] id, childWebView, childSize in
+                self?.presentPopup(accountID: id, webView: childWebView, preferredSize: childSize)
             },
             onClose: { [weak self] in
-                self?.dismissPopup()
+                self?.dismissPopup(id: sessionID)
             }
         )
-        popupWebView.uiDelegate = delegate
-        popupWebView.navigationDelegate = delegate
-        delegate.observe(webView: popupWebView)
-
         let title = account(withID: accountID)?.name ?? "Sign In"
         let session = PopupSession(
             id: sessionID,
             accountID: accountID,
             webView: popupWebView,
             delegate: delegate,
+            preferredSize: preferredSize,
             title: title
         )
-        if hadActivePopup {
-            // Yield a turn so SwiftUI's .sheet(item:) finishes dismissing the prior sheet before presenting the new one.
-            pendingPopupTask = Task { @MainActor [weak self] in
-                guard let self,
-                      !Task.isCancelled,
-                      self.activePopup == nil,
-                      self.account(withID: accountID) != nil else {
-                    popupWebView.stopLoading()
-                    popupWebView.uiDelegate = nil
-                    popupWebView.navigationDelegate = nil
-                    delegate.teardown()
-                    return
-                }
-                self.pendingPopupTask = nil
-                self.activePopup = session
-            }
-        } else {
-            activePopup = session
-        }
+        delegate.session = session
+        popupWebView.uiDelegate = delegate
+        popupWebView.navigationDelegate = delegate
+        delegate.observe(webView: popupWebView)
+
+        popupStack.append(session)
     }
 
     func runVerificationProbeIfRequested() {

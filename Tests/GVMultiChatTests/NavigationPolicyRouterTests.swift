@@ -90,4 +90,67 @@ struct NavigationPolicyRouterTests {
         let shopee = ChatAccount(name: "Shopee", template: .shopeeSeller)
         #expect(NavigationPolicyRouter.route(url: URL(string: "https://accounts.shopee.vn/login")!, for: shopee, isNewWindow: true) == .openPopup)
     }
+
+    @Test("TikTok and TikTok Shop Google OAuth flows stay in controlled popup while non-auth links open externally")
+    func tiktokGoogleOAuthRouting() {
+        let accounts = [
+            ChatAccount(name: "TikTok", template: .tiktok),
+            ChatAccount(name: "TikTok Shop", template: .tiktokShop),
+            ChatAccount(name: "Lark", template: .lark),
+            ChatAccount(name: "Pancake", template: .pancake),
+            ChatAccount(name: "Facebook", template: .facebook),
+            ChatAccount(name: "Gmail", template: .gmail),
+            ChatAccount(name: "YouTube", template: .youtube)
+        ]
+        let oauthPopupURLs = [
+            URL(string: "https://accounts.google.com/o/oauth2/v2/auth?client_id=123&redirect_uri=gis_transform")!,
+            URL(string: "https://accounts.google.com/v3/signin/identifier?flowName=GeneralOAuthFlow")!,
+            URL(string: "https://accounts.google.com/gsi/transform")!,
+            URL(string: "https://accounts.youtube.com/accounts/SetSID")!,
+            URL(string: "https://gds.google.com/web/chip")!,
+            URL(string: "https://consent.google.com/m?continue=https://accounts.google.com")!,
+            URL(string: "https://myaccount.google.com/signinoptions/two-step-verification")!,
+            URL(string: "https://www.google.com/accounts/Logout")!,
+            URL(string: "https://www.google.com/recaptcha/enterprise/anchor?k=abc")!
+        ]
+
+        for account in accounts {
+            for url in oauthPopupURLs {
+                #expect(NavigationPolicyRouter.route(url: url, for: account, isNewWindow: true) == .openPopup)
+                #expect(NavigationPolicyRouter.routeInPopup(url: url, for: account, isMainFrame: true) == .allowInApp)
+            }
+
+            // External Google help/docs/search links inside popup must still leave the app
+            let helpURL = URL(string: "https://support.google.com/accounts/answer/123")!
+            let privacyURL = URL(string: "https://policies.google.com/privacy")!
+            let searchURL = URL(string: "https://www.google.com/search?q=tiktok")!
+            let nonAuthAccountsSibling = URL(string: "https://www.google.com/accounts-help")!
+            #expect(NavigationPolicyRouter.routeInPopup(url: helpURL, for: account, isMainFrame: true) == .openExternalBrowser)
+            #expect(NavigationPolicyRouter.routeInPopup(url: privacyURL, for: account, isMainFrame: true) == .openExternalBrowser)
+            #expect(NavigationPolicyRouter.routeInPopup(url: searchURL, for: account, isMainFrame: true) == .openExternalBrowser)
+            #expect(NavigationPolicyRouter.routeInPopup(url: nonAuthAccountsSibling, for: account, isMainFrame: true) == .openExternalBrowser)
+        }
+    }
+
+    @Test("TikTok passport and OAuth callback endpoints route cleanly across TikTok, TikTok Shop, and Custom")
+    func tiktokPassportAndCallbackRouting() {
+        let tiktok = ChatAccount(name: "TikTok", template: .tiktok)
+        let shop = ChatAccount(name: "TikTok Shop", template: .tiktokShop)
+        let custom = ChatAccount(name: "Custom TikTok", template: .custom, urlString: "https://www.tiktok.com")
+
+        let tiktokAuthURLs = [
+            URL(string: "https://auth.tiktok.com/v2/auth/authorize")!,
+            URL(string: "https://passport.tiktok.com/login")!,
+            URL(string: "https://www.tiktok.com/passport/web/auth/login/")!,
+            URL(string: "https://passport-va.tiktokv.com/passport/web/login/")!,
+            URL(string: "https://seller-vn.tiktok.com/account/oauth/google")!
+        ]
+
+        for account in [tiktok, shop, custom] {
+            for url in tiktokAuthURLs {
+                #expect(NavigationPolicyRouter.route(url: url, for: account, isNewWindow: true) == .openPopup)
+                #expect(NavigationPolicyRouter.routeInPopup(url: url, for: account, isMainFrame: true) == .allowInApp)
+            }
+        }
+    }
 }
