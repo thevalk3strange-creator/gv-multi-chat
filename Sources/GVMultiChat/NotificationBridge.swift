@@ -99,6 +99,14 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         unreadGate.reset(for: accountID)
     }
 
+    func isPastSettleWindow(for accountID: UUID) -> Bool {
+        unreadGate.isPastSettleWindow(for: accountID)
+    }
+
+    func hasRecentRichNotification(for accountID: UUID, within interval: TimeInterval = 3.0) -> Bool {
+        unreadGate.hasRecentRichNotification(for: accountID, within: interval)
+    }
+
     func updateDockBadge(totalUnread: Int) {
         NSApp.dockTile.badgeLabel = totalUnread > 0 ? "\(totalUnread)" : nil
     }
@@ -131,7 +139,9 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
             notificationTag: signal.tag,
             channelTemplate: account.template.rawValue,
             notificationId: signal.notificationId,
-            isUnreadSummary: false
+            isUnreadSummary: false,
+            conversationHref: signal.conversationHref,
+            conversationId: signal.conversationId
         )
         deliver(
             account: account,
@@ -170,7 +180,9 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
             notificationTag: signal.rowKey,
             channelTemplate: account.template.rawValue,
             notificationId: "",
-            isUnreadSummary: false
+            isUnreadSummary: false,
+            conversationHref: signal.conversationHref,
+            conversationId: signal.conversationId ?? NotificationPayload.normalizedOptional(signal.rowKey)
         )
         deliver(
             account: account,
@@ -260,15 +272,19 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
     ) {
         guard canUseNotificationCenter else { return }
 
-        let cleanDisplayTitle = truncated(
-            rawTitle.isEmpty ? account.name : "\(account.name) — \(rawTitle)",
-            limit: 200
+        let formatted = NotificationContentFormatter.format(
+            accountName: account.name,
+            senderTitle: rawTitle,
+            messageBody: rawBody,
+            isUnreadSummary: payload.isUnreadSummary
         )
-        let cleanBody = truncated(rawBody.isEmpty ? "New message received" : rawBody, limit: 500)
 
         let content = UNMutableNotificationContent()
-        content.title = cleanDisplayTitle
-        content.body = cleanBody
+        content.title = formatted.title
+        if !formatted.subtitle.isEmpty {
+            content.subtitle = formatted.subtitle
+        }
+        content.body = formatted.body
         content.sound = .default
         content.interruptionLevel = .active
         content.relevanceScore = 1.0
@@ -399,9 +415,18 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
             notificationId: "",
             isUnreadSummary: false
         )
+        let formatted = NotificationContentFormatter.format(
+            accountName: account.name,
+            senderTitle: title,
+            messageBody: body,
+            isUnreadSummary: false
+        )
         let content = UNMutableNotificationContent()
-        content.title = "\(account.name) — \(title)"
-        content.body = body
+        content.title = formatted.title
+        if !formatted.subtitle.isEmpty {
+            content.subtitle = formatted.subtitle
+        }
+        content.body = formatted.body
         content.sound = .default
         content.interruptionLevel = .active
         content.relevanceScore = 1.0
@@ -459,17 +484,17 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
                         "identifier": notification.request.identifier,
                         "categoryIdentifier": content.categoryIdentifier,
                         "title": content.title,
+                        "subtitle": content.subtitle,
                         "body": content.body,
-                        "accountID": (content.userInfo[NotificationPayload.UserInfoKey.accountID] as? String) ?? ""
+                        "accountID": (content.userInfo[NotificationPayload.UserInfoKey.accountID] as? String) ?? "",
+                        "conversationHref": (content.userInfo[NotificationPayload.UserInfoKey.conversationHref] as? String) ?? "",
+                        "conversationId": (content.userInfo[NotificationPayload.UserInfoKey.conversationId] as? String) ?? "",
+                        "notificationTag": (content.userInfo[NotificationPayload.UserInfoKey.notificationTag] as? String) ?? "",
+                        "channelTemplate": (content.userInfo[NotificationPayload.UserInfoKey.channelTemplate] as? String) ?? ""
                     ]
                 }
                 continuation.resume(returning: mapped)
             }
         }
-    }
-
-    private func truncated(_ text: String, limit: Int) -> String {
-        guard text.count > limit else { return text }
-        return String(text.prefix(limit - 1)) + "…"
     }
 }

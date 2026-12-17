@@ -280,9 +280,18 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             let body = dict["body"] as? String ?? ""
             let tag = dict["tag"] as? String ?? ""
             let notificationId = dict["notificationId"] as? String ?? ""
+            let conversationHref = dict["conversationHref"] as? String
+            let conversationId = dict["conversationId"] as? String
             onWebNotification(
                 accountID,
-                WebNotificationSignal(title: title, body: body, tag: tag, notificationId: notificationId)
+                WebNotificationSignal(
+                    title: title,
+                    body: body,
+                    tag: tag,
+                    notificationId: notificationId,
+                    conversationHref: conversationHref,
+                    conversationId: conversationId
+                )
             )
         case "incomingMessage":
             guard message.frameInfo.isMainFrame else { return }
@@ -291,9 +300,18 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             let body = (dict["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let badgeText = (dict["badgeText"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let rowKey = (dict["rowKey"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let conversationHref = dict["conversationHref"] as? String
+            let conversationId = dict["conversationId"] as? String
             onDomIncomingMessage(
                 accountID,
-                IncomingDomMessageSignal(sender: sender, body: body, badgeText: badgeText, rowKey: rowKey)
+                IncomingDomMessageSignal(
+                    sender: sender,
+                    body: body,
+                    badgeText: badgeText,
+                    rowKey: rowKey,
+                    conversationHref: conversationHref,
+                    conversationId: conversationId
+                )
             )
         default:
             break

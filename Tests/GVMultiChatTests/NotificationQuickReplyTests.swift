@@ -38,7 +38,9 @@ struct NotificationQuickReplyTests {
             notificationTag: "conv-881",
             channelTemplate: ChannelTemplate.zalo.rawValue,
             notificationId: "gvmc-notif-7",
-            isUnreadSummary: false
+            isUnreadSummary: false,
+            conversationHref: "/t/99887766/",
+            conversationId: "thread-99887766"
         )
 
         let content = UNMutableNotificationContent()
@@ -47,9 +49,126 @@ struct NotificationQuickReplyTests {
         #expect(content.categoryIdentifier == NotificationCategoryConfig.categoryIdentifier)
         let decoded = try #require(NotificationPayload(userInfo: content.userInfo))
         #expect(decoded == payload)
+        #expect(decoded.conversationHref == "/t/99887766/")
+        #expect(decoded.conversationId == "thread-99887766")
+        #expect(decoded.senderName == "Nguyễn Văn Ánh")
+
+        // Codable JSON round-trip preserves conversationHref and conversationId
+        let jsonData = try JSONEncoder().encode(payload)
+        let codableDecoded = try JSONDecoder().decode(NotificationPayload.self, from: jsonData)
+        #expect(codableDecoded == payload)
+
+        // Blank optional navigation metadata normalizes to nil
+        let blankNavPayload = NotificationPayload(
+            accountID: accountID,
+            notificationTitle: "Phúc Vinh",
+            channelTemplate: ChannelTemplate.messenger.rawValue,
+            conversationHref: "   ",
+            conversationId: ""
+        )
+        #expect(blankNavPayload.conversationHref == nil)
+        #expect(blankNavPayload.conversationId == nil)
 
         #expect(NotificationPayload(userInfo: ["notificationTitle": "No account"]) == nil)
         #expect(NotificationPayload(userInfo: ["accountID": "not-a-uuid"]) == nil)
+    }
+
+    @Test("NotificationContentFormatter places sender in title, channel in subtitle, and real message in body")
+    func notificationContentFormatting() {
+        let formatted = NotificationContentFormatter.format(
+            accountName: "Messenger",
+            senderTitle: "Phúc Vinh",
+            messageBody: "Anh ơi kiểm tra giúp em đơn 1952 nhé",
+            isUnreadSummary: false
+        )
+        #expect(formatted.title == "Phúc Vinh")
+        #expect(formatted.subtitle == "Messenger")
+        #expect(formatted.body == "Anh ơi kiểm tra giúp em đơn 1952 nhé")
+
+        let sameAccountAndSender = NotificationContentFormatter.format(
+            accountName: "Lark",
+            senderTitle: "Lark",
+            messageBody: "Hệ thống báo cáo",
+            isUnreadSummary: false
+        )
+        #expect(sameAccountAndSender.title == "Lark")
+        #expect(sameAccountAndSender.subtitle == "")
+        #expect(sameAccountAndSender.body == "Hệ thống báo cáo")
+
+        let summary = NotificationContentFormatter.format(
+            accountName: "Zalo",
+            senderTitle: "",
+            messageBody: "2 new messages (5 unread)",
+            isUnreadSummary: true
+        )
+        #expect(summary.title == "Zalo")
+        #expect(summary.subtitle == "")
+        #expect(summary.body == "2 new messages (5 unread)")
+
+        #expect(NotificationContentFormatter.isGenericBody(""))
+        #expect(NotificationContentFormatter.isGenericBody("New message"))
+        #expect(NotificationContentFormatter.isGenericBody("Tin nhắn mới"))
+        #expect(NotificationContentFormatter.isGenericBody("2 new messages"))
+        #expect(!NotificationContentFormatter.isGenericBody("Anh ơi kiểm tra giúp em đơn 1952 nhé"))
+    }
+
+    @Test("ConversationNavigationValidator allows same-origin thread URLs and rejects javascript or cross-origin URLs")
+    func sameOriginURLValidation() {
+        let messengerOrigin = URL(string: "https://www.messenger.com/t/111/")!
+        let accountOrigin = URL(string: "https://www.messenger.com")!
+
+        // Valid relative path, hash, and same-origin URL
+        #expect(
+            ConversationNavigationValidator.validatedSameOriginThreadURL(
+                "/t/99887766/",
+                currentPageURL: messengerOrigin,
+                accountURL: accountOrigin
+            ) == "https://www.messenger.com/t/99887766/"
+        )
+        #expect(
+            ConversationNavigationValidator.validatedSameOriginThreadURL(
+                "#123456",
+                currentPageURL: URL(string: "https://web.telegram.org/k/"),
+                accountURL: URL(string: "https://web.telegram.org")
+            ) == "#123456"
+        )
+        #expect(
+            ConversationNavigationValidator.validatedSameOriginThreadURL(
+                "https://www.messenger.com/t/99887766/?ref=notif",
+                currentPageURL: messengerOrigin,
+                accountURL: accountOrigin
+            ) == "https://www.messenger.com/t/99887766/?ref=notif"
+        )
+
+        // Dangerous schemes & cross-origin URLs rejected
+        #expect(
+            ConversationNavigationValidator.validatedSameOriginThreadURL(
+                "javascript:alert(1)",
+                currentPageURL: messengerOrigin,
+                accountURL: accountOrigin
+            ) == nil
+        )
+        #expect(
+            ConversationNavigationValidator.validatedSameOriginThreadURL(
+                "data:text/html,<script>alert(1)</script>",
+                currentPageURL: messengerOrigin,
+                accountURL: accountOrigin
+            ) == nil
+        )
+        #expect(
+            ConversationNavigationValidator.validatedSameOriginThreadURL(
+                "https://evil.example.com/t/99887766/",
+                currentPageURL: messengerOrigin,
+                accountURL: accountOrigin
+            ) == nil
+        )
+        #expect(
+            ConversationNavigationValidator.validatedSameOriginThreadURL(
+                "//evil.example.com/t/99887766/",
+                currentPageURL: messengerOrigin,
+                accountURL: accountOrigin
+            ) == nil
+        )
     }
 
     @Test("Delivery policy notifies background tabs even when app is active and respects mute")

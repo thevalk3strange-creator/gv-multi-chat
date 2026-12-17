@@ -381,4 +381,509 @@ struct RealtimeDomNotificationTests {
         #expect(afterReUnread?.last?["sender"] as? String == "Phúc Vinh")
         #expect(afterReUnread?.last?["body"] as? String == "Alo shop ơi")
     }
+
+    @Test("Extracts real sender, Vietnamese UTF-8 snippet, emojis, and thread href/id across Messenger, Zalo, Lark, Pancake, and Telegram")
+    func multiPlatformDomExtraction() throws {
+        let context = try #require(JSContext())
+        context.evaluateScript(Self.miniDomBootstrapJS)
+        #expect(context.exception == nil)
+
+        // 1. Seed a baseline read/old row so baselineReady is established before new incoming messages arrive
+        context.evaluateScript("""
+        window.__gvMultiChatTemplate = 'messenger';
+        var oldRow = el('div', { role: 'row', 'data-thread-id': 'thread-old' }, [
+          el('a', { href: '/t/000001/', role: 'link' }, [
+            el('span', {}, ['Old Thread']),
+            el('span', {}, ['Earlier message'])
+          ])
+        ]);
+        oldRow._matchSelector = '[role="grid"] [role="row"]';
+        mockRootChildren = [oldRow];
+        """)
+        context.evaluateScript(WebViewScripts.unreadAndNotificationBridgeJS)
+        #expect(context.exception == nil)
+
+        // Messenger: bold nested spans, sr-only 1x1 noise, trailing "· 34m", and a[href*="/t/"]
+        context.evaluateScript("""
+        mockTimeMs += 2500;
+        var messengerRow = el('div', { role: 'row', 'data-thread-id': 'thread-pv-1' }, [
+          el('a', { href: '/t/1000123456789/', role: 'link' }, [
+            el('div', {}, [
+              el('span', { style: { fontWeight: '600' } }, [el('span', {}, ['Phúc Vinh'])]),
+              el('div', {}, [
+                el('span', { style: { fontWeight: '600' } }, ['Ngất xỉu đùng đùng với con sâu đóm màu xanh dương 🐛']),
+                el('span', {}, [' · ']),
+                el('span', {}, ['34m'])
+              ])
+            ]),
+            el('span', { rect: { width: 1, height: 1 }, style: { clip: 'rect(0px, 0px, 0px, 0px)' } }, ['Unread message']),
+            el('div', { 'aria-label': 'Mark as read', role: 'button' }, [])
+          ])
+        ]);
+        messengerRow._matchSelector = '[role="grid"] [role="row"]';
+        mockRootChildren.unshift(messengerRow);
+        intervalCallbacks[0]();
+        """)
+        #expect(context.exception == nil)
+
+        let messengerMsgs = context.evaluateScript(
+            "postedMessages.filter(function(m){ return m.type === 'incomingMessage'; })"
+        )?.toArray() as? [[String: Any]]
+        #expect(messengerMsgs?.count == 1)
+        #expect(messengerMsgs?.first?["sender"] as? String == "Phúc Vinh")
+        #expect(messengerMsgs?.first?["body"] as? String == "Ngất xỉu đùng đùng với con sâu đóm màu xanh dương 🐛")
+        #expect(messengerMsgs?.first?["conversationHref"] as? String == "/t/1000123456789/")
+        #expect(messengerMsgs?.first?["conversationId"] as? String == "thread-pv-1")
+
+        // 2. Zalo: group sender prefix "Phúc: ..." + "đơn 1952" preserved, timestamps stripped
+        context.evaluateScript("""
+        mockTimeMs += 2500;
+        window.__gvMultiChatTemplate = 'zalo';
+        var zaloRow = el('div', { class: 'conv-item unread', 'data-id': 'div_TabMsg_ThrdChItem_881' }, [
+          el('div', { class: 'conv-item-title' }, [
+            el('div', { class: 'conv-item-title__name' }, ['Chăm sóc khách hàng - Gấm Vóc']),
+            el('div', { class: 'conv-item-title__more' }, ['1m'])
+          ]),
+          el('div', { class: 'conv-item-body' }, [
+            el('div', { class: 'conv-item-body__main' }, ['Phúc: Anh ơi kiểm tra giúp em đơn 1952 nhé']),
+            el('span', { class: 'conv-unread' }, ['2'])
+          ])
+        ]);
+        zaloRow._matchSelector = '.conv-item';
+        mockRootChildren.push(zaloRow);
+        intervalCallbacks[0]();
+        """)
+        #expect(context.exception == nil)
+
+        // 3. Lark + Pancake + Telegram Web K (badge inside .dialog-subtitle excluded from body)
+        context.evaluateScript("""
+        mockTimeMs += 2500;
+        window.__gvMultiChatTemplate = 'lark';
+        var larkRow = el('div', { class: 'feed-card', 'data-feed-id': 'feed-ops-9' }, [
+          el('div', { class: 'feed-card-title' }, ['Lark Ops Group']),
+          el('div', { class: 'feed-card-digest' }, ['Khánh: Đã cập nhật báo cáo tuần']),
+          el('span', { class: 'ud__badge-count' }, ['3'])
+        ]);
+        larkRow._matchSelector = '.feed-card';
+        mockRootChildren = [larkRow];
+        intervalCallbacks[0]();
+
+        mockTimeMs += 2500;
+        window.__gvMultiChatTemplate = 'pancake';
+        var pancakeRow = el('div', { class: 'conversation-list-item unread', 'data-id': 'pk-77' }, [
+          el('div', { class: 'customer-name' }, ['Nguyễn Thị Lan']),
+          el('div', { class: 'last-message' }, ['Shop ơi mẫu này còn size M không? · Yesterday']),
+          el('span', { class: 'ant-badge-count' }, ['1'])
+        ]);
+        pancakeRow._matchSelector = '.conversation-list-item';
+        mockRootChildren = [pancakeRow];
+        intervalCallbacks[0]();
+
+        mockTimeMs += 2500;
+        window.__gvMultiChatTemplate = 'telegram';
+        var tgRow = el('a', { class: 'row chatlist-chat', href: '#123456789', 'data-peer-id': '123456789' }, [
+          el('div', { class: 'dialog-title' }, [
+            el('span', { class: 'peer-title' }, ['Minh Tuấn']),
+            el('span', { class: 'message-time' }, ['14:25'])
+          ]),
+          el('div', { class: 'dialog-subtitle' }, [
+            el('span', { class: 'user-last-message' }, ['Gửi anh file hợp đồng nhé']),
+            el('span', { class: 'dialog-subtitle-badge unread' }, ['1'])
+          ])
+        ]);
+        tgRow._matchSelector = '.chatlist-chat';
+        mockRootChildren = [tgRow];
+        intervalCallbacks[0]();
+        """)
+        #expect(context.exception == nil)
+
+        let allMsgs = context.evaluateScript(
+            "postedMessages.filter(function(m){ return m.type === 'incomingMessage'; })"
+        )?.toArray() as? [[String: Any]]
+        #expect(allMsgs?.count == 5)
+        #expect(allMsgs?[1]["sender"] as? String == "Chăm sóc khách hàng - Gấm Vóc")
+        #expect(allMsgs?[1]["body"] as? String == "Phúc: Anh ơi kiểm tra giúp em đơn 1952 nhé")
+        #expect(allMsgs?[2]["sender"] as? String == "Lark Ops Group")
+        #expect(allMsgs?[2]["body"] as? String == "Khánh: Đã cập nhật báo cáo tuần")
+        #expect(allMsgs?[2]["conversationId"] as? String == "feed-ops-9")
+        #expect(allMsgs?[3]["sender"] as? String == "Nguyễn Thị Lan")
+        #expect(allMsgs?[3]["body"] as? String == "Shop ơi mẫu này còn size M không?")
+        #expect(allMsgs?[4]["sender"] as? String == "Minh Tuấn")
+        #expect(allMsgs?[4]["body"] as? String == "Gửi anh file hợp đồng nhé")
+        #expect(allMsgs?[4]["conversationHref"] as? String == "#123456789")
+        #expect(allMsgs?[4]["conversationId"] as? String == "123456789")
+    }
+
+    @Test("Strictly suppresses muted Zalo/Messenger chats and outgoing self-sent previews (including unread-delta scrape)")
+    func suppressesMutedChatsAndOutgoingMessages() throws {
+        let context = try #require(JSContext())
+        context.evaluateScript(Self.miniDomBootstrapJS)
+        context.evaluateScript("""
+        window.__gvMultiChatTemplate = 'zalo';
+        var initialReadRow = el('div', { class: 'conv-item', 'data-id': 'zalo-initial-read' }, [
+          el('div', { class: 'conv-item-title__name' }, ['Old Read Chat']),
+          el('div', { class: 'conv-item-body__main' }, ['Earlier message'])
+        ]);
+        initialReadRow._matchSelector = '.conv-item';
+        mockRootChildren = [initialReadRow];
+        """)
+        context.evaluateScript(WebViewScripts.unreadAndNotificationBridgeJS)
+        #expect(context.exception == nil)
+
+        // Muted Zalo group (bell-slash + gray badge + tắt thông báo), muted Messenger row, and outgoing rows
+        context.evaluateScript("""
+        mockTimeMs += 2500;
+        var mutedZaloIcon = el('div', { class: 'conv-item unread', 'data-id': 'zalo-mute-1' }, [
+          el('div', { class: 'conv-item-title__name' }, ['Nhóm Nội Bộ Đã Mute']),
+          el('i', { class: 'fa fa-bell-slash', title: 'Tắt thông báo' }, []),
+          el('div', { class: 'conv-item-body__main' }, ['Ai đó nhắn trong nhóm mute']),
+          el('span', { class: 'conv-unread --grey', style: { backgroundColor: 'rgb(154, 165, 177)' } }, ['4'])
+        ]);
+        mutedZaloIcon._matchSelector = '.conv-item';
+
+        var mutedZaloGrayOnly = el('div', { class: 'conv-item unread', 'data-id': 'zalo-mute-2' }, [
+          el('div', { class: 'conv-item-title__name' }, ['Nhóm Khuyến Mãi']),
+          el('div', { class: 'conv-item-body__main' }, ['Spam sale']),
+          el('span', { class: 'conv-unread', style: { backgroundColor: 'rgb(160, 168, 176)' } }, ['9'])
+        ]);
+        mutedZaloGrayOnly._matchSelector = '.conv-item';
+
+        var selfZalo1 = el('div', { class: 'conv-item unread', 'data-id': 'zalo-self-1' }, [
+          el('div', { class: 'conv-item-title__name' }, ['Khách Hàng A']),
+          el('div', { class: 'conv-item-body__main' }, ['Bạn: Em đã gửi đơn cho anh rồi ạ']),
+          el('span', { class: 'conv-unread' }, ['1'])
+        ]);
+        selfZalo1._matchSelector = '.conv-item';
+
+        var selfZalo2 = el('div', { class: 'conv-item unread', 'data-id': 'zalo-self-2' }, [
+          el('div', { class: 'conv-item-title__name' }, ['Khách Hàng B']),
+          el('div', { class: 'conv-item-body__main' }, ['Tôi: Đã xác nhận']),
+          el('span', { class: 'conv-unread' }, ['1'])
+        ]);
+        selfZalo2._matchSelector = '.conv-item';
+
+        mockRootChildren = [mutedZaloIcon, mutedZaloGrayOnly, selfZalo1, selfZalo2];
+        intervalCallbacks[0]();
+        """)
+        #expect(context.exception == nil)
+
+        let zaloIncomingCount = context.evaluateScript(
+            "postedMessages.filter(function(m){ return m.type === 'incomingMessage'; }).length"
+        )?.toInt32()
+        #expect(zaloIncomingCount == 0)
+
+        let scrapeMuted = context.evaluateScript("window.__gvScrapeLatestUnread('zalo')")?.toDictionary()
+        #expect(scrapeMuted?["kind"] as? String == "suppressed_muted")
+
+        // Muted Messenger chat
+        context.evaluateScript("""
+        mockTimeMs += 2500;
+        window.__gvMultiChatTemplate = 'messenger';
+        var mutedMessenger = el('div', { role: 'row', 'data-thread-id': 'msg-mute-1' }, [
+          el('a', { href: '/t/444555/', role: 'link', style: { display: 'flex', flexDirection: 'column' } }, [
+            el('span', { style: { fontWeight: '700' } }, ['Nhóm Messenger Mute']),
+            el('span', { style: { fontWeight: '700' } }, ['Tin nhắn bị mute'])
+          ]),
+          el('div', { 'aria-label': 'Muted', title: 'Notifications off' }, [])
+        ]);
+        mutedMessenger._matchSelector = '[role="grid"] [role="row"]';
+
+        var outgoingMessenger = el('div', { role: 'row', 'data-thread-id': 'msg-self-1' }, [
+          el('a', { href: '/t/666777/', role: 'link', style: { display: 'flex', flexDirection: 'column' } }, [
+            el('span', { style: { fontWeight: '700' } }, ['Khách Messenger']),
+            el('span', { style: { fontWeight: '700' } }, ['You: Got it, thanks!'])
+          ])
+        ]);
+        outgoingMessenger._matchSelector = '[role="grid"] [role="row"]';
+
+        mockRootChildren = [mutedMessenger, outgoingMessenger];
+        intervalCallbacks[0]();
+        """)
+        #expect(context.exception == nil)
+
+        let totalIncomingAfterMessengerMute = context.evaluateScript(
+            "postedMessages.filter(function(m){ return m.type === 'incomingMessage'; }).length"
+        )?.toInt32()
+        #expect(totalIncomingAfterMessengerMute == 0)
+
+        // Unmuted customer with bold nested spans separated by <br> receives a real message
+        context.evaluateScript("""
+        mockTimeMs += 2500;
+        var realCustomer = el('div', { role: 'row', 'data-thread-id': 'msg-real-1' }, [
+          el('a', { href: '/t/99887766/', role: 'link' }, [
+            el('span', { style: { fontWeight: '700' } }, ['Phúc Vinh']),
+            el('br', { rect: { width: 0, height: 0 } }, []),
+            el('span', { style: { fontWeight: '700' } }, ['Anh ơi kiểm tra giúp em đơn 1952 nhé'])
+          ])
+        ]);
+        realCustomer._matchSelector = '[role="grid"] [role="row"]';
+        mockRootChildren.unshift(realCustomer);
+        intervalCallbacks[0]();
+        """)
+        #expect(context.exception == nil)
+
+        let finalMsgs = context.evaluateScript(
+            "postedMessages.filter(function(m){ return m.type === 'incomingMessage'; })"
+        )?.toArray() as? [[String: Any]]
+        #expect(finalMsgs?.count == 1)
+        #expect(finalMsgs?.first?["sender"] as? String == "Phúc Vinh")
+        #expect(finalMsgs?.first?["body"] as? String == "Anh ơi kiểm tra giúp em đơn 1952 nhé")
+    }
+
+    @Test("openConversationJS opens the exact thread via conversationHref, conversationId, or normalized sender name")
+    func openConversationStrategies() throws {
+        let context = try #require(JSContext())
+        context.evaluateScript(Self.miniDomBootstrapJS)
+        context.evaluateScript("window.__gvMultiChatTemplate = 'messenger';")
+        context.evaluateScript(WebViewScripts.unreadAndNotificationBridgeJS)
+        #expect(context.exception == nil)
+
+        context.evaluateScript("""
+        var clickedThread = '';
+        var rowA = el('div', { role: 'row', 'data-thread-id': 'thread-cskh' }, [
+          el('a', { href: '/t/11223344/', role: 'link', style: { display: 'flex', flexDirection: 'column' }, onClick: function() { clickedThread = 'CSKH'; } }, [
+            el('span', {}, ['Chăm sóc khách hàng - Gấm Vóc']),
+            el('span', {}, ['Tin cũ'])
+          ])
+        ]);
+        rowA._matchSelector = '[role="grid"] [role="row"]';
+
+        var rowB = el('div', { role: 'row', 'data-thread-id': 'thread-pv' }, [
+          el('a', { href: '/t/99887766/', role: 'link', style: { display: 'flex', flexDirection: 'column' }, onClick: function() { clickedThread = 'Phúc Vinh'; } }, [
+            el('span', {}, ['Phúc Vinh']),
+            el('span', {}, ['Anh ơi kiểm tra giúp em đơn 1952 nhé'])
+          ])
+        ]);
+        rowB._matchSelector = '[role="grid"] [role="row"]';
+
+        var rowC = el('div', { role: 'row', 'data-thread-id': 'thread-landon' }, [
+          el('a', { href: '/t/33445566/', role: 'link', style: { display: 'flex', flexDirection: 'column' }, onClick: function() { clickedThread = 'Landon'; } }, [
+            el('span', {}, ['Landon']),
+            el('span', {}, ['Hello'])
+          ])
+        ]);
+        rowC._matchSelector = '[role="grid"] [role="row"]';
+
+        mockRootChildren = [rowA, rowB, rowC];
+        """)
+
+        // 1. Open by conversationHref
+        let hrefPayload = NotificationPayload(
+            accountID: UUID(),
+            notificationTitle: "Phúc Vinh",
+            channelTemplate: ChannelTemplate.messenger.rawValue,
+            conversationHref: "/t/99887766/"
+        )
+        let hrefJS = QuickReplyScriptBuilder.openConversationJS(
+            for: .messenger,
+            payload: hrefPayload,
+            validatedThreadURL: "https://www.messenger.com/t/99887766/",
+            allowNotificationClick: false
+        )
+        let hrefResult = context.evaluateScript(hrefJS)?.toDictionary()
+        #expect(context.exception == nil)
+        #expect(hrefResult?["ok"] as? Bool == true)
+        #expect(hrefResult?["strategy"] as? String == "domRowByIdOrHref")
+        #expect(context.evaluateScript("clickedThread")?.toString() == "Phúc Vinh")
+
+        // 2. Open by conversationId when href is absent (Zalo/Lark style)
+        context.evaluateScript("clickedThread = '';")
+        let idPayload = NotificationPayload(
+            accountID: UUID(),
+            notificationTitle: "Chăm sóc khách hàng - Gấm Vóc",
+            channelTemplate: ChannelTemplate.messenger.rawValue,
+            conversationId: "thread-cskh"
+        )
+        let idJS = QuickReplyScriptBuilder.openConversationJS(
+            for: .messenger,
+            payload: idPayload,
+            validatedThreadURL: nil,
+            allowNotificationClick: false
+        )
+        let idResult = context.evaluateScript(idJS)?.toDictionary()
+        #expect(idResult?["ok"] as? Bool == true)
+        #expect(idResult?["strategy"] as? String == "domRowByIdOrHref")
+        #expect(context.evaluateScript("clickedThread")?.toString() == "CSKH")
+
+        // 3. Open by wrapped sender name match when neither href nor id matches
+        context.evaluateScript("clickedThread = '';")
+        let senderPayload = NotificationPayload(
+            accountID: UUID(),
+            notificationTitle: "Tin nhắn mới từ Phúc Vinh",
+            channelTemplate: ChannelTemplate.messenger.rawValue
+        )
+        let senderJS = QuickReplyScriptBuilder.openConversationJS(
+            for: .messenger,
+            payload: senderPayload,
+            validatedThreadURL: nil,
+            allowNotificationClick: false
+        )
+        let senderResult = context.evaluateScript(senderJS)?.toDictionary()
+        #expect(senderResult?["ok"] as? Bool == true)
+        #expect(senderResult?["strategy"] as? String == "domRowBySender")
+        #expect(context.evaluateScript("clickedThread")?.toString() == "Phúc Vinh")
+
+        // 4. Word-boundary guard: "Lan" must not match "Landon"
+        context.evaluateScript("clickedThread = '';")
+        let nonMatchingPayload = NotificationPayload(
+            accountID: UUID(),
+            notificationTitle: "Lan",
+            channelTemplate: ChannelTemplate.messenger.rawValue
+        )
+        let nonMatchingJS = QuickReplyScriptBuilder.openConversationJS(
+            for: .messenger,
+            payload: nonMatchingPayload,
+            validatedThreadURL: nil,
+            allowNotificationClick: false
+        )
+        let nonMatchingResult = context.evaluateScript(nonMatchingJS)?.toDictionary()
+        #expect(nonMatchingResult?["ok"] as? Bool == false)
+        #expect(nonMatchingResult?["strategy"] as? String == "notFound")
+        #expect(context.evaluateScript("clickedThread")?.toString() == "")
+    }
+
+    private static let miniDomBootstrapJS = #"""
+    var postedMessages = [];
+    var intervalCallbacks = [];
+    var timeoutCallbacks = [];
+    var mockTimeMs = 10000;
+    Date.now = function() { return mockTimeMs; };
+    var window = this;
+    window.top = window;
+    window.location = { href: 'https://www.messenger.com/t/11223344/', origin: 'https://www.messenger.com', hash: '' };
+    window.getComputedStyle = function(node) {
+      return (node && node._style) || { display: 'block', visibility: 'visible', opacity: '1', fontWeight: '400' };
+    };
+    function setInterval(fn) { intervalCallbacks.push(fn); return intervalCallbacks.length; }
+    function setTimeout(fn) { timeoutCallbacks.push(fn); return timeoutCallbacks.length; }
+
+    function matchSingle(node, sel) {
+      if (!node || node.nodeType !== 1) return false;
+      var parts = sel.split(',');
+      for (var i = 0; i < parts.length; i++) {
+        var s = parts[i].trim();
+        if (!s) continue;
+        if (node._matchSelector && node._matchSelector === s) return true;
+        if (s === 'a[href]' && node.tagName === 'a' && node.getAttribute('href')) return true;
+        if (s === '[role="link"]' && node.getAttribute('role') === 'link') return true;
+        if (/^[a-zA-Z0-9]+$/.test(s) && node.tagName && node.tagName.toLowerCase() === s.toLowerCase()) return true;
+        if (s.charAt(0) === '.' && s.indexOf(' ') === -1) {
+          var cls = ' ' + (node.className || '') + ' ';
+          if (cls.indexOf(' ' + s.slice(1) + ' ') !== -1) return true;
+        }
+        var mAttr = s.match(/^\[([a-zA-Z0-9_-]+)(?:\*?=|~=|=)"([^"]+)"(?:\s+i)?\]$/);
+        if (mAttr) {
+          var attrVal = node.getAttribute(mAttr[1]) || '';
+          if (s.indexOf('*=') !== -1) {
+            if (attrVal.toLowerCase().indexOf(mAttr[2].toLowerCase()) !== -1) return true;
+          } else {
+            if (attrVal === mAttr[2]) return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    function collectMatching(roots, sel) {
+      var out = [];
+      function walk(node) {
+        if (!node || node.nodeType !== 1) return;
+        if (matchSingle(node, sel)) out.push(node);
+        for (var i = 0; i < node.childNodes.length; i++) {
+          walk(node.childNodes[i]);
+        }
+      }
+      for (var r = 0; r < roots.length; r++) walk(roots[r]);
+      return out;
+    }
+
+    function el(tag, attrs, children) {
+      attrs = attrs || {};
+      children = children || [];
+      var defaultStyle = { display: (tag === 'span' || tag === 'i' || tag === 'a') ? 'inline' : 'block', visibility: 'visible', opacity: '1', fontWeight: '400' };
+      var mergedStyle = Object.assign({}, defaultStyle, attrs.style || {});
+      var node = {
+        nodeType: 1,
+        tagName: tag,
+        _attrs: {},
+        _style: mergedStyle,
+        _rect: attrs.rect || { width: 220, height: 48 },
+        _onClick: attrs.onClick || null,
+        childNodes: [],
+        parentElement: null,
+        className: attrs.class || '',
+        get innerText() { return this.textContent; },
+        get textContent() {
+          return this.childNodes.map(function(c) { return c.nodeType === 3 ? c.nodeValue : c.textContent; }).join('');
+        },
+        getAttribute: function(name) {
+          if (name === 'class') return this.className;
+          return Object.prototype.hasOwnProperty.call(this._attrs, name) ? this._attrs[name] : null;
+        },
+        getClientRects: function() { return [this._rect]; },
+        getBoundingClientRect: function() { return this._rect; },
+        closest: function() { return null; },
+        contains: function(other) {
+          if (other === this) return true;
+          for (var i = 0; i < this.childNodes.length; i++) {
+            var c = this.childNodes[i];
+            if (c === other || (c.contains && c.contains(other))) return true;
+          }
+          return false;
+        },
+        querySelector: function(sel) {
+          var hits = collectMatching(this.childNodes, sel);
+          return hits.length ? hits[0] : null;
+        },
+        querySelectorAll: function(sel) {
+          return collectMatching(this.childNodes, sel);
+        },
+        dispatchEvent: function() { return true; },
+        click: function() {
+          if (typeof this._onClick === 'function') this._onClick();
+        }
+      };
+      for (var key in attrs) {
+        if (key !== 'style' && key !== 'rect' && key !== 'onClick' && key !== 'class') {
+          node._attrs[key] = attrs[key];
+        }
+      }
+      for (var i = 0; i < children.length; i++) {
+        var ch = children[i];
+        if (typeof ch === 'string') {
+          node.childNodes.push({ nodeType: 3, nodeValue: ch, parentElement: node });
+        } else {
+          ch.parentElement = node;
+          node.childNodes.push(ch);
+        }
+      }
+      return node;
+    }
+
+    var mockRootChildren = [];
+    var document = {
+      title: 'Messenger',
+      readyState: 'complete',
+      head: {},
+      body: {},
+      documentElement: {},
+      addEventListener: function() {},
+      querySelector: function() { return null; },
+      querySelectorAll: function(sel) {
+        return collectMatching(mockRootChildren, sel);
+      }
+    };
+    var navigator = { permissions: { query: function() { return Promise.resolve({ state: 'granted' }); } } };
+    function ServiceWorkerRegistration() {}
+    ServiceWorkerRegistration.prototype.showNotification = function() {};
+    function Event(type) { this.type = type; }
+    function MouseEvent(type) { this.type = type; }
+    window.webkit = {
+      messageHandlers: {
+        gvMultiChatBridge: {
+          postMessage: function(msg) { postedMessages.push(msg); }
+        }
+      }
+    };
+    """#
 }
