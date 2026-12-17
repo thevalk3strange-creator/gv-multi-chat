@@ -184,7 +184,13 @@ final class AppViewModel {
                 self?.showStatus(message, isError: isError)
             },
             onNavigationStateChange: { [weak self] id, state in
-                self?.navigationStates[id] = state
+                guard let self else { return }
+                let wasLoading = self.navigationStates[id]?.isLoading ?? false
+                self.navigationStates[id] = state
+                if !wasLoading && state.isLoading {
+                    self.unreadFallbackTasks.removeValue(forKey: id)?.cancel()
+                    self.notificationBridge.resetAccountMonitor(accountID: id, clearHistory: false)
+                }
             }
         )
     }
@@ -339,11 +345,8 @@ final class AppViewModel {
 
     func reloadSelectedAccount(bypassCache: Bool = false) {
         guard let selectedAccountID else { return }
-        if bypassCache {
-            unreadFallbackTasks.removeValue(forKey: selectedAccountID)?.cancel()
-            notificationBridge.resetAccountMonitor(accountID: selectedAccountID)
-            notificationBridge.markAccountMonitorStarted(accountID: selectedAccountID)
-        }
+        unreadFallbackTasks.removeValue(forKey: selectedAccountID)?.cancel()
+        notificationBridge.resetAccountMonitor(accountID: selectedAccountID, clearHistory: false)
         webViewPool.reload(accountID: selectedAccountID, bypassCache: bypassCache)
     }
 
@@ -584,6 +587,7 @@ final class AppViewModel {
 
     private enum LatestUnreadScrapeOutcome {
         case incoming(IncomingDomMessageSignal)
+        case alreadyNotified(IncomingDomMessageSignal?)
         case suppressedMutedOrOutgoing
         case none
     }
@@ -684,21 +688,27 @@ final class AppViewModel {
         switch kind {
         case "suppressed_muted":
             return .suppressedMutedOrOutgoing
+        case "already_notified":
+            return .alreadyNotified(parseIncomingDomSignal(from: dict))
         case "incoming":
-            let sender = (dict["sender"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !sender.isEmpty else { return .none }
-            let signal = IncomingDomMessageSignal(
-                sender: sender,
-                body: (dict["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                badgeText: (dict["badgeText"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                rowKey: (dict["rowKey"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                conversationHref: dict["conversationHref"] as? String,
-                conversationId: dict["conversationId"] as? String
-            )
+            guard let signal = parseIncomingDomSignal(from: dict) else { return .none }
             return .incoming(signal)
         default:
             return .none
         }
+    }
+
+    private func parseIncomingDomSignal(from dict: [String: Any]) -> IncomingDomMessageSignal? {
+        let sender = (dict["sender"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sender.isEmpty else { return nil }
+        return IncomingDomMessageSignal(
+            sender: sender,
+            body: (dict["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            badgeText: (dict["badgeText"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            rowKey: (dict["rowKey"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            conversationHref: dict["conversationHref"] as? String,
+            conversationId: dict["conversationId"] as? String
+        )
     }
 
     private func scrapeConversationForNotification(
@@ -824,6 +834,10 @@ final class AppViewModel {
                 case .incoming(let domSignal):
                     self.handleDomIncomingMessage(accountID: accountID, signal: domSignal)
                     return
+                case .alreadyNotified:
+                    // All visible unread rows were already baselined or notified; do not re-notify
+                    // or fall back to generic unread-count summaries on title/count oscillation.
+                    return
                 case .suppressedMutedOrOutgoing:
                     // Unread increase came from a muted or self-sent thread — strictly suppress generic fallback.
                     return
@@ -898,6 +912,24 @@ final class AppViewModel {
                     switch await self.scrapeLatestUnread(in: webView, template: freshAccount.template) {
                     case .suppressedMutedOrOutgoing:
                         return
+                    case .alreadyNotified(let latest):
+                        if NotificationContentFormatter.isGenericBody(signal.body) {
+                            return
+                        }
+                        if let latest,
+                           let sigDesc = UnreadNotificationGate.dedupDescriptor(
+                               senderOrTitle: signal.title,
+                               body: signal.body,
+                               conversationKey: signal.conversationId ?? signal.conversationHref
+                           ),
+                           let latestDesc = UnreadNotificationGate.dedupDescriptor(
+                               senderOrTitle: latest.sender,
+                               body: latest.body,
+                               conversationKey: latest.conversationId ?? latest.conversationHref ?? latest.rowKey
+                           ),
+                           sigDesc.normalizedBody == latestDesc.normalizedBody {
+                            return
+                        }
                     case .incoming(let latest):
                         resolvedSignal = WebNotificationSignal(
                             title: latest.sender,
@@ -1030,6 +1062,13 @@ final class AppViewModel {
 
     func runVerificationProbeIfRequested() {
         guard !didRunVerificationProbe else { return }
+
+        if let antiSpamPath = ProcessInfo.processInfo.environment["GVMULTICHAT_VERIFY_ANTISPAM_OUTPUT"],
+           !antiSpamPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            didRunVerificationProbe = true
+            runAntiSpamVerificationProbe(outputPath: antiSpamPath)
+            return
+        }
 
         if let realtimePath = ProcessInfo.processInfo.environment["GVMULTICHAT_VERIFY_REALTIME_OUTPUT"],
            !realtimePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1408,6 +1447,182 @@ final class AppViewModel {
                 "clickSwitchedAccount": clickSwitchedAccount,
                 "messengerHeaderBeforeClick": messengerActiveHeaderBeforeClick,
                 "messengerHeaderAfterClick": messengerActiveHeaderAfterClick
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+            }
+        }
+    }
+
+    private func runAntiSpamVerificationProbe(outputPath: String) {
+        Task { @MainActor [weak self] in
+            guard let self, let selectedAccount = self.accounts.first else { return }
+
+            for _ in 0..<30 {
+                if self.allLoadedWebViews().count >= self.accounts.count {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+
+            let targetAccount = self.accounts.first(where: { $0.id != selectedAccount.id }) ?? selectedAccount
+            self.selectAccount(id: selectedAccount.id)
+            try? await Task.sleep(for: .milliseconds(300))
+
+            let targetWebView = self.webViewForAccount(targetAccount)
+            let initialHTML = """
+            <!doctype html>
+            <html>
+            <head><title>Messenger</title></head>
+            <body>
+              <div style="display:flex;height:600px;">
+                <div id="chat-list" role="grid" aria-label="Chats" style="width:300px;">
+                  <div role="row" data-thread-id="thread-existing">
+                    <a href="/t/100001/" role="link">
+                      <span style="font-weight:400;">Old Conversation</span><br>
+                      <span style="font-weight:400;">Earlier read chat</span>
+                    </a>
+                  </div>
+                </div>
+                <div role="main" style="flex:1;">
+                  <header><h1 id="active-header">Other Active Thread</h1></header>
+                  <div role="textbox" contenteditable="true" style="width:300px;height:40px;"></div>
+                </div>
+              </div>
+            </body>
+            </html>
+            """
+            targetWebView.stopLoading()
+            targetWebView.loadHTMLString(initialHTML, baseURL: targetAccount.template.defaultURL)
+            try? await Task.sleep(for: .milliseconds(1200))
+
+            let authStatus = await self.notificationBridge.currentAuthorizationStatus()
+            let baselineDelivered = await self.notificationBridge.fetchDeliveredNotificationsSummary()
+            let baselineIDs = Set(baselineDelivered.compactMap { $0["identifier"] })
+            let baselineAcceptedCount = self.notificationBridge.acceptedDeliveryRecords.filter {
+                $0.accountID == targetAccount.id
+            }.count
+
+            // 1. Deliver 1 incoming message + cross-source Web Notification for the same message
+            let firstMsgJS = """
+            (function() {
+              var grid = document.getElementById('chat-list');
+              var row = document.createElement('div');
+              row.id = 'pv-row';
+              row.setAttribute('role', 'row');
+              row.setAttribute('data-thread-id', 'thread-pv-antispam');
+              row.innerHTML = '<a href="/t/99887766/" role="link">' +
+                '<span id="pv-name" style="font-weight:700;">Phúc Vinh</span><br>' +
+                '<span id="pv-body" style="font-weight:700;">Kiểm tra giúp em đơn 1952</span>' +
+                '<span id="pv-time"> · Vừa xong</span>' +
+                '</a>';
+              grid.insertBefore(row, grid.firstChild);
+              document.title = '(1) Messenger';
+              new Notification('Messenger', { body: 'Phúc Vinh: Kiểm tra giúp em đơn 1952' });
+            })();
+            """
+            _ = try? await targetWebView.evaluateJavaScript(firstMsgJS)
+            try? await Task.sleep(for: .milliseconds(1500))
+
+            let afterFirstSummary = await self.notificationBridge.fetchDeliveredNotificationsSummary()
+            let newAfterFirst = afterFirstSummary.filter {
+                guard let id = $0["identifier"], !baselineIDs.contains(id) else { return false }
+                return ($0["accountID"] ?? "") == targetAccount.id.uuidString
+            }
+            let acceptedAfterFirst = self.notificationBridge.acceptedDeliveryRecords.filter {
+                $0.accountID == targetAccount.id
+            }.count - baselineAcceptedCount
+
+            // 2. Mutate timestamp (Vừa xong -> 1 phút -> 2 phút), flicker Đang nhập..., remount DOM node,
+            //    and oscillate document.title across > 10 seconds (multiple 2.5s poll intervals).
+            _ = try? await targetWebView.evaluateJavaScript("""
+            (function() {
+              document.getElementById('pv-time').textContent = ' · 1 phút';
+              document.title = 'Phúc Vinh đã gửi cho bạn một tin nhắn';
+            })();
+            """)
+            try? await Task.sleep(for: .milliseconds(3200))
+
+            _ = try? await targetWebView.evaluateJavaScript("""
+            (function() {
+              document.getElementById('pv-body').textContent = 'Đang nhập...';
+              document.title = '(1) Messenger';
+            })();
+            """)
+            try? await Task.sleep(for: .milliseconds(1800))
+
+            _ = try? await targetWebView.evaluateJavaScript("""
+            (function() {
+              document.getElementById('pv-body').textContent = 'Kiểm tra giúp em đơn 1952';
+              document.getElementById('pv-time').textContent = ' · 2 phút';
+              document.title = 'Phúc Vinh đã gửi cho bạn một tin nhắn';
+            })();
+            """)
+            try? await Task.sleep(for: .milliseconds(3000))
+
+            // Remount DOM node + toggle title back to (1) Messenger
+            _ = try? await targetWebView.evaluateJavaScript("""
+            (function() {
+              var oldRow = document.getElementById('pv-row');
+              if (oldRow && oldRow.parentNode) oldRow.parentNode.removeChild(oldRow);
+              var grid = document.getElementById('chat-list');
+              var fresh = document.createElement('div');
+              fresh.id = 'pv-row';
+              fresh.setAttribute('role', 'row');
+              fresh.setAttribute('data-thread-id', 'thread-pv-antispam');
+              fresh.innerHTML = '<a href="/t/99887766/" role="link">' +
+                '<span id="pv-name" style="font-weight:700;">Phúc Vinh</span><br>' +
+                '<span id="pv-body" style="font-weight:700;">Kiểm tra giúp em đơn 1952</span>' +
+                '<span id="pv-time"> · 2 phút</span>' +
+                '</a>';
+              grid.insertBefore(fresh, grid.firstChild);
+              document.title = '(1) Messenger';
+            })();
+            """)
+            try? await Task.sleep(for: .milliseconds(3200))
+
+            let afterChurnSummary = await self.notificationBridge.fetchDeliveredNotificationsSummary()
+            let newAfterChurn = afterChurnSummary.filter {
+                guard let id = $0["identifier"], !baselineIDs.contains(id) else { return false }
+                return ($0["accountID"] ?? "") == targetAccount.id.uuidString
+            }
+            let acceptedAfterChurn = self.notificationBridge.acceptedDeliveryRecords.filter {
+                $0.accountID == targetAccount.id
+            }.count - baselineAcceptedCount
+
+            // 3. Send a genuinely different 2nd message and verify count increases to 2.
+            _ = try? await targetWebView.evaluateJavaScript("""
+            (function() {
+              document.getElementById('pv-body').textContent = 'Cảm ơn anh nhé';
+              document.getElementById('pv-time').textContent = ' · Vừa xong';
+              document.title = '(2) Messenger';
+            })();
+            """)
+            try? await Task.sleep(for: .milliseconds(1800))
+
+            let afterSecondSummary = await self.notificationBridge.fetchDeliveredNotificationsSummary()
+            let newAfterSecond = afterSecondSummary.filter {
+                guard let id = $0["identifier"], !baselineIDs.contains(id) else { return false }
+                return ($0["accountID"] ?? "") == targetAccount.id.uuidString
+            }
+            let acceptedRecordsForTarget = Array(
+                self.notificationBridge.acceptedDeliveryRecords
+                    .filter { $0.accountID == targetAccount.id }
+                    .dropFirst(baselineAcceptedCount)
+            )
+
+            let report: [String: Any] = [
+                "authorizationStatusRaw": authStatus.rawValue,
+                "targetAccountID": targetAccount.id.uuidString,
+                "acceptedCountAfterFirstMessage": acceptedAfterFirst,
+                "acceptedCountAfterTimestampTypingRemountAnd11sWait": acceptedAfterChurn,
+                "acceptedCountAfterSecondDistinctMessage": acceptedRecordsForTarget.count,
+                "acceptedTitles": acceptedRecordsForTarget.map(\.title),
+                "acceptedBodies": acceptedRecordsForTarget.map(\.body),
+                "acceptedIdentifiers": acceptedRecordsForTarget.map(\.identifier),
+                "unCenterDeliveredAfterFirst": newAfterFirst.count,
+                "unCenterDeliveredAfterChurn": newAfterChurn.count,
+                "unCenterDeliveredAfterSecond": newAfterSecond.count
             ]
             if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
                 try? data.write(to: URL(fileURLWithPath: outputPath), options: .atomic)

@@ -92,9 +92,9 @@ public enum WebViewScripts {
         return true;
       }
 
-      function scanDomUnreadCount() {
-        if (typeof document.querySelectorAll !== 'function') return 0;
-        var maxCount = 0;
+      function scanDomUnreadCount(minUnreadRowCount) {
+        var maxCount = minUnreadRowCount || 0;
+        if (typeof document.querySelectorAll !== 'function') return maxCount;
         var selectors = [
           '[data-unread-count]',
           '[data-unread]',
@@ -222,22 +222,46 @@ public enum WebViewScripts {
         return /\b(active|selected|current)\b/i.test(getClassString(row));
       }
 
+      var transientStatusRegex = /^(?:(?:.+?\s+(?:is|are)\s+)?typing|.+?\s+is\s+typing|(?:.+?\s+)?(?:is\s+)?(?:recording\s+(?:audio|voice|a\s+voice\s+message)|sending\s+(?:a\s+)?(?:photo|file|sticker))|(?:.+?\s+)?(?:đang\s+nhập(?:\s+tin(?:\s+nhắn)?)?|đang\s+soạn(?:\s+tin(?:\s+nhắn)?)?|đang\s+ghi\s+âm|đang\s+thu\s+âm)|active\s+now|active\s+\d+\s*[mhd]\s+ago|online|đang\s+hoạt\s+động|đang\s+truy\s+cập|vừa\s+truy\s+cập)(?:\.{1,3}|…)?$/i;
+
+      function isTransientStatusText(text) {
+        if (!text) return false;
+        var s = String(text).replace(/\s+/g, ' ').trim();
+        if (!s) return false;
+        return transientStatusRegex.test(s);
+      }
+
       function isTimestampOrNoise(line) {
         if (!line) return true;
-        var s = line.trim();
+        var s = String(line).replace(/\s+/g, ' ').trim();
+        s = s.replace(/^[·•|—–\-]+|[·•|—–\-]+$/g, '').trim();
         if (!s || (s.length <= 1 && !/[a-zA-Z0-9À-ỹ]/.test(s))) return true;
         if (/^[0-9][0-9,]*\+?$/.test(s)) return true;
-        if (/^(\d{1,2}:\d{2}(\s?[AP]M)?|\d{1,2}\/\d{1,2}(\/\d{2,4})?|\d+\s?(s|m|h|d|w|y|p|giây|giờ|phút|ngày|tuần|tháng)|just now|vừa xong|hôm qua|hôm nay|yesterday|today|online|active|active now|active \d+\s?[mhd] ago|đang hoạt động|đang truy cập|vừa truy cập|unread|unread messages?|chưa đọc|tin nhắn chưa đọc|mark as read|đánh dấu là đã đọc|pinned|đã ghim|muted|đã tắt thông báo|typing\.{0,3}|đang nhập\.{0,3})$/i.test(s)) {
+        if (/^\(\s*[0-9][0-9,]*\+?\s*\)$/.test(s)) return true;
+        if (/^(\d{1,2}:\d{2}(\s?(?:[AP]M|SA|CH))?|\d{1,2}\/\d{1,2}(\/\d{2,4})?|\d+\s?(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mos|month|months|y|yr|yrs|year|years)(?:\s+ago)?|\d+\s?(?:giây|phút|p|tiếng|giờ|ngày|tuần|tháng|năm)(?:\s+trước)?|just now|a few seconds(?:\s+ago)?|a minute ago|an hour ago|vừa xong|vừa mới|mới đây|vài giây(?:\s+trước)?|hôm qua|hôm nay|yesterday|today|unread|unread messages?|chưa đọc|tin nhắn chưa đọc|mark as read|đánh dấu là đã đọc|pinned|đã ghim|muted|đã tắt thông báo|mon|tue|wed|thu|fri|sat|sun|t[2-7]|cn|thứ\s*[2-7]|chủ\s*nhật)$/i.test(s)) {
           return true;
         }
         return false;
       }
 
+      var trailingTimeTokenPattern = '(?:\\d{1,2}:\\d{2}(?:\\s?(?:[AP]M|SA|CH))?|\\d{1,2}\\/\\d{1,2}(?:\\/\\d{2,4})?|\\d+\\s?(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mos|month|months|y|yr|yrs|year|years)(?:\\s+ago)?|\\d+\\s?(?:giây|phút|p|tiếng|giờ|ngày|tuần|tháng|năm)(?:\\s+trước)?|just now|a few seconds(?:\\s+ago)?|a minute ago|an hour ago|vừa xong|vừa mới|mới đây|vài giây(?:\\s+trước)?|hôm qua|hôm nay|yesterday|today|active now|active\\s+\\d+\\s?[mhd]\\s+ago|đang hoạt động|đang truy cập|vừa truy cập)';
+      var trailingBulletTimeRegex = new RegExp('(?:\\s*[·•|—–]\\s*|\\s+-\\s+|\\s+)' + trailingTimeTokenPattern + '\\s*$', 'i');
+      var trailingBulletBadgeOrDayRegex = /(?:\s*[·•|—–]\s*|\s+-\s+)(?:[0-9][0-9,]*\+?|mon|tue|wed|thu|fri|sat|sun|t[2-7]|cn|thứ\s*[2-7]|chủ\s*nhật)\s*$/i;
+      var leadingTimeRegex = new RegExp('^\\s*' + trailingTimeTokenPattern + '\\s*[·•|—–]\\s*', 'i');
+
       function cleanTrailingTimestamp(text) {
         if (!text) return '';
-        return String(text)
-          .replace(/(?:\s+[·•|\-]\s+|\s+)(?:\d{1,2}:\d{2}(?:\s?[AP]M)?|\d+[smhdwy]|\d+\s+(?:giây|phút|giờ|ngày|tuần)|just now|vừa xong|hôm qua|yesterday|active now|đang hoạt động)$/i, '')
-          .trim();
+        var s = String(text).replace(/\s+/g, ' ').trim();
+        for (var pass = 0; pass < 4; pass++) {
+          var prev = s;
+          s = s.replace(/^\s*[\(\[]\s*[0-9][0-9,]*\+?\s*[\)\]]\s*/, '');
+          s = s.replace(trailingBulletTimeRegex, '');
+          s = s.replace(trailingBulletBadgeOrDayRegex, '');
+          s = s.replace(leadingTimeRegex, '');
+          s = s.replace(/(?:\s*[·•|—–]\s*)+$/, '').replace(/^(?:\s*[·•|—–]\s*)+/, '').trim();
+          if (s === prev) break;
+        }
+        return s;
       }
 
       function extractBadgeFromLabel(label) {
@@ -429,10 +453,24 @@ public enum WebViewScripts {
         return !isElementVisible(el);
       }
 
+      function isLeafNoiseTextElement(el) {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.childNodes && el.childNodes.length) {
+          for (var i = 0; i < el.childNodes.length; i++) {
+            var ch = el.childNodes[i];
+            if (ch.nodeType === 1 && !isNoiseElement(ch)) {
+              return false;
+            }
+          }
+        }
+        var txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        return txt.length > 0 && isTimestampOrNoise(txt);
+      }
+
       function extractCleanElementText(el) {
         if (!el) return '';
         if (!el.childNodes || el.childNodes.length === 0) {
-          return (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+          return cleanTrailingTimestamp((el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim());
         }
         var parts = [];
         function walk(node) {
@@ -442,7 +480,7 @@ public enum WebViewScripts {
             return;
           }
           if (node.nodeType !== 1) return;
-          if (node !== el && isNoiseElement(node)) return;
+          if (node !== el && (isNoiseElement(node) || isLeafNoiseTextElement(node))) return;
           if (node.childNodes && node.childNodes.length) {
             for (var i = 0; i < node.childNodes.length; i++) {
               walk(node.childNodes[i]);
@@ -517,7 +555,7 @@ public enum WebViewScripts {
             flushLine();
             return;
           }
-          if (node !== row && isNoiseElement(node)) return;
+          if (node !== row && (isNoiseElement(node) || isLeafNoiseTextElement(node))) return;
           var block = node !== row && isBlockTag(node);
           if (block) {
             flushLine();
@@ -616,7 +654,7 @@ public enum WebViewScripts {
             var sEl = row.querySelector(senderSelectors[i]);
             if (sEl && isElementVisible(sEl)) {
               var st = extractCleanElementText(sEl);
-              if (st && st.length <= 120 && !isTimestampOrNoise(st)) {
+              if (st && st.length <= 120 && !isTimestampOrNoise(st) && !isTransientStatusText(st)) {
                 sender = st;
                 break;
               }
@@ -641,8 +679,13 @@ public enum WebViewScripts {
 
         if (!sender || !snippet) {
           var cleanLines = extractCleanDomLines(row);
-          if (!sender && cleanLines.length > 0) {
-            sender = cleanLines[0];
+          if (!sender) {
+            for (var sIdx = 0; sIdx < cleanLines.length; sIdx++) {
+              if (!isTransientStatusText(cleanLines[sIdx])) {
+                sender = cleanLines[sIdx];
+                break;
+              }
+            }
           }
           if (!snippet) {
             for (var n = 0; n < cleanLines.length; n++) {
@@ -654,15 +697,15 @@ public enum WebViewScripts {
           }
         }
 
-        sender = sender.slice(0, 120).trim();
-        snippet = snippet.slice(0, 240).trim();
+        sender = cleanTrailingTimestamp(sender).slice(0, 120).trim();
+        snippet = cleanTrailingTimestamp(snippet).slice(0, 240).trim();
 
-        if (!sender || /^(new chat|search|tìm kiếm|tin nhắn mới)$/i.test(sender)) {
+        if (!sender || isTimestampOrNoise(sender) || /^(new chat|search|tìm kiếm|tin nhắn mới)$/i.test(sender)) {
           return null;
         }
 
         var meta = extractRowNavigationMeta(row);
-        var rowKey = meta.conversationId || meta.conversationHref || sender.toLowerCase();
+        var rowKey = meta.conversationId || meta.conversationHref || normalizeMatchText(sender);
 
         return {
           rowKey: String(rowKey).slice(0, 160),
@@ -677,63 +720,112 @@ public enum WebViewScripts {
       var baselineReady = false;
       var firstListSeenAt = 0;
       var lastSuppressedAt = 0;
-      var seenUnread = Object.create(null);
-      var seenUnreadKeys = [];
+      var maxTrackedConversations = 300;
+      var maxSnippetsPerConversation = 25;
+      var notifiedSnippetsByConv = Object.create(null);
+      var trackedConvKeys = [];
 
-      function rememberUnread(rowKey, signature) {
-        var existingIndex = seenUnreadKeys.indexOf(rowKey);
+      function normalizeSnippetForDedup(sender, snippet) {
+        var cleaned = cleanTrailingTimestamp(snippet || '');
+        var norm = normalizeMatchText(cleaned);
+        var normSender = normalizeMatchText(sender || '');
+        if (normSender && norm.indexOf(normSender) === 0) {
+          var rest = norm.slice(normSender.length);
+          if (/^\s*:\s*/.test(rest)) {
+            var stripped = rest.replace(/^\s*:\s*/, '').trim();
+            if (stripped) norm = stripped;
+          }
+        }
+        return norm || '__unread_empty__';
+      }
+
+      function touchConvKey(rowKey) {
+        var existingIndex = trackedConvKeys.indexOf(rowKey);
         if (existingIndex !== -1) {
-          seenUnreadKeys.splice(existingIndex, 1);
+          trackedConvKeys.splice(existingIndex, 1);
         }
-        seenUnreadKeys.push(rowKey);
-        if (seenUnreadKeys.length > 200) {
-          var oldest = seenUnreadKeys.shift();
-          if (oldest) delete seenUnread[oldest];
+        trackedConvKeys.push(rowKey);
+        if (trackedConvKeys.length > maxTrackedConversations) {
+          var oldest = trackedConvKeys.shift();
+          if (oldest) delete notifiedSnippetsByConv[oldest];
         }
-        seenUnread[rowKey] = signature;
+      }
+
+      function hasNotifiedSnippet(rowKey, normSnippet) {
+        var list = notifiedSnippetsByConv[rowKey];
+        if (!list || !list.length) return false;
+        if (normSnippet === '__unread_empty__') return true;
+        return list.indexOf(normSnippet) !== -1;
+      }
+
+      function rememberNotifiedSnippet(rowKey, normSnippet) {
+        touchConvKey(rowKey);
+        var list = notifiedSnippetsByConv[rowKey];
+        if (!list) {
+          list = [];
+          notifiedSnippetsByConv[rowKey] = list;
+        }
+        var idx = list.indexOf(normSnippet);
+        if (idx !== -1) {
+          list.splice(idx, 1);
+        }
+        list.push(normSnippet);
+        if (list.length > maxSnippetsPerConversation) {
+          list.shift();
+        }
       }
 
       function scanUnreadConversations() {
+        if (window !== window.top) return 0;
         var rows = collectCandidateRows();
-        if (rows.length === 0) return;
+        if (rows.length === 0) return 0;
 
         var now = Date.now();
         var pendingNew = [];
+        var activeUnreadRowCount = 0;
 
         for (var i = 0; i < rows.length; i++) {
           var row = rows[i];
           var status = detectRowUnread(row);
-          var info = extractSenderAndSnippet(row);
-          if (!info) continue;
-
           if (!status.isUnread) {
-            // Only clear memorized signature once the row is genuinely observed in a read state.
-            delete seenUnread[info.rowKey];
+            // Preserve per-conversation snippet history across transient read/re-render flickers.
             continue;
           }
 
+          var info = extractSenderAndSnippet(row);
+          if (!info) continue;
+
           var muted = isRowMuted(row);
-          var signature = info.sender + '\n' + info.snippet + '\n' + status.badgeText + '\n' + (muted ? '1' : '0');
-          var previousSignature = seenUnread[info.rowKey];
           if (muted || info.isOutgoing) {
-            if (previousSignature !== signature) {
-              rememberUnread(info.rowKey, signature);
-              if (baselineReady) {
-                lastSuppressedAt = now;
+            if (!isTransientStatusText(info.snippet)) {
+              var suppressedNorm = normalizeSnippetForDedup(info.sender, info.snippet);
+              if (!hasNotifiedSnippet(info.rowKey, suppressedNorm)) {
+                rememberNotifiedSnippet(info.rowKey, suppressedNorm);
+                if (baselineReady) {
+                  lastSuppressedAt = now;
+                }
               }
             }
             continue;
           }
 
-          if (previousSignature !== signature) {
+          activeUnreadRowCount += 1;
+
+          if (isTransientStatusText(info.snippet)) {
+            // Ignore typing / active-now flicker without touching notified snippet history.
+            continue;
+          }
+
+          var normSnippet = normalizeSnippetForDedup(info.sender, info.snippet);
+          if (!hasNotifiedSnippet(info.rowKey, normSnippet)) {
             pendingNew.push({
               rowKey: info.rowKey,
               sender: info.sender,
               snippet: info.snippet,
+              normSnippet: normSnippet,
               badgeText: status.badgeText,
               conversationHref: info.conversationHref,
-              conversationId: info.conversationId,
-              signature: signature
+              conversationId: info.conversationId
             });
           }
         }
@@ -742,22 +834,22 @@ public enum WebViewScripts {
           baselineReady = true;
           firstListSeenAt = now;
           for (var b = 0; b < pendingNew.length; b++) {
-            rememberUnread(pendingNew[b].rowKey, pendingNew[b].signature);
+            rememberNotifiedSnippet(pendingNew[b].rowKey, pendingNew[b].normSnippet);
           }
-          return;
+          return activeUnreadRowCount;
         }
 
         // Guard against multi-batch initial SPA hydration flooding many pre-existing unread rows.
         if (now - firstListSeenAt < 1800 && pendingNew.length >= 3) {
           for (var h = 0; h < pendingNew.length; h++) {
-            rememberUnread(pendingNew[h].rowKey, pendingNew[h].signature);
+            rememberNotifiedSnippet(pendingNew[h].rowKey, pendingNew[h].normSnippet);
           }
-          return;
+          return activeUnreadRowCount;
         }
 
         for (var p = 0; p < pendingNew.length; p++) {
           var item = pendingNew[p];
-          rememberUnread(item.rowKey, item.signature);
+          rememberNotifiedSnippet(item.rowKey, item.normSnippet);
           post({
             type: 'incomingMessage',
             sender: item.sender,
@@ -768,6 +860,7 @@ public enum WebViewScripts {
             conversationId: item.conversationId
           });
         }
+        return activeUnreadRowCount;
       }
 
       function normalizeMatchText(text) {
@@ -791,9 +884,12 @@ public enum WebViewScripts {
       }
 
       window.__gvScrapeLatestUnread = function (explicitTemplate) {
+        if (window !== window.top) return { kind: 'none' };
         var rows = collectCandidateRows(explicitTemplate);
         var now = Date.now();
         var sawUnreadSuppressedRow = false;
+        var sawTransientUnreadRow = false;
+        var firstAlreadyNotified = null;
         for (var i = 0; i < rows.length; i++) {
           var row = rows[i];
           var status = detectRowUnread(row);
@@ -804,6 +900,26 @@ public enum WebViewScripts {
             sawUnreadSuppressedRow = true;
             continue;
           }
+          if (isTransientStatusText(info.snippet)) {
+            sawTransientUnreadRow = true;
+            continue;
+          }
+          var normSnippet = normalizeSnippetForDedup(info.sender, info.snippet);
+          if (hasNotifiedSnippet(info.rowKey, normSnippet)) {
+            if (!firstAlreadyNotified) {
+              firstAlreadyNotified = {
+                kind: 'already_notified',
+                sender: info.sender,
+                body: info.snippet,
+                badgeText: status.badgeText,
+                rowKey: info.rowKey,
+                conversationHref: info.conversationHref,
+                conversationId: info.conversationId
+              };
+            }
+            continue;
+          }
+          rememberNotifiedSnippet(info.rowKey, normSnippet);
           return {
             kind: 'incoming',
             sender: info.sender,
@@ -813,6 +929,12 @@ public enum WebViewScripts {
             conversationHref: info.conversationHref,
             conversationId: info.conversationId
           };
+        }
+        if (firstAlreadyNotified) {
+          return firstAlreadyNotified;
+        }
+        if (sawTransientUnreadRow) {
+          return { kind: 'already_notified' };
         }
         if ((lastSuppressedAt > 0 && (now - lastSuppressedAt) < 5000) || sawUnreadSuppressedRow) {
           return { kind: 'suppressed_muted' };
@@ -1064,9 +1186,10 @@ public enum WebViewScripts {
 
       function reportUnread() {
         scheduled = false;
-        scanUnreadConversations();
+        if (window !== window.top) return;
+        var activeUnreadRowCount = scanUnreadConversations();
         var title = document.title || '';
-        var domCount = scanDomUnreadCount();
+        var domCount = scanDomUnreadCount(activeUnreadRowCount);
         if (title !== lastTitle || domCount !== lastDomCount) {
           lastTitle = title;
           lastDomCount = domCount;

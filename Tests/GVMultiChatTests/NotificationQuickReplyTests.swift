@@ -110,6 +110,45 @@ struct NotificationQuickReplyTests {
         #expect(NotificationContentFormatter.isGenericBody("Tin nhắn mới"))
         #expect(NotificationContentFormatter.isGenericBody("2 new messages"))
         #expect(!NotificationContentFormatter.isGenericBody("Anh ơi kiểm tra giúp em đơn 1952 nhé"))
+
+        let cleanedFormatted = NotificationContentFormatter.format(
+            accountName: "Messenger",
+            senderTitle: "Phúc Vinh · 1 phút",
+            messageBody: "Kiểm tra giúp em đơn 1952 · Vừa xong",
+            isUnreadSummary: false
+        )
+        #expect(cleanedFormatted.title == "Phúc Vinh")
+        #expect(cleanedFormatted.body == "Kiểm tra giúp em đơn 1952")
+
+        let preservedSentence = NotificationContentFormatter.format(
+            accountName: "Zalo",
+            senderTitle: "Phúc Vinh",
+            messageBody: "Giao hàng hôm nay lúc 15:30",
+            isUnreadSummary: false
+        )
+        #expect(preservedSentence.body == "Giao hàng hôm nay lúc 15:30")
+
+        let accountID = UUID()
+        let webReqID = NotificationContentFormatter.deterministicRequestIdentifier(
+            accountID: accountID,
+            conversationKey: nil,
+            senderTitle: "Messenger",
+            messageBody: "Phúc Vinh: Kiểm tra giúp em đơn 1952 · 1m"
+        )
+        let domReqID = NotificationContentFormatter.deterministicRequestIdentifier(
+            accountID: accountID,
+            conversationKey: nil,
+            senderTitle: "Phúc Vinh",
+            messageBody: "Kiểm tra giúp em đơn 1952 · 2 phút"
+        )
+        let distinctReqID = NotificationContentFormatter.deterministicRequestIdentifier(
+            accountID: accountID,
+            conversationKey: nil,
+            senderTitle: "Phúc Vinh",
+            messageBody: "Cảm ơn anh nhé"
+        )
+        #expect(webReqID == domReqID)
+        #expect(webReqID != distinctReqID)
     }
 
     @Test("ConversationNavigationValidator allows same-origin thread URLs and rejects javascript or cross-origin URLs")

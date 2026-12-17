@@ -221,8 +221,14 @@ public enum NotificationContentFormatter {
         isUnreadSummary: Bool
     ) -> FormattedContent {
         let cleanAccount = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanSender = senderTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanBody = messageBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawCleanSender = senderTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawCleanBody = messageBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSender = isUnreadSummary
+            ? rawCleanSender
+            : UnreadNotificationGate.cleanDisplayTimestampNoise(rawCleanSender)
+        let cleanBody = isUnreadSummary
+            ? rawCleanBody
+            : UnreadNotificationGate.cleanDisplayTimestampNoise(rawCleanBody)
 
         let title: String
         let subtitle: String
@@ -268,6 +274,45 @@ public enum NotificationContentFormatter {
             from: trimmed,
             templateDisplayName: templateDisplayName
         ).isEmpty
+    }
+
+    public static func cleanDisplayBody(_ body: String) -> String {
+        UnreadNotificationGate.cleanDisplayTimestampNoise(body)
+    }
+
+    public static func deterministicRequestIdentifier(
+        accountID: UUID,
+        conversationKey: String?,
+        senderTitle: String,
+        messageBody: String
+    ) -> String {
+        let descriptor = UnreadNotificationGate.dedupDescriptor(
+            senderOrTitle: senderTitle,
+            body: messageBody,
+            conversationKey: conversationKey
+        )
+        let convPart = descriptor?.explicitConvKey
+            ?? descriptor?.senderVariants.first
+            ?? ConversationMatcher.normalizeText(senderTitle)
+        let bodyPart = descriptor?.normalizedBody
+            ?? ConversationMatcher.normalizeText(messageBody)
+        let payload = "\(accountID.uuidString)\u{1F}\(convPart)\u{1F}\(bodyPart)"
+        let hashHex = stableFNV128Hex(payload)
+        return "gvmc-msg-\(accountID.uuidString)-\(hashHex)"
+    }
+
+    private static func stableFNV128Hex(_ input: String) -> String {
+        var h1: UInt64 = 0xcbf29ce484222325
+        var h2: UInt64 = 0xaf63bd4c8601b7df
+        let prime1: UInt64 = 0x100000001b3
+        let prime2: UInt64 = 0x100000001b5
+        for byte in input.utf8 {
+            h1 ^= UInt64(byte)
+            h1 = h1 &* prime1
+            h2 = h2 &* prime2
+            h2 ^= UInt64(byte) &+ 0x9e
+        }
+        return String(format: "%016llx%016llx", h1, h2)
     }
 
     private static func truncated(_ text: String, limit: Int) -> String {
@@ -396,42 +441,132 @@ public enum NotificationDeliveryPolicy {
     }
 }
 
-/// Coordinates startup-settle suppression and smart deduplication across Web Notifications,
-/// realtime DOM message detections, and unread-count delta fallback notifications.
+/// Coordinates startup-settle suppression, session-persistent per-conversation snippet deduplication,
+/// transient status filtering, and burst rate-limiting across Web Notifications, realtime DOM
+/// message detections, and unread-count delta fallback notifications.
 public struct UnreadNotificationGate: Sendable {
     public let settleInterval: TimeInterval
     public let webDedupInterval: TimeInterval
     public let unreadDedupInterval: TimeInterval
     public let domDedupInterval: TimeInterval
+    public let maxSnippetsPerConversation: Int
+    public let maxTrackedConversations: Int
+    public let conversationBurstLimit: Int
+    public let conversationBurstWindow: TimeInterval
 
-    private struct WebKey: Hashable, Sendable {
+    private struct AccountKey: Hashable, Sendable {
         let accountID: UUID
-        let title: String
-        let body: String
+        let key: String
     }
 
-    private struct RichKey: Hashable, Sendable {
-        let accountID: UUID
-        let sender: String
-        let body: String
+    private struct SnippetRingBuffer: Sendable {
+        private(set) var snippets: [String] = []
+
+        func contains(_ snippet: String) -> Bool {
+            snippets.contains(snippet)
+        }
+
+        mutating func record(_ snippet: String, limit: Int) {
+            guard limit > 0 else { return }
+            if let existingIndex = snippets.firstIndex(of: snippet) {
+                snippets.remove(at: existingIndex)
+            }
+            snippets.append(snippet)
+            if snippets.count > limit {
+                snippets.removeFirst(snippets.count - limit)
+            }
+        }
     }
+
+    private struct SnippetHistoryIndex: Sendable {
+        var buffers: [AccountKey: SnippetRingBuffer] = [:]
+        var order: [AccountKey] = []
+
+        func contains(_ snippet: String, for key: AccountKey) -> Bool {
+            buffers[key]?.contains(snippet) == true
+        }
+
+        mutating func record(
+            _ snippet: String,
+            for key: AccountKey,
+            maxSnippetsPerConversation: Int,
+            maxTrackedConversations: Int
+        ) {
+            if let idx = order.firstIndex(of: key) {
+                order.remove(at: idx)
+            }
+            order.append(key)
+            var buffer = buffers[key] ?? SnippetRingBuffer()
+            buffer.record(snippet, limit: maxSnippetsPerConversation)
+            buffers[key] = buffer
+
+            while order.count > maxTrackedConversations {
+                let oldest = order.removeFirst()
+                buffers.removeValue(forKey: oldest)
+            }
+        }
+
+        mutating func removeAll(for accountID: UUID) {
+            buffers = buffers.filter { $0.key.accountID != accountID }
+            order.removeAll { $0.accountID == accountID }
+        }
+    }
+
+    public struct DedupDescriptor: Equatable, Sendable {
+        public let senderVariants: [String]
+        public let explicitConvKey: String?
+        public let normalizedBody: String
+    }
+
+    private static let timeTokenPattern = #"(?:\d{1,2}:\d{2}(?:\s?(?:AM|PM|SA|CH))?|\d{1,2}/\d{1,2}(?:/\d{2,4})?|\d+\s?(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mos|month|months|y|yr|yrs|year|years)(?:\s+ago)?|\d+\s?(?:giây|phút|p|tiếng|giờ|ngày|tuần|tháng|năm)(?:\s+trước)?|just now|a few seconds(?:\s+ago)?|a minute ago|an hour ago|vừa xong|vừa mới|mới đây|vài giây(?:\s+trước)?|hôm qua|hôm nay|yesterday|today|active now|active\s+\d+\s?[mhd]\s+ago|đang hoạt động|đang truy cập|vừa truy cập)"#
+
+    private static let leadingCountBadgeRegex = try! NSRegularExpression(
+        pattern: #"^\s*[\(\[]\s*[0-9][0-9,]*\+?\s*[\)\]]\s*"#
+    )
+    private static let trailingTimeRegex = try! NSRegularExpression(
+        pattern: #"(?:\s*[·•|—–]\s*|\s+-\s+|\s+)\#(timeTokenPattern)\s*$"#,
+        options: [.caseInsensitive]
+    )
+    private static let trailingBulletBadgeOrDayRegex = try! NSRegularExpression(
+        pattern: #"(?:\s*[·•|—–]\s*|\s+-\s+)(?:[0-9][0-9,]*\+?|mon|tue|wed|thu|fri|sat|sun|t[2-7]|cn|thứ\s*[2-7]|chủ\s*nhật)\s*$"#,
+        options: [.caseInsensitive]
+    )
+    private static let leadingTimeRegex = try! NSRegularExpression(
+        pattern: #"^\s*\#(timeTokenPattern)\s*[·•|—–]\s*"#,
+        options: [.caseInsensitive]
+    )
+    private static let transientStatusRegex = try! NSRegularExpression(
+        pattern: #"^(?:(?:.+?\s+(?:is|are)\s+)?typing|.+?\s+is\s+typing|(?:.+?\s+)?(?:is\s+)?(?:recording\s+(?:audio|voice|a\s+voice\s+message)|sending\s+(?:a\s+)?(?:photo|file|sticker))|(?:.+?\s+)?(?:đang\s+nhập(?:\s+tin(?:\s+nhắn)?)?|đang\s+soạn(?:\s+tin(?:\s+nhắn)?)?|đang\s+ghi\s+âm|đang\s+thu\s+âm)|active\s+now|active\s+\d+\s*[mhd]\s+ago|online|đang\s+hoạt\s+động|đang\s+truy\s+cập|vừa\s+truy\s+cập)(?:\.{1,3}|…)?$"#,
+        options: [.caseInsensitive]
+    )
 
     private var monitorStartedAt: [UUID: Date] = [:]
-    private var recentWebByKey: [WebKey: Date] = [:]
-    private var recentRichByKey: [RichKey: Date] = [:]
+    private var explicitConvHistory = SnippetHistoryIndex()
+    private var senderHistory = SnippetHistoryIndex()
+    private var withoutExplicitConvHistory = SnippetHistoryIndex()
+    private var recentBurstTimestamps: [AccountKey: [Date]] = [:]
     private var lastNotificationByAccount: [UUID: Date] = [:]
     private var lastRichNotificationByAccount: [UUID: Date] = [:]
+    private var lastSummaryByAccount: [UUID: (count: Int, at: Date)] = [:]
 
     public init(
         settleInterval: TimeInterval = 5.0,
         webDedupInterval: TimeInterval = 1.5,
         unreadDedupInterval: TimeInterval = 2.0,
-        domDedupInterval: TimeInterval = 3.0
+        domDedupInterval: TimeInterval = 3.0,
+        maxSnippetsPerConversation: Int = 25,
+        maxTrackedConversations: Int = 300,
+        conversationBurstLimit: Int = 4,
+        conversationBurstWindow: TimeInterval = 15.0
     ) {
         self.settleInterval = settleInterval
         self.webDedupInterval = webDedupInterval
         self.unreadDedupInterval = unreadDedupInterval
         self.domDedupInterval = domDedupInterval
+        self.maxSnippetsPerConversation = max(1, maxSnippetsPerConversation)
+        self.maxTrackedConversations = max(1, maxTrackedConversations)
+        self.conversationBurstLimit = max(1, conversationBurstLimit)
+        self.conversationBurstWindow = max(0, conversationBurstWindow)
     }
 
     public mutating func markMonitorStarted(for accountID: UUID, at now: Date = Date()) {
@@ -440,12 +575,21 @@ public struct UnreadNotificationGate: Sendable {
         }
     }
 
-    public mutating func reset(for accountID: UUID) {
-        monitorStartedAt.removeValue(forKey: accountID)
-        lastNotificationByAccount.removeValue(forKey: accountID)
-        lastRichNotificationByAccount.removeValue(forKey: accountID)
-        recentWebByKey = recentWebByKey.filter { $0.key.accountID != accountID }
-        recentRichByKey = recentRichByKey.filter { $0.key.accountID != accountID }
+    public mutating func reset(for accountID: UUID, clearHistory: Bool = true, at now: Date = Date()) {
+        if clearHistory {
+            monitorStartedAt.removeValue(forKey: accountID)
+            lastNotificationByAccount.removeValue(forKey: accountID)
+            lastRichNotificationByAccount.removeValue(forKey: accountID)
+            lastSummaryByAccount.removeValue(forKey: accountID)
+            explicitConvHistory.removeAll(for: accountID)
+            senderHistory.removeAll(for: accountID)
+            withoutExplicitConvHistory.removeAll(for: accountID)
+            recentBurstTimestamps = recentBurstTimestamps.filter { $0.key.accountID != accountID }
+        } else {
+            // Preserve session-persistent notified snippet history across page reloads;
+            // only re-arm the startup settle window for unread-delta fallback.
+            monitorStartedAt[accountID] = now
+        }
     }
 
     public func isPastSettleWindow(for accountID: UUID, at now: Date = Date()) -> Bool {
@@ -466,55 +610,34 @@ public struct UnreadNotificationGate: Sendable {
         accountID: UUID,
         title: String,
         body: String,
+        conversationKey: String? = nil,
         at now: Date = Date()
     ) -> Bool {
-        let key = WebKey(accountID: accountID, title: title, body: body)
-        if let previous = recentWebByKey[key], now.timeIntervalSince(previous) < webDedupInterval {
-            return false
-        }
-        let candidates = richKeys(accountID: accountID, senderOrTitle: title, body: body)
-        if candidates.contains(where: { candidate in
-            guard let previous = recentRichByKey[candidate] else { return false }
-            return now.timeIntervalSince(previous) < webDedupInterval
-        }) {
-            return false
-        }
-        recentWebByKey[key] = now
-        for candidate in candidates {
-            recentRichByKey[candidate] = now
-        }
-        lastNotificationByAccount[accountID] = now
-        lastRichNotificationByAccount[accountID] = now
-        pruneExpiredKeys(now: now)
-        return true
+        evaluateAndRecordRichNotification(
+            accountID: accountID,
+            senderOrTitle: title,
+            body: body,
+            conversationKey: conversationKey,
+            at: now
+        )
     }
 
     public mutating func shouldDeliverDomMessage(
         accountID: UUID,
         sender: String,
         body: String,
+        conversationKey: String? = nil,
         at now: Date = Date()
     ) -> Bool {
         let trimmedSender = sender.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedSender.isEmpty else { return false }
-
-        let candidates = richKeys(accountID: accountID, senderOrTitle: trimmedSender, body: body)
-        guard !candidates.isEmpty else { return false }
-
-        if candidates.contains(where: { candidate in
-            guard let previous = recentRichByKey[candidate] else { return false }
-            return now.timeIntervalSince(previous) < domDedupInterval
-        }) {
-            return false
-        }
-
-        for candidate in candidates {
-            recentRichByKey[candidate] = now
-        }
-        lastNotificationByAccount[accountID] = now
-        lastRichNotificationByAccount[accountID] = now
-        pruneExpiredKeys(now: now)
-        return true
+        return evaluateAndRecordRichNotification(
+            accountID: accountID,
+            senderOrTitle: trimmedSender,
+            body: body,
+            conversationKey: conversationKey,
+            at: now
+        )
     }
 
     public mutating func shouldDeliverUnreadDelta(
@@ -535,28 +658,258 @@ public struct UnreadNotificationGate: Sendable {
             return false
         }
 
+        // Suppress title-oscillation loops (e.g. "(1) Messenger" <-> "Alice sent a message")
+        // where unread count bounces 0 -> 1 without exceeding the recently notified count.
+        if previousCount == 0,
+           let previousSummary = lastSummaryByAccount[accountID],
+           newCount <= previousSummary.count,
+           now.timeIntervalSince(previousSummary.at) < 60.0 {
+            return false
+        }
+
         lastNotificationByAccount[accountID] = now
+        lastSummaryByAccount[accountID] = (count: newCount, at: now)
         return true
     }
 
-    private func richKeys(accountID: UUID, senderOrTitle: String, body: String) -> [RichKey] {
-        let normalizedBody = ConversationMatcher.normalizeText(body)
-        var senderVariants = ConversationMatcher.normalizedSenderCandidates(from: senderOrTitle)
-        let fallbackSender = ConversationMatcher.normalizeText(senderOrTitle)
-        if !fallbackSender.isEmpty && !senderVariants.contains(fallbackSender) {
-            senderVariants.append(fallbackSender)
+    private mutating func evaluateAndRecordRichNotification(
+        accountID: UUID,
+        senderOrTitle: String,
+        body: String,
+        conversationKey: String?,
+        at now: Date
+    ) -> Bool {
+        guard let descriptor = Self.dedupDescriptor(
+            senderOrTitle: senderOrTitle,
+            body: body,
+            conversationKey: conversationKey
+        ) else {
+            return false
         }
-        return senderVariants.map { RichKey(accountID: accountID, sender: $0, body: normalizedBody) }
+
+        if let convKey = descriptor.explicitConvKey {
+            let explicitKey = AccountKey(accountID: accountID, key: convKey)
+            if explicitConvHistory.contains(descriptor.normalizedBody, for: explicitKey) {
+                return false
+            }
+            if descriptor.senderVariants.contains(where: { variant in
+                withoutExplicitConvHistory.contains(
+                    descriptor.normalizedBody,
+                    for: AccountKey(accountID: accountID, key: variant)
+                )
+            }) {
+                // Already delivered by another source (e.g. Web Notification) without convKey.
+                explicitConvHistory.record(
+                    descriptor.normalizedBody,
+                    for: explicitKey,
+                    maxSnippetsPerConversation: maxSnippetsPerConversation,
+                    maxTrackedConversations: maxTrackedConversations
+                )
+                return false
+            }
+        } else {
+            if descriptor.senderVariants.contains(where: { variant in
+                senderHistory.contains(
+                    descriptor.normalizedBody,
+                    for: AccountKey(accountID: accountID, key: variant)
+                )
+            }) {
+                return false
+            }
+        }
+
+        let burstScopeKey = descriptor.explicitConvKey
+            ?? descriptor.senderVariants.first
+            ?? "__unknown__"
+        let burstKey = AccountKey(accountID: accountID, key: burstScopeKey)
+        let activeBurstTimestamps = (recentBurstTimestamps[burstKey] ?? []).filter {
+            now.timeIntervalSince($0) < conversationBurstWindow
+        }
+        if activeBurstTimestamps.count >= conversationBurstLimit {
+            recentBurstTimestamps[burstKey] = activeBurstTimestamps
+            return false
+        }
+
+        for variant in descriptor.senderVariants {
+            let senderKey = AccountKey(accountID: accountID, key: variant)
+            senderHistory.record(
+                descriptor.normalizedBody,
+                for: senderKey,
+                maxSnippetsPerConversation: maxSnippetsPerConversation,
+                maxTrackedConversations: maxTrackedConversations
+            )
+            if descriptor.explicitConvKey == nil {
+                withoutExplicitConvHistory.record(
+                    descriptor.normalizedBody,
+                    for: senderKey,
+                    maxSnippetsPerConversation: maxSnippetsPerConversation,
+                    maxTrackedConversations: maxTrackedConversations
+                )
+            }
+        }
+
+        if let convKey = descriptor.explicitConvKey {
+            let explicitKey = AccountKey(accountID: accountID, key: convKey)
+            explicitConvHistory.record(
+                descriptor.normalizedBody,
+                for: explicitKey,
+                maxSnippetsPerConversation: maxSnippetsPerConversation,
+                maxTrackedConversations: maxTrackedConversations
+            )
+        }
+
+        var updatedBurst = activeBurstTimestamps
+        updatedBurst.append(now)
+        recentBurstTimestamps[burstKey] = updatedBurst
+        pruneBurstCache(now: now)
+
+        lastNotificationByAccount[accountID] = now
+        lastRichNotificationByAccount[accountID] = now
+        return true
     }
 
-    private mutating func pruneExpiredKeys(now: Date) {
-        if recentWebByKey.count > 64 {
-            recentWebByKey = recentWebByKey.filter { now.timeIntervalSince($0.value) < webDedupInterval }
+    private mutating func pruneBurstCache(now: Date) {
+        guard recentBurstTimestamps.count > maxTrackedConversations else { return }
+        recentBurstTimestamps = recentBurstTimestamps.compactMapValues { timestamps in
+            let valid = timestamps.filter { now.timeIntervalSince($0) < conversationBurstWindow }
+            return valid.isEmpty ? nil : valid
         }
-        if recentRichByKey.count > 128 {
-            let maxTTL = max(webDedupInterval, domDedupInterval)
-            recentRichByKey = recentRichByKey.filter { now.timeIntervalSince($0.value) < maxTTL }
+    }
+
+    public static func isTransientStatusText(_ text: String) -> Bool {
+        let collapsed = text
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return false }
+        let range = NSRange(collapsed.startIndex..<collapsed.endIndex, in: collapsed)
+        return transientStatusRegex.firstMatch(in: collapsed, range: range) != nil
+    }
+
+    private static let displayTrailingTimeRegex = try! NSRegularExpression(
+        pattern: #"(?:\s*[·•|—–]\s*\#(timeTokenPattern)|\s+(?:\d+[smhdwy]|just now|vừa xong|active now|đang hoạt động))\s*$"#,
+        options: [.caseInsensitive]
+    )
+
+    public static func cleanDisplayTimestampNoise(_ text: String) -> String {
+        cleanTimestampNoise(text, trailingRegex: displayTrailingTimeRegex)
+    }
+
+    public static func cleanTimestampAndBadgeNoise(_ text: String) -> String {
+        cleanTimestampNoise(text, trailingRegex: trailingTimeRegex)
+    }
+
+    private static func cleanTimestampNoise(_ text: String, trailingRegex: NSRegularExpression) -> String {
+        var s = text
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+
+        for _ in 0..<4 {
+            let prev = s
+            s = replaceMatches(leadingCountBadgeRegex, in: s, with: "")
+            s = replaceMatches(trailingRegex, in: s, with: "")
+            s = replaceMatches(trailingBulletBadgeOrDayRegex, in: s, with: "")
+            s = replaceMatches(leadingTimeRegex, in: s, with: "")
+            s = s.trimmingCharacters(in: CharacterSet(charactersIn: "·•|—– \t\r\n"))
+            if s == prev {
+                break
+            }
         }
+        return s
+    }
+
+    public static func dedupDescriptor(
+        senderOrTitle: String,
+        body: String,
+        conversationKey: String?
+    ) -> DedupDescriptor? {
+        if isTransientStatusText(body) {
+            return nil
+        }
+
+        let cleanedSenderOrTitle = cleanTimestampAndBadgeNoise(senderOrTitle)
+        let cleanedBody = cleanTimestampAndBadgeNoise(body)
+        if isTransientStatusText(cleanedBody) {
+            return nil
+        }
+
+        var senderVariants = ConversationMatcher.normalizedSenderCandidates(from: cleanedSenderOrTitle)
+        var effectiveBody = cleanedBody
+
+        if senderVariants.isEmpty,
+           let split = splitGenericBodySenderPrefix(cleanedBody) {
+            let extracted = ConversationMatcher.normalizedSenderCandidates(from: split.sender)
+            if !extracted.isEmpty {
+                senderVariants = extracted
+                effectiveBody = split.body
+            }
+        } else if !senderVariants.isEmpty,
+                  let stripped = stripMatchingSenderPrefix(from: cleanedBody, senderVariants: senderVariants) {
+            effectiveBody = stripped
+        }
+
+        if senderVariants.isEmpty {
+            let fallback = ConversationMatcher.normalizeText(cleanedSenderOrTitle)
+            if !fallback.isEmpty {
+                senderVariants = [fallback]
+            }
+        }
+
+        guard !senderVariants.isEmpty else { return nil }
+
+        let normalizedEffectiveBody = ConversationMatcher.normalizeText(cleanTimestampAndBadgeNoise(effectiveBody))
+        let finalBody = normalizedEffectiveBody.isEmpty ? "__unread_empty__" : normalizedEffectiveBody
+
+        let normalizedConvKey: String?
+        if let rawConv = conversationKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawConv.isEmpty {
+            let lowered = rawConv.precomposedStringWithCanonicalMapping.lowercased()
+            if senderVariants.contains(lowered) {
+                normalizedConvKey = nil
+            } else {
+                normalizedConvKey = lowered
+            }
+        } else {
+            normalizedConvKey = nil
+        }
+
+        return DedupDescriptor(
+            senderVariants: senderVariants,
+            explicitConvKey: normalizedConvKey,
+            normalizedBody: finalBody
+        )
+    }
+
+    private static func splitGenericBodySenderPrefix(_ body: String) -> (sender: String, body: String)? {
+        guard let colonRange = body.range(of: ":") else { return nil }
+        let prefix = String(body[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rest = String(body[colonRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard prefix.count >= 2, prefix.count <= 80, !rest.isEmpty else { return nil }
+        return (prefix, rest)
+    }
+
+    private static func stripMatchingSenderPrefix(from body: String, senderVariants: [String]) -> String? {
+        guard let colonRange = body.range(of: ":") else { return nil }
+        let prefix = String(body[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rest = String(body[colonRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prefix.isEmpty, !rest.isEmpty else { return nil }
+        let normPrefix = ConversationMatcher.normalizeText(prefix)
+        let foldPrefix = normPrefix.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+        let matches = senderVariants.contains { variant in
+            if variant == normPrefix { return true }
+            let foldVariant = variant.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            return foldVariant == foldPrefix
+        }
+        return matches ? rest : nil
+    }
+
+    private static func replaceMatches(
+        _ regex: NSRegularExpression,
+        in text: String,
+        with template: String
+    ) -> String {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: template)
     }
 }
 

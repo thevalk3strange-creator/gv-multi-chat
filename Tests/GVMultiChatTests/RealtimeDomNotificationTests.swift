@@ -187,14 +187,198 @@ struct RealtimeDomNotificationTests {
         )
         #expect(!duplicateDomAfterWebSuppressed)
 
-        // After domDedupInterval, same sender+body can notify again if newly received
-        let afterCooldownAllowed = gate.shouldDeliverDomMessage(
+        // Even long after domDedupInterval (e.g. +14s and +180s), the same sender+body stays suppressed
+        let afterCooldownSuppressed = gate.shouldDeliverDomMessage(
             accountID: otherAccount,
             sender: "Phúc Vinh",
             body: "Alo bạn ơi",
             at: t0.addingTimeInterval(14.0)
         )
-        #expect(afterCooldownAllowed)
+        #expect(!afterCooldownSuppressed)
+        let afterMinutesSuppressed = gate.shouldDeliverDomMessage(
+            accountID: otherAccount,
+            sender: "Phúc Vinh",
+            body: "Alo bạn ơi",
+            at: t0.addingTimeInterval(180.0)
+        )
+        #expect(!afterMinutesSuppressed)
+    }
+
+    @Test("UnreadNotificationGate enforces session-persistent snippet ring buffer, timestamp stripping, typing suppression, cross-source dedup, and burst cap")
+    func gateAntiSpamExhaustiveRegression() {
+        let accountID = UUID()
+        let secondAccountID = UUID()
+        var gate = UnreadNotificationGate(
+            settleInterval: 5.0,
+            webDedupInterval: 1.5,
+            unreadDedupInterval: 2.0,
+            domDedupInterval: 3.0,
+            maxSnippetsPerConversation: 25,
+            conversationBurstLimit: 4,
+            conversationBurstWindow: 15.0
+        )
+        let t0 = Date(timeIntervalSince1970: 5_000)
+        gate.markMonitorStarted(for: accountID, at: t0)
+
+        // 1. Single message with relative timestamp notifies exactly once across >2 minutes of timestamp mutations
+        let firstDelivered = gate.shouldDeliverDomMessage(
+            accountID: accountID,
+            sender: "Phúc Vinh",
+            body: "Kiểm tra giúp em đơn 1952 · Vừa xong",
+            conversationKey: "thread-pv-1",
+            at: t0.addingTimeInterval(1.0)
+        )
+        #expect(firstDelivered)
+        for (offset, suffix) in [(30.0, " · Just now"), (65.0, " · 1 phút"), (125.0, " · 2 phút"), (190.0, " · 3m"), (240.0, " · 15:31")] {
+            let allowed = gate.shouldDeliverDomMessage(
+                accountID: accountID,
+                sender: "Phúc Vinh",
+                body: "Kiểm tra giúp em đơn 1952" + suffix,
+                conversationKey: "thread-pv-1",
+                at: t0.addingTimeInterval(offset)
+            )
+            #expect(!allowed)
+        }
+
+        // 2. Typing/presence flicker never notifies and never erases earlier snippet memory
+        for status in ["Đang nhập...", "Typing...", "Phúc Vinh is typing...", "Đang soạn tin...", "Active now", "Đang ghi âm..."] {
+            let allowed = gate.shouldDeliverDomMessage(
+                accountID: accountID,
+                sender: "Phúc Vinh",
+                body: status,
+                conversationKey: "thread-pv-1",
+                at: t0.addingTimeInterval(250.0)
+            )
+            #expect(!allowed)
+        }
+        let revertedAllowed = gate.shouldDeliverDomMessage(
+            accountID: accountID,
+            sender: "Phúc Vinh",
+            body: "Kiểm tra giúp em đơn 1952",
+            conversationKey: "thread-pv-1",
+            at: t0.addingTimeInterval(252.0)
+        )
+        #expect(!revertedAllowed)
+
+        // 3. Cross-source duplicate: Web Notification ("Messenger", "Phúc Vinh: Kiểm tra giúp em đơn 1952") is suppressed
+        let crossWebSuppressed = gate.shouldDeliverWebNotification(
+            accountID: accountID,
+            title: "Messenger",
+            body: "Phúc Vinh: Kiểm tra giúp em đơn 1952",
+            at: t0.addingTimeInterval(260.0)
+        )
+        #expect(!crossWebSuppressed)
+        // Reverse order: Web Notification first without convKey, then DOM message with convKey
+        let reverseWebAllowed = gate.shouldDeliverWebNotification(
+            accountID: accountID,
+            title: "Messenger",
+            body: "Lê Thị Hoa: Shop ơi gửi hàng chưa",
+            at: t0.addingTimeInterval(265.0)
+        )
+        #expect(reverseWebAllowed)
+        let reverseDomSuppressed = gate.shouldDeliverDomMessage(
+            accountID: accountID,
+            sender: "Lê Thị Hoa",
+            body: "Shop ơi gửi hàng chưa · 1m",
+            conversationKey: "thread-hoa-9",
+            at: t0.addingTimeInterval(270.0)
+        )
+        #expect(!reverseDomSuppressed)
+
+        // 4. Reload reset (clearHistory: false) preserves notified snippet history while re-arming settle window
+        gate.reset(for: accountID, clearHistory: false, at: t0.addingTimeInterval(280.0))
+        let afterReloadDomSuppressed = gate.shouldDeliverDomMessage(
+            accountID: accountID,
+            sender: "Phúc Vinh",
+            body: "Kiểm tra giúp em đơn 1952",
+            conversationKey: "thread-pv-1",
+            at: t0.addingTimeInterval(285.0)
+        )
+        #expect(!afterReloadDomSuppressed)
+        let afterReloadDeltaSuppressed = gate.shouldDeliverUnreadDelta(
+            accountID: accountID,
+            previousCount: 0,
+            newCount: 3,
+            at: t0.addingTimeInterval(282.0)
+        )
+        #expect(!afterReloadDeltaSuppressed)
+
+        // 5. Genuinely distinct 2nd message from the same sender DOES notify once
+        let secondMsgAllowed = gate.shouldDeliverDomMessage(
+            accountID: accountID,
+            sender: "Phúc Vinh",
+            body: "Gửi em xin báo giá",
+            conversationKey: "thread-pv-1",
+            at: t0.addingTimeInterval(300.0)
+        )
+        #expect(secondMsgAllowed)
+        let secondMsgRepeatSuppressed = gate.shouldDeliverDomMessage(
+            accountID: accountID,
+            sender: "Phúc Vinh",
+            body: "Gửi em xin báo giá",
+            conversationKey: "thread-pv-1",
+            at: t0.addingTimeInterval(360.0)
+        )
+        #expect(!secondMsgRepeatSuppressed)
+
+        // 6. Same message on a different account notifies independently
+        let secondAccountAllowed = gate.shouldDeliverDomMessage(
+            accountID: secondAccountID,
+            sender: "Phúc Vinh",
+            body: "Kiểm tra giúp em đơn 1952",
+            conversationKey: "thread-pv-1",
+            at: t0.addingTimeInterval(361.0)
+        )
+        #expect(secondAccountAllowed)
+
+        // 7. Hard safety backstop caps burst of distinct messages per conversation within burstWindow
+        let burstStart = t0.addingTimeInterval(500.0)
+        for idx in 1...4 {
+            let allowed = gate.shouldDeliverDomMessage(
+                accountID: accountID,
+                sender: "Burst User",
+                body: "Msg \(idx)",
+                conversationKey: "conv-burst",
+                at: burstStart.addingTimeInterval(TimeInterval(idx - 1))
+            )
+            #expect(allowed)
+        }
+        let burstBlocked = gate.shouldDeliverDomMessage(
+            accountID: accountID,
+            sender: "Burst User",
+            body: "Msg 5",
+            conversationKey: "conv-burst",
+            at: burstStart.addingTimeInterval(4)
+        )
+        #expect(!burstBlocked)
+        // Once burst window passes, distinct messages deliver again
+        let afterBurstWindowAllowed = gate.shouldDeliverDomMessage(
+            accountID: accountID,
+            sender: "Burst User",
+            body: "Msg 6",
+            conversationKey: "conv-burst",
+            at: burstStart.addingTimeInterval(16)
+        )
+        #expect(afterBurstWindowAllowed)
+
+        // 8. Title-oscillation protection in unread-delta fallback (0 -> 1 -> 0 -> 1)
+        let summaryAccount = UUID()
+        let tSummary = t0.addingTimeInterval(600.0)
+        gate.markMonitorStarted(for: summaryAccount, at: tSummary)
+        let firstSummaryAllowed = gate.shouldDeliverUnreadDelta(
+            accountID: summaryAccount,
+            previousCount: 0,
+            newCount: 1,
+            at: tSummary.addingTimeInterval(6.0)
+        )
+        #expect(firstSummaryAllowed)
+        let oscillationSuppressed = gate.shouldDeliverUnreadDelta(
+            accountID: summaryAccount,
+            previousCount: 0,
+            newCount: 1,
+            at: tSummary.addingTimeInterval(20.0)
+        )
+        #expect(!oscillationSuppressed)
     }
 
     @Test("Realtime DOM observer seeds baseline unread rows, catches new Phúc Vinh messages even at 99+, and skips outgoing previews")
@@ -740,6 +924,164 @@ struct RealtimeDomNotificationTests {
         #expect(nonMatchingResult?["ok"] as? Bool == false)
         #expect(nonMatchingResult?["strategy"] as? String == "notFound")
         #expect(context.evaluateScript("clickedThread")?.toString() == "")
+    }
+
+    @Test("JS DOM observer notifies exactly once across timestamp churn, typing flicker, transient read toggle, DOM remount, and title oscillation")
+    func jsAntiSpamRegressionSuite() throws {
+        let context = try #require(JSContext())
+        context.evaluateScript(Self.miniDomBootstrapJS)
+        context.evaluateScript("""
+        window.__gvMultiChatTemplate = 'messenger';
+        var baselineRow = el('div', { role: 'row', 'data-thread-id': 'thread-base' }, [
+          el('a', { href: '/t/00001/', role: 'link' }, [
+            el('span', {}, ['Old Thread']),
+            el('span', {}, ['Read earlier'])
+          ])
+        ]);
+        baselineRow._matchSelector = '[role="grid"] [role="row"]';
+        mockRootChildren = [baselineRow];
+        """)
+        context.evaluateScript(WebViewScripts.unreadAndNotificationBridgeJS)
+        #expect(context.exception == nil)
+
+        // 1. One incoming message arrives with inline leaf timestamp span (no space between body and time)
+        context.evaluateScript("""
+        mockTimeMs += 2500;
+        var timeSpan = el('span', {}, ['Vừa xong']);
+        var bodySpan = el('span', { style: { fontWeight: '700' } }, ['Alo anh']);
+        var senderSpan = el('span', { style: { fontWeight: '700' } }, ['Phúc Vinh']);
+        var row = el('div', { role: 'row', 'data-thread-id': 'thread-pv-spam' }, [
+          el('a', { href: '/t/99887766/', role: 'link' }, [
+            senderSpan,
+            el('div', {}, [bodySpan, timeSpan])
+          ])
+        ]);
+        row._matchSelector = '[role="grid"] [role="row"]';
+        mockRootChildren.unshift(row);
+        intervalCallbacks[0]();
+        """)
+        #expect(context.exception == nil)
+
+        var incoming = context.evaluateScript("postedMessages.filter(function(m){ return m.type === 'incomingMessage'; })")?.toArray() as? [[String: Any]]
+        #expect(incoming?.count == 1)
+        #expect(incoming?.first?["sender"] as? String == "Phúc Vinh")
+        #expect(incoming?.first?["body"] as? String == "Alo anh")
+
+        // 2. Simulate >2 minutes of timestamp ticks (Vừa xong -> 1 phút -> 2 phút -> 5m -> 15:31)
+        for nextTime in ["1 phút", "2 phút", "5m", "15:31"] {
+            context.evaluateScript("""
+            mockTimeMs += 35000;
+            timeSpan.childNodes[0].nodeValue = '\(nextTime)';
+            intervalCallbacks[0]();
+            """)
+            #expect(context.exception == nil)
+        }
+        incoming = context.evaluateScript("postedMessages.filter(function(m){ return m.type === 'incomingMessage'; })")?.toArray() as? [[String: Any]]
+        #expect(incoming?.count == 1)
+
+        // 3. Simulate typing indicator flicker -> revert back to "Alo anh" (including title rotation)
+        context.evaluateScript("""
+        mockTimeMs += 2500;
+        bodySpan.childNodes[0].nodeValue = 'Đang nhập...';
+        document.title = 'Phúc Vinh sent you a message';
+        intervalCallbacks[0]();
+        """)
+        let typingScrape = context.evaluateScript("window.__gvScrapeLatestUnread('messenger')")?.toDictionary()
+        #expect(typingScrape?["kind"] as? String == "already_notified")
+        let lastUnreadAfterTitleRotate = context.evaluateScript(
+            "postedMessages.filter(function(m){ return m.type === 'unread'; }).slice(-1)[0]"
+        )?.toDictionary()
+        #expect((lastUnreadAfterTitleRotate?["domCount"] as? NSNumber)?.intValue == 1)
+
+        context.evaluateScript("""
+        mockTimeMs += 2500;
+        bodySpan.childNodes[0].nodeValue = 'Typing...';
+        intervalCallbacks[0]();
+        mockTimeMs += 2500;
+        bodySpan.childNodes[0].nodeValue = 'Alo anh';
+        timeSpan.childNodes[0].nodeValue = '3 phút';
+        document.title = '(1) Messenger';
+        intervalCallbacks[0]();
+        """)
+        #expect(context.exception == nil)
+        incoming = context.evaluateScript("postedMessages.filter(function(m){ return m.type === 'incomingMessage'; })")?.toArray() as? [[String: Any]]
+        #expect(incoming?.count == 1)
+
+        // 4. Simulate transient !isUnread flicker + virtualized DOM unmount & remount with same snippet
+        context.evaluateScript("""
+        mockTimeMs += 2500;
+        senderSpan._style.fontWeight = '400';
+        bodySpan._style.fontWeight = '400';
+        intervalCallbacks[0]();
+        mockTimeMs += 2500;
+        mockRootChildren = [baselineRow];
+        intervalCallbacks[0]();
+        mockTimeMs += 2500;
+        var remountedRow = el('div', { role: 'row', 'data-thread-id': 'thread-pv-spam' }, [
+          el('a', { href: '/t/99887766/', role: 'link' }, [
+            el('span', { style: { fontWeight: '700' } }, ['Phúc Vinh']),
+            el('div', {}, [
+              el('span', { style: { fontWeight: '700' } }, ['Alo anh']),
+              el('span', {}, [' · 4 phút'])
+            ])
+          ])
+        ]);
+        remountedRow._matchSelector = '[role="grid"] [role="row"]';
+        mockRootChildren.unshift(remountedRow);
+        intervalCallbacks[0]();
+        """)
+        #expect(context.exception == nil)
+        incoming = context.evaluateScript("postedMessages.filter(function(m){ return m.type === 'incomingMessage'; })")?.toArray() as? [[String: Any]]
+        #expect(incoming?.count == 1)
+
+        // 5. __gvScrapeLatestUnread reports already_notified (never re-emits as 'incoming' on title oscillation)
+        let scrapeResult = context.evaluateScript("window.__gvScrapeLatestUnread('messenger')")?.toDictionary()
+        #expect(scrapeResult?["kind"] as? String == "already_notified")
+
+        // 6. Genuinely different 2nd message from Phúc Vinh notifies once (count == 2)
+        context.evaluateScript("""
+        mockTimeMs += 2500;
+        var remounted2 = el('div', { role: 'row', 'data-thread-id': 'thread-pv-spam' }, [
+          el('a', { href: '/t/99887766/', role: 'link' }, [
+            el('span', { style: { fontWeight: '700' } }, ['Phúc Vinh']),
+            el('div', {}, [
+              el('span', { style: { fontWeight: '700' } }, ['Gửi em xin báo giá']),
+              el('span', {}, [' · Vừa xong'])
+            ])
+          ])
+        ]);
+        remounted2._matchSelector = '[role="grid"] [role="row"]';
+        mockRootChildren[0] = remounted2;
+        intervalCallbacks[0]();
+        """)
+        #expect(context.exception == nil)
+        incoming = context.evaluateScript("postedMessages.filter(function(m){ return m.type === 'incomingMessage'; })")?.toArray() as? [[String: Any]]
+        #expect(incoming?.count == 2)
+        #expect(incoming?.last?["body"] as? String == "Gửi em xin báo giá")
+    }
+
+    @Test("JS DOM unread observer stays dormant inside sub-iframes")
+    func subIframeDoesNotScanOrEmitDomMessages() throws {
+        let context = try #require(JSContext())
+        context.evaluateScript(Self.miniDomBootstrapJS)
+        context.evaluateScript("""
+        window.top = {}; // Simulate sub-iframe where window !== window.top
+        window.__gvMultiChatTemplate = 'zalo';
+        var row = el('div', { class: 'conv-item unread', 'data-id': 'conv-iframe-1' }, [
+          el('div', { class: 'conv-item-title__name' }, ['Phúc Vinh']),
+          el('div', { class: 'conv-item-body__main' }, ['Tin nhắn từ iframe']),
+          el('span', { class: 'conv-unread' }, ['1'])
+        ]);
+        row._matchSelector = '.conv-item';
+        mockRootChildren = [row];
+        """)
+        context.evaluateScript(WebViewScripts.unreadAndNotificationBridgeJS)
+        #expect(context.exception == nil)
+
+        let postedCount = context.evaluateScript("postedMessages.length")?.toInt32()
+        #expect(postedCount == 0)
+        let scrapeKind = context.evaluateScript("window.__gvScrapeLatestUnread('zalo').kind")?.toString()
+        #expect(scrapeKind == "none")
     }
 
     private static let miniDomBootstrapJS = #"""

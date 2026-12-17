@@ -23,6 +23,7 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
     private var isConfigured = false
     private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
     private(set) var settingsIssue: NotificationSettingsIssue?
+    private(set) var acceptedDeliveryRecords: [(identifier: String, title: String, body: String, accountID: UUID)] = []
 
     /// `UNUserNotificationCenter.current()` asserts if called from an unbundled binary without `.app` + bundle ID.
     var canUseNotificationCenter: Bool {
@@ -95,8 +96,8 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         unreadGate.markMonitorStarted(for: accountID)
     }
 
-    func resetAccountMonitor(accountID: UUID) {
-        unreadGate.reset(for: accountID)
+    func resetAccountMonitor(accountID: UUID, clearHistory: Bool = true) {
+        unreadGate.reset(for: accountID, clearHistory: clearHistory)
     }
 
     func isPastSettleWindow(for accountID: UUID) -> Bool {
@@ -127,10 +128,12 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
             activeConversationMatchesSender: activeConversationMatchesSender
         ) else { return }
 
+        let convKey = signal.conversationId ?? signal.conversationHref
         guard unreadGate.shouldDeliverWebNotification(
             accountID: account.id,
             title: signal.title,
-            body: signal.body
+            body: signal.body,
+            conversationKey: convKey
         ) else { return }
 
         let payload = NotificationPayload(
@@ -143,11 +146,18 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
             conversationHref: signal.conversationHref,
             conversationId: signal.conversationId
         )
+        let requestID = NotificationContentFormatter.deterministicRequestIdentifier(
+            accountID: account.id,
+            conversationKey: convKey,
+            senderTitle: signal.title,
+            messageBody: signal.body
+        )
         deliver(
             account: account,
             rawTitle: signal.title,
             rawBody: signal.body,
             payload: payload,
+            requestIdentifier: requestID,
             reportErrors: false
         )
     }
@@ -168,10 +178,14 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
             activeConversationMatchesSender: activeConversationMatchesSender
         ) else { return }
 
+        let convKey = signal.conversationId
+            ?? signal.conversationHref
+            ?? NotificationPayload.normalizedOptional(signal.rowKey)
         guard unreadGate.shouldDeliverDomMessage(
             accountID: account.id,
             sender: signal.sender,
-            body: signal.body
+            body: signal.body,
+            conversationKey: convKey
         ) else { return }
 
         let payload = NotificationPayload(
@@ -184,11 +198,18 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
             conversationHref: signal.conversationHref,
             conversationId: signal.conversationId ?? NotificationPayload.normalizedOptional(signal.rowKey)
         )
+        let requestID = NotificationContentFormatter.deterministicRequestIdentifier(
+            accountID: account.id,
+            conversationKey: convKey,
+            senderTitle: signal.sender,
+            messageBody: signal.body
+        )
         deliver(
             account: account,
             rawTitle: signal.sender,
             rawBody: signal.body,
             payload: payload,
+            requestIdentifier: requestID,
             reportErrors: false
         )
     }
@@ -268,6 +289,7 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         rawTitle: String,
         rawBody: String,
         payload: NotificationPayload,
+        requestIdentifier: String? = nil,
         reportErrors: Bool
     ) {
         guard canUseNotificationCenter else { return }
@@ -290,8 +312,21 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         content.relevanceScore = 1.0
         payload.apply(to: content)
 
+        let resolvedIdentifier = requestIdentifier
+            ?? "gvmc-\(account.id.uuidString)-\(UUID().uuidString)"
+        if !reportErrors {
+            if acceptedDeliveryRecords.count >= 100 {
+                acceptedDeliveryRecords.removeFirst(acceptedDeliveryRecords.count - 99)
+            }
+            acceptedDeliveryRecords.append((
+                identifier: resolvedIdentifier,
+                title: formatted.title,
+                body: formatted.body,
+                accountID: account.id
+            ))
+        }
         let request = UNNotificationRequest(
-            identifier: "gvmc-\(account.id.uuidString)-\(UUID().uuidString)",
+            identifier: resolvedIdentifier,
             content: content,
             trigger: nil
         )
