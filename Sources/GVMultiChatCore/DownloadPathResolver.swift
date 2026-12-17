@@ -10,11 +10,12 @@ public enum DownloadPathResolver {
     public static func uniqueDestinationURL(
         in directory: URL,
         suggestedFilename: String,
+        reservedURLs: Set<URL> = [],
         fileManager: FileManager = .default
     ) -> URL {
         let sanitized = sanitizeFilename(suggestedFilename)
         let candidate = directory.appendingPathComponent(sanitized)
-        if !fileManager.fileExists(atPath: candidate.path) {
+        if !reservedURLs.contains(candidate) && !fileManager.fileExists(atPath: candidate.path) {
             return candidate
         }
 
@@ -28,7 +29,7 @@ public enum DownloadPathResolver {
                 ? "\(stem) (\(counter))"
                 : "\(stem) (\(counter)).\(ext)"
             let nextURL = directory.appendingPathComponent(numberedName)
-            if !fileManager.fileExists(atPath: nextURL.path) {
+            if !reservedURLs.contains(nextURL) && !fileManager.fileExists(atPath: nextURL.path) {
                 return nextURL
             }
             counter += 1

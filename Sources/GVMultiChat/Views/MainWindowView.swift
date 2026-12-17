@@ -19,6 +19,22 @@ struct MainWindowView: View {
 
                         WebViewContainerView(account: account, viewModel: viewModel)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .overlay {
+                                if let errorMessage = viewModel.selectedNavigationState.lastError,
+                                   !viewModel.selectedNavigationState.isLoading {
+                                    ContentUnavailableView {
+                                        Label("Unable to Load \(account.name)", systemImage: "wifi.exclamationmark")
+                                    } description: {
+                                        Text(errorMessage)
+                                    } actions: {
+                                        Button("Retry") {
+                                            viewModel.reloadSelectedAccount(bypassCache: true)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                    }
+                                    .background(.background)
+                                }
+                            }
                     }
                 } else {
                     ContentUnavailableView {

@@ -99,7 +99,34 @@ struct AccountStoreTests {
         #expect(AccountURLValidator.normalizedURL(from: "http://localhost:3000")?.absoluteString == "http://localhost:3000")
         #expect(AccountURLValidator.normalizedURL(from: "javascript:alert(1)") == nil)
         #expect(AccountURLValidator.normalizedURL(from: "file:///etc/passwd") == nil)
+        #expect(AccountURLValidator.normalizedURL(from: "mailto:user@example.com") == nil)
+        #expect(AccountURLValidator.normalizedURL(from: "tel:+84901234567") == nil)
+        #expect(AccountURLValidator.normalizedURL(from: "localhost:8080/chat")?.absoluteString == "https://localhost:8080/chat")
         #expect(AccountURLValidator.normalizedURL(from: "   ") == nil)
+    }
+
+    @Test("Corrupted accounts.json is backed up and replaced with stable defaults")
+    func corruptedJSONRecovery() throws {
+        let url = makeTempStoreURL()
+        let dir = url.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data("{ invalid json".utf8).write(to: url)
+
+        let store = AccountStore(storageURL: url)
+        let recovery = store.loadWithRecovery()
+
+        #expect(recovery.accounts.count == 5)
+        #expect(recovery.recoveryErrorDescription != nil)
+        #expect(recovery.backupURL != nil)
+        if let backupURL = recovery.backupURL {
+            #expect(FileManager.default.fileExists(atPath: backupURL.path))
+        }
+
+        // Subsequent load returns the exact same stabilized UUIDs
+        let reloaded = try store.load()
+        #expect(reloaded.map(\.id) == recovery.accounts.map(\.id))
     }
 
     @Test("Default storage URL resolves under Application Support/GVMultiChat/accounts.json")

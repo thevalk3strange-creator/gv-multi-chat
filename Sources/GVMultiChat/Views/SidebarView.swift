@@ -8,8 +8,7 @@ struct SidebarView: View {
         VStack(spacing: 0) {
             List(selection: $viewModel.selectedAccountID) {
                 Section("Channels") {
-                    ForEach(viewModel.accounts) { account in
-                        let index = viewModel.accounts.firstIndex(where: { $0.id == account.id }) ?? 0
+                    ForEach(Array(viewModel.accounts.enumerated()), id: \.element.id) { index, account in
                         AccountRowView(
                             account: account,
                             shortcutIndex: index < 9 ? index + 1 : nil,

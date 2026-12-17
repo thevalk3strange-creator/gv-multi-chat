@@ -7,17 +7,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         viewModel?.notificationBridge.configure()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            for window in NSApp.windows {
-                window.makeKeyAndOrderFront(nil)
-            }
+            Self.restoreMainWindowIfPresent()
         }
         return true
+    }
+
+    static func restoreMainWindowIfPresent() {
+        let candidates = NSApp.windows.filter { $0.canBecomeMain && !($0 is NSPanel) }
+        for window in candidates {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

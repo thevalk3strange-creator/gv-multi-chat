@@ -14,8 +14,14 @@ final class WebViewHostNSView: NSView {
         for subview in subviews {
             subview.isHidden = (subview !== webView)
         }
-        if window?.firstResponder == nil || window?.firstResponder === window {
-            window?.makeFirstResponder(webView)
+        if let window {
+            let responderView = window.firstResponder as? NSView
+            let responderInHiddenSibling = responderView.map {
+                $0.isDescendant(of: self) && !$0.isDescendant(of: webView)
+            } ?? false
+            if window.firstResponder == nil || window.firstResponder === window || responderInHiddenSibling {
+                window.makeFirstResponder(webView)
+            }
         }
     }
 }

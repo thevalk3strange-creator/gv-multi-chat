@@ -49,6 +49,23 @@ swift build -c release
 # Package signed dist/GVMultiChat.app (with generated icon and Info.plist)
 ./scripts/build-app.sh
 
-# Launch the app
+# Install to /Applications (optional)
+cp -R dist/GVMultiChat.app /Applications/
+
+# Launch the app (avoid launching multiple simultaneous instances with -n)
 open dist/GVMultiChat.app
 ```
+
+## Multi-Account Setup
+
+1. Click **Add Account** (or press `Cmd+N`) in the sidebar footer or toolbar.
+2. Choose a channel preset (**Zalo**, **Zalo OA**, **Messenger**, **Lark**, **Pancake**, or **Custom Channel**), give it a distinct name and badge color, and save.
+3. Right-click any channel row in the sidebar to **Reload**, **Mute/Unmute Notifications**, **Edit**, **Move Up/Down**, or **Remove Account** (clearing its isolated WebKit cookies and storage).
+
+## Troubleshooting
+
+- **Notifications when running unbundled (`swift run`):** `UNUserNotificationCenter` requires a bundled `.app` with a `CFBundleIdentifier` (`com.gv.multichat`). Build and launch `dist/GVMultiChat.app` via `./scripts/build-app.sh` for desktop notifications.
+- **Notifications not appearing:** Check **System Settings → Notifications → GV MultiChat** and confirm the channel is not muted (`bell.slash` icon in the sidebar). Notifications are suppressed while the GV MultiChat window is active in the foreground.
+- **Camera / microphone calls:** When a trusted channel requests camera or microphone access, confirm the in-app prompt and grant macOS permissions under **System Settings → Privacy & Security → Camera / Microphone**.
+- **Single instance & session storage:** Always launch a single instance (`open dist/GVMultiChat.app`) rather than `open -n`, so concurrent processes do not race on `~/Library/Application Support/GVMultiChat/accounts.json` or `WKWebsiteDataStore` directories.
+- **Corrupted `accounts.json`:** If `accounts.json` cannot be decoded, GV MultiChat automatically backs it up as `accounts.corrupt-<timestamp>-<id>.json` in `~/Library/Application Support/GVMultiChat/` and restores default channels.

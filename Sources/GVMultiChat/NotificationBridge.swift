@@ -76,9 +76,12 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
     private func deliver(account: ChatAccount, title: String, body: String) {
         guard canUseNotificationCenter else { return }
 
+        let cleanTitle = truncated(title.isEmpty ? account.name : "\(account.name) — \(title)", limit: 200)
+        let cleanBody = truncated(body.isEmpty ? "New message received" : body, limit: 500)
+
         let content = UNMutableNotificationContent()
-        content.title = title.isEmpty ? account.name : "\(account.name) — \(title)"
-        content.body = body.isEmpty ? "New message received" : body
+        content.title = cleanTitle
+        content.body = cleanBody
         content.sound = .default
         content.userInfo = ["accountID": account.id.uuidString]
 
@@ -109,8 +112,14 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
             return
         }
         await MainActor.run {
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
+            AppDelegate.restoreMainWindowIfPresent()
             self.onSelectAccount(accountID)
         }
+    }
+
+    private func truncated(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        return String(text.prefix(limit - 1)) + "…"
     }
 }

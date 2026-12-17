@@ -30,4 +30,10 @@ struct UnreadTitleParserTests {
         #expect(UnreadTitleParser.effectiveCount(title: "(2) Lark", domCount: 5) == 5)
         #expect(UnreadTitleParser.effectiveCount(title: "(8) Messenger", domCount: 3) == 8)
     }
+
+    @Test("Clamps oversized title and DOM counts to prevent overflow")
+    func clampsOversizedCounts() {
+        #expect(UnreadTitleParser.parseCount(from: "(9223372036854775807) Zalo") == UnreadTitleParser.maxUnreadCount)
+        #expect(UnreadTitleParser.effectiveCount(title: "(999999999999999999999) Zalo", domCount: Int.max) == UnreadTitleParser.maxUnreadCount)
+    }
 }

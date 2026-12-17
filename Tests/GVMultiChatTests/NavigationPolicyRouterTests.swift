@@ -42,4 +42,34 @@ struct NavigationPolicyRouterTests {
         #expect(NavigationPolicyRouter.route(url: URL(string: "javascript:alert(1)")!, for: account, isNewWindow: false) == .block)
         #expect(NavigationPolicyRouter.route(url: URL(string: "file:///Users/test/secret")!, for: account, isNewWindow: false) == .block)
     }
+
+    @Test("Popup sheets restrict navigation to auth and channel origins and reject about:blank redirects")
+    func popupNavigationIsolation() {
+        let zalo = ChatAccount(name: "Zalo", template: .zalo)
+        let authURL = URL(string: "https://id.zalo.me/account")!
+        let externalURL = URL(string: "https://untrusted.example.com/phish")!
+        let blankURL = URL(string: "about:blank")!
+
+        #expect(NavigationPolicyRouter.routeInPopup(url: blankURL, for: zalo) == .allowInApp)
+        #expect(NavigationPolicyRouter.routeInPopup(url: authURL, for: zalo) == .allowInApp)
+        #expect(NavigationPolicyRouter.routeInPopup(url: externalURL, for: zalo) == .openExternalBrowser)
+    }
+
+    @Test("Subframes allow safe embedded schemes and block background mailto auto-open")
+    func subframeNavigationRules() {
+        let zalo = ChatAccount(name: "Zalo", template: .zalo)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "about:srcdoc")!, for: zalo, isNewWindow: false, isMainFrame: false) == .allowInApp)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "blob:https://chat.zalo.me/123")!, for: zalo, isNewWindow: false, isMainFrame: false) == .allowInApp)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "data:text/html,hi")!, for: zalo, isNewWindow: false, isMainFrame: false) == .allowInApp)
+        #expect(NavigationPolicyRouter.route(url: URL(string: "mailto:x@y.com")!, for: zalo, isNewWindow: false, isMainFrame: false) == .block)
+    }
+
+    @Test("Trusted channel origin rejects suffix spoofing")
+    func trustedOriginChecks() {
+        let zalo = ChatAccount(name: "Zalo", template: .zalo)
+        #expect(NavigationPolicyRouter.isTrustedChannelOrigin(host: "chat.zalo.me", for: zalo))
+        #expect(NavigationPolicyRouter.isTrustedChannelOrigin(host: "zalo.me", for: zalo))
+        #expect(!NavigationPolicyRouter.isTrustedChannelOrigin(host: "evilzalo.me", for: zalo))
+        #expect(!NavigationPolicyRouter.isTrustedChannelOrigin(host: nil, for: zalo))
+    }
 }

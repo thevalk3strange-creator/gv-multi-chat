@@ -112,6 +112,9 @@ public enum WebViewScripts {
         return Promise.resolve('granted');
       };
       NativeNotification.prototype.close = function () {};
+      NativeNotification.prototype.addEventListener = function () {};
+      NativeNotification.prototype.removeEventListener = function () {};
+      NativeNotification.prototype.dispatchEvent = function () { return false; };
       window.Notification = NativeNotification;
     })();
     """#

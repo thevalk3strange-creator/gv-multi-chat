@@ -31,6 +31,7 @@ final class AppViewModel {
     var accountPendingDeletion: ChatAccount?
 
     private var bannerDismissTask: Task<Void, Never>?
+    private var pendingPopupTask: Task<Void, Never>?
 
     init(accountStore: AccountStore = AccountStore()) {
         self.accountStore = accountStore
@@ -52,7 +53,9 @@ final class AppViewModel {
     }
 
     var totalUnreadCount: Int {
-        unreadCounts.values.reduce(0, +)
+        unreadCounts.values.reduce(0) { partial, count in
+            min(partial + max(0, count), UnreadTitleParser.maxUnreadCount)
+        }
     }
 
     var isAppWindowActive: Bool {
@@ -92,15 +95,20 @@ final class AppViewModel {
     }
 
     func loadAccounts() {
-        do {
-            accounts = try accountStore.load()
-            if selectedAccountID == nil || !accounts.contains(where: { $0.id == selectedAccountID }) {
-                selectedAccountID = accounts.first?.id
-            }
-        } catch {
-            accounts = AccountStore.defaultSeedAccounts()
+        let result = accountStore.loadWithRecovery()
+        accounts = result.accounts
+        if selectedAccountID == nil || !accounts.contains(where: { $0.id == selectedAccountID }) {
             selectedAccountID = accounts.first?.id
-            showStatus("Failed to read accounts.json: \(error.localizedDescription)", isError: true)
+        }
+        if let err = result.recoveryErrorDescription {
+            if let backupURL = result.backupURL {
+                showStatus(
+                    "Recovered from unreadable accounts.json (backup: \(backupURL.lastPathComponent)).",
+                    isError: true
+                )
+            } else {
+                showStatus("Failed to read accounts.json: \(err)", isError: true)
+            }
         }
     }
 
@@ -243,8 +251,12 @@ final class AppViewModel {
     }
 
     func dismissPopup() {
+        pendingPopupTask?.cancel()
+        pendingPopupTask = nil
         if let popup = activePopup {
             popup.webView.stopLoading()
+            popup.webView.uiDelegate = nil
+            popup.webView.navigationDelegate = nil
             popup.delegate.teardown()
         }
         activePopup = nil
@@ -290,13 +302,15 @@ final class AppViewModel {
     }
 
     private func presentPopup(accountID: UUID, webView popupWebView: WKWebView) {
+        let hadActivePopup = activePopup != nil
         dismissPopup()
+        let sessionID = UUID()
         let delegate = PopupWebViewDelegate(
             accountProvider: { [weak self] in
                 self?.account(withID: accountID)
             },
             onTitleChange: { [weak self] newTitle in
-                guard let self, self.activePopup?.accountID == accountID else { return }
+                guard let self, self.activePopup?.id == sessionID else { return }
                 if !newTitle.isEmpty {
                     self.activePopup?.title = newTitle
                 }
@@ -310,11 +324,31 @@ final class AppViewModel {
         delegate.observe(webView: popupWebView)
 
         let title = account(withID: accountID)?.name ?? "Sign In"
-        activePopup = PopupSession(
+        let session = PopupSession(
+            id: sessionID,
             accountID: accountID,
             webView: popupWebView,
             delegate: delegate,
             title: title
         )
+        if hadActivePopup {
+            // Yield a turn so SwiftUI's .sheet(item:) finishes dismissing the prior sheet before presenting the new one.
+            pendingPopupTask = Task { @MainActor [weak self] in
+                guard let self,
+                      !Task.isCancelled,
+                      self.activePopup == nil,
+                      self.account(withID: accountID) != nil else {
+                    popupWebView.stopLoading()
+                    popupWebView.uiDelegate = nil
+                    popupWebView.navigationDelegate = nil
+                    delegate.teardown()
+                    return
+                }
+                self.pendingPopupTask = nil
+                self.activePopup = session
+            }
+        } else {
+            activePopup = session
+        }
     }
 }

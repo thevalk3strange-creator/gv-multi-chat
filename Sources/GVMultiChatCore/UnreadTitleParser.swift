@@ -2,6 +2,8 @@ import Foundation
 
 /// Extracts unread message counts from page titles and DOM badge signals.
 public enum UnreadTitleParser {
+    public static let maxUnreadCount = 99_999
+
     private static let leadingRegex = try! NSRegularExpression(
         pattern: #"^\s*[\(\[]\s*([0-9][0-9,]*)\+?\s*[\)\]]"#
     )
@@ -14,16 +16,17 @@ public enum UnreadTitleParser {
         let range = NSRange(title.startIndex..<title.endIndex, in: title)
 
         if let count = matchInteger(regex: leadingRegex, in: title, range: range) {
-            return count
+            return min(count, maxUnreadCount)
         }
         if let count = matchInteger(regex: trailingRegex, in: title, range: range) {
-            return count
+            return min(count, maxUnreadCount)
         }
         return 0
     }
 
     public static func effectiveCount(title: String?, domCount: Int) -> Int {
-        max(parseCount(from: title), max(0, domCount))
+        let clampedDom = min(max(0, domCount), maxUnreadCount)
+        return max(parseCount(from: title), clampedDom)
     }
 
     private static func matchInteger(
@@ -37,6 +40,6 @@ public enum UnreadTitleParser {
             return nil
         }
         let digits = text[captureRange].replacingOccurrences(of: ",", with: "")
-        return Int(digits)
+        return Int(digits) ?? maxUnreadCount
     }
 }

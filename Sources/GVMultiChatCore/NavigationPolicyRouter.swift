@@ -33,13 +33,22 @@ public enum NavigationPolicyRouter {
         "auth.pancake.vn"
     ]
 
+    private static let safeEmbeddedSchemes: Set<String> = [
+        "blob", "data"
+    ]
+
     public static func route(
         url: URL,
         for account: ChatAccount,
-        isNewWindow: Bool
+        isNewWindow: Bool,
+        isMainFrame: Bool = true
     ) -> NavigationRoute {
-        if url.absoluteString.lowercased() == "about:blank" {
+        let lowerAbsolute = url.absoluteString.lowercased()
+        if lowerAbsolute == "about:blank" {
             return isNewWindow ? .openPopup : .allowInApp
+        }
+        if lowerAbsolute == "about:srcdoc" {
+            return (!isMainFrame && !isNewWindow) ? .allowInApp : .block
         }
 
         guard let scheme = url.scheme?.lowercased() else {
@@ -47,7 +56,11 @@ public enum NavigationPolicyRouter {
         }
 
         if externalSchemes.contains(scheme) {
-            return .openExternalBrowser
+            return (isMainFrame || isNewWindow) ? .openExternalBrowser : .block
+        }
+
+        if !isMainFrame && !isNewWindow && safeEmbeddedSchemes.contains(scheme) {
+            return .allowInApp
         }
 
         guard safeWebSchemes.contains(scheme),
@@ -68,6 +81,48 @@ public enum NavigationPolicyRouter {
 
         // Main-frame navigation: keep channel/auth flows in-app so SSO redirects succeed.
         return .allowInApp
+    }
+
+    /// Routes navigations inside a popup sheet: keeps only auth/channel-family flows in the popup
+    /// and sends unrelated web links to the external browser.
+    public static func routeInPopup(
+        url: URL,
+        for account: ChatAccount,
+        isMainFrame: Bool = true
+    ) -> NavigationRoute {
+        let lowerAbsolute = url.absoluteString.lowercased()
+        if lowerAbsolute == "about:blank" || (!isMainFrame && lowerAbsolute == "about:srcdoc") {
+            return .allowInApp
+        }
+
+        guard let scheme = url.scheme?.lowercased() else {
+            return .block
+        }
+
+        if externalSchemes.contains(scheme) {
+            return isMainFrame ? .openExternalBrowser : .block
+        }
+
+        if !isMainFrame && safeEmbeddedSchemes.contains(scheme) {
+            return .allowInApp
+        }
+
+        guard safeWebSchemes.contains(scheme),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return .block
+        }
+
+        if isAuthEndpoint(url: url, host: host) || isInChannelFamily(host: host, account: account) {
+            return .allowInApp
+        }
+
+        return isMainFrame ? .openExternalBrowser : .allowInApp
+    }
+
+    public static func isTrustedChannelOrigin(host: String?, for account: ChatAccount) -> Bool {
+        guard let host = host?.lowercased(), !host.isEmpty else { return false }
+        return isInChannelFamily(host: host, account: account)
     }
 
     private static func isAuthEndpoint(url: URL, host: String) -> Bool {
