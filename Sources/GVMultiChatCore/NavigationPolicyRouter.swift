@@ -20,6 +20,13 @@ public enum NavigationPolicyRouter {
 
     private static let generalAuthHosts: Set<String> = [
         "accounts.google.com",
+        "accounts.youtube.com",
+        "consent.google.com",
+        "consent.youtube.com",
+        "gds.google.com",
+        "myaccount.google.com",
+        "ogs.google.com",
+        "signin.google.com",
         "appleid.apple.com",
         "login.microsoftonline.com",
         "login.live.com",
@@ -34,6 +41,11 @@ public enum NavigationPolicyRouter {
         "auth.pancake.vn",
         "oauth.telegram.org",
         "auth.tiktok.com",
+        "passport.tiktok.com",
+        "login.tiktok.com",
+        "accounts.tiktok.com",
+        "passport.tiktokv.com",
+        "passport-va.tiktokv.com",
         "accounts.shopee.vn",
         "id.shopee.vn",
         "auth.lazada.vn"
@@ -135,14 +147,38 @@ public enum NavigationPolicyRouter {
         if generalAuthHosts.contains(host) {
             return true
         }
+        let path = url.path.lowercased()
+        // Google OAuth / reCAPTCHA / account verification paths
+        if host == "www.google.com" || host == "google.com" {
+            if pathHasSegmentPrefix(path, "/accounts")
+                || pathHasSegmentPrefix(path, "/signin")
+                || pathHasSegmentPrefix(path, "/recaptcha")
+                || pathHasSegmentPrefix(path, "/o/oauth2") {
+                return true
+            }
+        }
+        // TikTok OAuth & passport paths used across TikTok, TikTok Shop, and Custom channels
+        if hostMatches(host, suffix: "tiktok.com") || hostMatches(host, suffix: "tiktokv.com") {
+            if pathHasSegmentPrefix(path, "/passport")
+                || pathHasSegmentPrefix(path, "/login")
+                || pathHasSegmentPrefix(path, "/v2/auth")
+                || pathHasSegmentPrefix(path, "/auth")
+                || pathHasSegmentPrefix(path, "/account/login")
+                || pathHasSegmentPrefix(path, "/account/oauth") {
+                return true
+            }
+        }
         // Facebook OAuth & login paths used by Messenger / Pancake
         if host == "www.facebook.com" || host == "facebook.com" {
-            let path = url.path.lowercased()
-            if path.hasPrefix("/login") || path.contains("/dialog/oauth") {
+            if pathHasSegmentPrefix(path, "/login") || path.contains("/dialog/oauth") {
                 return true
             }
         }
         return false
+    }
+
+    private static func pathHasSegmentPrefix(_ path: String, _ prefix: String) -> Bool {
+        path == prefix || path.hasPrefix("\(prefix)/")
     }
 
     private static func isInChannelFamily(host: String, account: ChatAccount) -> Bool {

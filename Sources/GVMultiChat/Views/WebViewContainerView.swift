@@ -19,6 +19,13 @@ final class WebViewHostNSView: NSView {
         setupBackdrop()
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let activeWebView {
+            focusIfNeeded(for: activeWebView)
+        }
+    }
+
     private func setupBackdrop() {
         backdropView.wantsLayer = true
         backdropView.autoresizingMask = [.width, .height]
@@ -114,14 +121,17 @@ final class WebViewHostNSView: NSView {
             activeWebView.isHidden = false
         }
 
-        if let window {
-            let responderView = window.firstResponder as? NSView
-            let responderInBackgroundSibling = responderView.map {
-                $0.isDescendant(of: self) && !$0.isDescendant(of: activeWebView)
-            } ?? false
-            if window.firstResponder == nil || window.firstResponder === window || responderInBackgroundSibling {
-                window.makeFirstResponder(activeWebView)
-            }
+        focusIfNeeded(for: activeWebView)
+    }
+
+    private func focusIfNeeded(for activeWebView: WKWebView) {
+        guard let window else { return }
+        let responderView = window.firstResponder as? NSView
+        let responderInBackgroundSibling = responderView.map {
+            $0.isDescendant(of: self) && !$0.isDescendant(of: activeWebView)
+        } ?? false
+        if window.firstResponder == nil || window.firstResponder === window || responderInBackgroundSibling {
+            window.makeFirstResponder(activeWebView)
         }
     }
 }
@@ -147,39 +157,133 @@ struct WebViewContainerView: NSViewRepresentable {
 struct PopupWebViewRepresentable: NSViewRepresentable {
     let webView: WKWebView
 
-    func makeNSView(context: Context) -> WKWebView {
-        webView
+    func makeNSView(context: Context) -> WebViewHostNSView {
+        let host = WebViewHostNSView(frame: .zero)
+        host.display(activeWebView: webView, allWebViews: [webView])
+        return host
     }
 
-    func updateNSView(_ nsView: WKWebView, context: Context) {}
+    func updateNSView(_ nsView: WebViewHostNSView, context: Context) {
+        nsView.display(activeWebView: webView, allWebViews: [webView])
+    }
 }
 
 struct PopupWebSheet: View {
     let session: PopupSession
     let onClose: () -> Void
 
+    private var safeExternalURL: URL? {
+        [session.currentURL, session.lastAttemptedURL]
+            .compactMap { $0 }
+            .first(where: isSafeWebURL)
+    }
+
+    private func isSafeWebURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return scheme == "http" || scheme == "https"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
+                Button {
+                    session.webView.goBack()
+                } label: {
+                    Image(systemName: "chevron.left")
+                }
+                .buttonStyle(.borderless)
+                .disabled(!session.canGoBack)
+                .help("Back")
+
+                Button {
+                    retryLoad()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .help("Reload")
+
                 Image(systemName: "lock.shield")
                     .foregroundStyle(.secondary)
-                Text(session.title)
-                    .font(.headline)
-                    .lineLimit(1)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(session.title)
+                        .font(.headline)
+                        .lineLimit(1)
+                    if let host = safeExternalURL?.host, !host.isEmpty {
+                        Text(host)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
                 Spacer()
+
+                if let externalURL = safeExternalURL {
+                    Button {
+                        NSWorkspace.shared.open(externalURL)
+                    } label: {
+                        Image(systemName: "safari")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Open in Default Browser")
+                }
+
                 Button("Done") {
                     onClose()
                 }
                 .keyboardShortcut(.cancelAction)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .background(.bar)
 
-            Divider()
+            if session.isLoading {
+                ProgressView(value: max(0.05, session.estimatedProgress))
+                    .progressViewStyle(.linear)
+                    .frame(height: 2)
+            } else {
+                Divider()
+            }
 
-            PopupWebViewRepresentable(webView: session.webView)
-                .frame(minWidth: 500, minHeight: 620)
+            ZStack {
+                PopupWebViewRepresentable(webView: session.webView)
+
+                if let errorMessage = session.lastError, !session.isLoading {
+                    ContentUnavailableView {
+                        Label("Unable to Load Sign-In Page", systemImage: "wifi.exclamationmark")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        Button("Retry") {
+                            retryLoad()
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        if let externalURL = safeExternalURL {
+                            Button("Open in Browser") {
+                                NSWorkspace.shared.open(externalURL)
+                            }
+                        }
+                    }
+                    .background(.background)
+                }
+            }
+            .frame(
+                minWidth: 520,
+                idealWidth: session.preferredSize.width,
+                minHeight: 620,
+                idealHeight: session.preferredSize.height
+            )
+        }
+    }
+
+    private func retryLoad() {
+        if let current = session.webView.url, isSafeWebURL(current) {
+            session.webView.reload()
+        } else if let targetURL = session.lastAttemptedURL {
+            session.webView.load(URLRequest(url: targetURL))
         }
     }
 }

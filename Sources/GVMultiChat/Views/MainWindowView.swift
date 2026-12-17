@@ -117,17 +117,19 @@ struct MainWindowView: View {
             }
         }
         .sheet(
-            item: Binding(
-                get: { viewModel.activePopup },
-                set: { newValue in
-                    if newValue == nil {
+            isPresented: Binding(
+                get: { !viewModel.popupStack.isEmpty },
+                set: { isPresented in
+                    if !isPresented {
                         viewModel.dismissPopup()
                     }
                 }
             )
-        ) { popup in
-            PopupWebSheet(session: popup) {
-                viewModel.dismissPopup()
+        ) {
+            if let popup = viewModel.activePopup {
+                PopupWebSheet(session: popup) {
+                    viewModel.dismissPopup(id: popup.id)
+                }
             }
         }
         .confirmationDialog(

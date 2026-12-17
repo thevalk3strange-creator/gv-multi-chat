@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import GVMultiChatCore
+import Observation
 import WebKit
 
 /// Weak wrapper preventing retain cycles between `WKUserContentController` and coordinators.
@@ -20,25 +21,205 @@ final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
+/// Shared WebKit configuration, popup creation, error filtering, and modal panel helpers.
+@MainActor
+enum WebKitUIHelper {
+    static let defaultPopupSize = CGSize(width: 580, height: 720)
+
+    static func applyDesktopSafariDefaults(to configuration: WKWebViewConfiguration) {
+        if configuration.applicationNameForUserAgent?.isEmpty ?? true {
+            configuration.applicationNameForUserAgent = DesktopUserAgent.safariApplicationName
+        }
+        configuration.defaultWebpagePreferences.preferredContentMode = .desktop
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+    }
+
+    static func preferredPopupSize(from features: WKWindowFeatures) -> CGSize {
+        let rawWidth = features.width.map { CGFloat($0.doubleValue) } ?? defaultPopupSize.width
+        let rawHeight = features.height.map { CGFloat($0.doubleValue) } ?? defaultPopupSize.height
+        return CGSize(
+            width: min(max(rawWidth, 540), 760),
+            height: min(max(rawHeight, 660), 860)
+        )
+    }
+
+    static func handleCreateWebView(
+        configuration: WKWebViewConfiguration,
+        navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures,
+        account: ChatAccount?,
+        canOpenPopup: Bool,
+        onOpenPopup: (UUID, WKWebView, CGSize) -> Void
+    ) -> WKWebView? {
+        guard let account else { return nil }
+        let url = navigationAction.request.url ?? URL(string: "about:blank")!
+        let route = NavigationPolicyRouter.route(url: url, for: account, isNewWindow: true)
+        switch route {
+        case .openPopup, .allowInApp:
+            guard canOpenPopup else { return nil }
+            applyDesktopSafariDefaults(to: configuration)
+            let popupSize = preferredPopupSize(from: windowFeatures)
+            // Must initialize with WebKit's passed `configuration` so `window.opener` and OAuth `postMessage` work.
+            let popupWebView = WKWebView(
+                frame: NSRect(origin: .zero, size: popupSize),
+                configuration: configuration
+            )
+            onOpenPopup(account.id, popupWebView, popupSize)
+            return popupWebView
+        case .openExternalBrowser:
+            guard canOpenPopup else { return nil }
+            NSWorkspace.shared.open(url)
+            return nil
+        case .block:
+            return nil
+        }
+    }
+
+    static func isIgnoredNavigationError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return true
+        }
+        // Frame load interrupted by policy change (e.g., download or external browser redirect).
+        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
+            return true
+        }
+        return false
+    }
+
+    static func observeMainActor<Value>(
+        _ webView: WKWebView,
+        keyPath: KeyPath<WKWebView, Value>,
+        handler: @escaping @MainActor (WKWebView) -> Void
+    ) -> NSKeyValueObservation {
+        webView.observe(keyPath, options: [.new]) { [weak webView] _, _ in
+            Task { @MainActor in
+                guard let webView else { return }
+                handler(webView)
+            }
+        }
+    }
+
+    static func runOpenPanel(
+        parameters: WKOpenPanelParameters,
+        window: NSWindow?,
+        completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void
+    ) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.resolvesAliases = true
+
+        if let window = window ?? NSApp.keyWindow {
+            Task { @MainActor in
+                let response = await panel.beginSheetModal(for: window)
+                completionHandler(response == .OK ? panel.urls : nil)
+            }
+        } else {
+            let response = panel.runModal()
+            completionHandler(response == .OK ? panel.urls : nil)
+        }
+    }
+
+    static func runAlert(
+        title: String,
+        message: String,
+        window: NSWindow?,
+        completionHandler: @escaping @MainActor @Sendable () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        presentAlert(alert, attachedTo: window) { _ in
+            completionHandler()
+        }
+    }
+
+    static func runConfirm(
+        title: String,
+        message: String,
+        window: NSWindow?,
+        completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        presentAlert(alert, attachedTo: window) { response in
+            completionHandler(response == .alertFirstButtonReturn)
+        }
+    }
+
+    static func runTextInput(
+        title: String,
+        prompt: String,
+        defaultText: String?,
+        window: NSWindow?,
+        completionHandler: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = prompt
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        input.stringValue = defaultText ?? ""
+        alert.accessoryView = input
+        presentAlert(alert, attachedTo: window) { response in
+            completionHandler(response == .alertFirstButtonReturn ? input.stringValue : nil)
+        }
+    }
+
+    static func presentAlert(
+        _ alert: NSAlert,
+        attachedTo window: NSWindow?,
+        completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void
+    ) {
+        if let window {
+            Task { @MainActor in
+                let response = await alert.beginSheetModal(for: window)
+                completion(response)
+            }
+        } else {
+            completion(alert.runModal())
+        }
+    }
+}
+
 /// Represents an active in-app OAuth or channel popup window sharing the parent account's session.
-struct PopupSession: Identifiable {
+@MainActor
+@Observable
+final class PopupSession: Identifiable {
     let id: UUID
     let accountID: UUID
     let webView: WKWebView
     let delegate: PopupWebViewDelegate
+    let preferredSize: CGSize
     var title: String
+    var currentURL: URL?
+    var lastAttemptedURL: URL?
+    var isLoading: Bool = false
+    var estimatedProgress: Double = 0
+    var canGoBack: Bool = false
+    var lastError: String?
 
     init(
         id: UUID = UUID(),
         accountID: UUID,
         webView: WKWebView,
         delegate: PopupWebViewDelegate,
+        preferredSize: CGSize = WebKitUIHelper.defaultPopupSize,
         title: String
     ) {
         self.id = id
         self.accountID = accountID
         self.webView = webView
         self.delegate = delegate
+        self.preferredSize = preferredSize
         self.title = title
     }
 }
@@ -47,33 +228,53 @@ struct PopupSession: Identifiable {
 @MainActor
 final class PopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationDelegate {
     private let accountProvider: () -> ChatAccount?
-    private let onTitleChange: (String) -> Void
+    private let canOpenPopup: () -> Bool
+    private let onOpenPopup: (UUID, WKWebView, CGSize) -> Void
     private let onClose: () -> Void
-    private var titleObservation: NSKeyValueObservation?
+    weak var session: PopupSession?
+    private var observations: [NSKeyValueObservation] = []
 
     init(
         accountProvider: @escaping () -> ChatAccount?,
-        onTitleChange: @escaping (String) -> Void,
+        canOpenPopup: @escaping () -> Bool,
+        onOpenPopup: @escaping (UUID, WKWebView, CGSize) -> Void,
         onClose: @escaping () -> Void
     ) {
         self.accountProvider = accountProvider
-        self.onTitleChange = onTitleChange
+        self.canOpenPopup = canOpenPopup
+        self.onOpenPopup = onOpenPopup
         self.onClose = onClose
         super.init()
     }
 
     func observe(webView: WKWebView) {
-        titleObservation = webView.observe(\.title, options: [.new]) { [weak self, weak webView] _, _ in
-            Task { @MainActor in
-                guard let self, let webView else { return }
-                self.onTitleChange(webView.title ?? "")
+        observations.removeAll()
+        observations.append(WebKitUIHelper.observeMainActor(webView, keyPath: \.title) { [weak self] view in
+            guard let self, let session = self.session else { return }
+            if let title = view.title, !title.isEmpty {
+                session.title = title
             }
-        }
+        })
+        observations.append(WebKitUIHelper.observeMainActor(webView, keyPath: \.url) { [weak self] view in
+            self?.session?.currentURL = view.url
+        })
+        observations.append(WebKitUIHelper.observeMainActor(webView, keyPath: \.isLoading) { [weak self] view in
+            self?.session?.isLoading = view.isLoading
+        })
+        observations.append(WebKitUIHelper.observeMainActor(webView, keyPath: \.estimatedProgress) { [weak self] view in
+            self?.session?.estimatedProgress = view.estimatedProgress
+        })
+        observations.append(WebKitUIHelper.observeMainActor(webView, keyPath: \.canGoBack) { [weak self] view in
+            self?.session?.canGoBack = view.canGoBack
+        })
     }
 
     func teardown() {
-        titleObservation?.invalidate()
-        titleObservation = nil
+        for observation in observations {
+            observation.invalidate()
+        }
+        observations.removeAll()
+        session = nil
     }
 
     func webViewDidClose(_ webView: WKWebView) {
@@ -98,13 +299,52 @@ final class PopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationDelegate {
         )
         switch route {
         case .allowInApp, .openPopup:
+            if isMainFrame, url.absoluteString.lowercased() != "about:blank" {
+                session?.lastAttemptedURL = url
+            }
             decisionHandler(.allow)
         case .openExternalBrowser:
             NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
+            closeIfInitialBlankPopup(webView, isMainFrame: isMainFrame)
         case .block:
             decisionHandler(.cancel)
+            closeIfInitialBlankPopup(webView, isMainFrame: isMainFrame)
         }
+    }
+
+    private func closeIfInitialBlankPopup(_ webView: WKWebView, isMainFrame: Bool) {
+        guard isMainFrame else { return }
+        let current = webView.url?.absoluteString.lowercased()
+        if current == nil || current == "about:blank" {
+            onClose()
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void
+    ) {
+        decisionHandler(navigationResponse.canShowMIMEType ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        session?.lastError = nil
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        session?.lastError = nil
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard !WebKitUIHelper.isIgnoredNavigationError(error) else { return }
+        session?.lastError = error.localizedDescription
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard !WebKitUIHelper.isIgnoredNavigationError(error) else { return }
+        session?.lastError = error.localizedDescription
     }
 
     func webView(
@@ -113,26 +353,71 @@ final class PopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationDelegate {
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        guard let url = navigationAction.request.url,
-              let account = accountProvider() else {
-            return nil
-        }
-        let route = NavigationPolicyRouter.route(url: url, for: account, isNewWindow: true)
-        switch route {
-        case .openPopup, .allowInApp:
-            if url.absoluteString.lowercased() != "about:blank" {
-                // Keep nested OAuth / auth flows inside the controlled popup sheet and isolated data store.
-                webView.load(navigationAction.request)
-            }
-        case .openExternalBrowser:
-            if let scheme = url.scheme?.lowercased(),
-               ["http", "https", "mailto", "tel", "sms", "facetime", "facetime-audio"].contains(scheme) {
-                NSWorkspace.shared.open(url)
-            }
-        case .block:
-            break
-        }
-        return nil
+        WebKitUIHelper.handleCreateWebView(
+            configuration: configuration,
+            navigationAction: navigationAction,
+            windowFeatures: windowFeatures,
+            account: accountProvider(),
+            canOpenPopup: canOpenPopup(),
+            onOpenPopup: onOpenPopup
+        )
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runOpenPanelWith parameters: WKOpenPanelParameters,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor ([URL]?) -> Void
+    ) {
+        WebKitUIHelper.runOpenPanel(
+            parameters: parameters,
+            window: webView.window,
+            completionHandler: completionHandler
+        )
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable () -> Void
+    ) {
+        WebKitUIHelper.runAlert(
+            title: accountProvider()?.name ?? "Sign In",
+            message: message,
+            window: webView.window,
+            completionHandler: completionHandler
+        )
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
+    ) {
+        WebKitUIHelper.runConfirm(
+            title: accountProvider()?.name ?? "Sign In",
+            message: message,
+            window: webView.window,
+            completionHandler: completionHandler
+        )
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        WebKitUIHelper.runTextInput(
+            title: accountProvider()?.name ?? "Sign In",
+            prompt: prompt,
+            defaultText: defaultText,
+            window: webView.window,
+            completionHandler: completionHandler
+        )
     }
 }
 
@@ -152,10 +437,11 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     let accountID: UUID
 
     private let accountProvider: () -> ChatAccount?
+    private let canOpenPopup: () -> Bool
     private let onUnreadSignal: (UUID, String?, Int) -> Void
     private let onWebNotification: (UUID, WebNotificationSignal) -> Void
     private let onDomIncomingMessage: (UUID, IncomingDomMessageSignal) -> Void
-    private let onOpenPopup: (UUID, WKWebView) -> Void
+    private let onOpenPopup: (UUID, WKWebView, CGSize) -> Void
     private let onStatusMessage: (String, Bool) -> Void
     private let onNavigationStateChange: (UUID, WebNavigationState) -> Void
 
@@ -169,15 +455,17 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     init(
         accountID: UUID,
         accountProvider: @escaping () -> ChatAccount?,
+        canOpenPopup: @escaping () -> Bool,
         onUnreadSignal: @escaping (UUID, String?, Int) -> Void,
         onWebNotification: @escaping (UUID, WebNotificationSignal) -> Void,
         onDomIncomingMessage: @escaping (UUID, IncomingDomMessageSignal) -> Void,
-        onOpenPopup: @escaping (UUID, WKWebView) -> Void,
+        onOpenPopup: @escaping (UUID, WKWebView, CGSize) -> Void,
         onStatusMessage: @escaping (String, Bool) -> Void,
         onNavigationStateChange: @escaping (UUID, WebNavigationState) -> Void
     ) {
         self.accountID = accountID
         self.accountProvider = accountProvider
+        self.canOpenPopup = canOpenPopup
         self.onUnreadSignal = onUnreadSignal
         self.onWebNotification = onWebNotification
         self.onDomIncomingMessage = onDomIncomingMessage
@@ -191,7 +479,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         observations.removeAll()
         observedWebView = webView
 
-        observations.append(observeMainActor(webView, keyPath: \.title) { [weak self] view in
+        observations.append(WebKitUIHelper.observeMainActor(webView, keyPath: \.title) { [weak self] view in
             guard let self else { return }
             let title = view.title
             self.navState.title = title ?? ""
@@ -199,48 +487,35 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             self.onUnreadSignal(self.accountID, title, self.lastDomCount)
         })
 
-        observations.append(observeMainActor(webView, keyPath: \.url) { [weak self] view in
+        observations.append(WebKitUIHelper.observeMainActor(webView, keyPath: \.url) { [weak self] view in
             guard let self else { return }
             self.navState.currentURL = view.url
             self.onNavigationStateChange(self.accountID, self.navState)
         })
 
-        observations.append(observeMainActor(webView, keyPath: \.isLoading) { [weak self] view in
+        observations.append(WebKitUIHelper.observeMainActor(webView, keyPath: \.isLoading) { [weak self] view in
             guard let self else { return }
             self.navState.isLoading = view.isLoading
             self.onNavigationStateChange(self.accountID, self.navState)
         })
 
-        observations.append(observeMainActor(webView, keyPath: \.estimatedProgress) { [weak self] view in
+        observations.append(WebKitUIHelper.observeMainActor(webView, keyPath: \.estimatedProgress) { [weak self] view in
             guard let self else { return }
             self.navState.estimatedProgress = view.estimatedProgress
             self.onNavigationStateChange(self.accountID, self.navState)
         })
 
-        observations.append(observeMainActor(webView, keyPath: \.canGoBack) { [weak self] view in
+        observations.append(WebKitUIHelper.observeMainActor(webView, keyPath: \.canGoBack) { [weak self] view in
             guard let self else { return }
             self.navState.canGoBack = view.canGoBack
             self.onNavigationStateChange(self.accountID, self.navState)
         })
 
-        observations.append(observeMainActor(webView, keyPath: \.canGoForward) { [weak self] view in
+        observations.append(WebKitUIHelper.observeMainActor(webView, keyPath: \.canGoForward) { [weak self] view in
             guard let self else { return }
             self.navState.canGoForward = view.canGoForward
             self.onNavigationStateChange(self.accountID, self.navState)
         })
-    }
-
-    private func observeMainActor<Value>(
-        _ webView: WKWebView,
-        keyPath: KeyPath<WKWebView, Value>,
-        handler: @escaping @MainActor (WKWebView) -> Void
-    ) -> NSKeyValueObservation {
-        webView.observe(keyPath, options: [.new]) { [weak webView] _, _ in
-            Task { @MainActor in
-                guard let webView else { return }
-                handler(webView)
-            }
-        }
     }
 
     func teardown() {
@@ -327,9 +602,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             isMainFrame: isMainFrame
         )
         switch route {
-        case .allowInApp:
-            decisionHandler(.allow)
-        case .openPopup:
+        case .allowInApp, .openPopup:
             decisionHandler(.allow)
         case .openExternalBrowser:
             NSWorkspace.shared.open(url)
@@ -391,14 +664,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     }
 
     private func reportNavigationErrorIfRelevant(_ error: Error) {
-        let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
-            return
-        }
-        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
-            // Frame load interrupted by policy change (e.g., download or external browser redirect).
-            return
-        }
+        guard !WebKitUIHelper.isIgnoredNavigationError(error) else { return }
         navState.lastError = error.localizedDescription
         onNavigationStateChange(accountID, navState)
         onStatusMessage("Failed to load page: \(error.localizedDescription)", true)
@@ -452,23 +718,14 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        guard let url = navigationAction.request.url ?? URL(string: "about:blank"),
-              let account = accountProvider() else {
-            return nil
-        }
-
-        let route = NavigationPolicyRouter.route(url: url, for: account, isNewWindow: true)
-        switch route {
-        case .openPopup, .allowInApp:
-            let popupWebView = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 680), configuration: configuration)
-            onOpenPopup(account.id, popupWebView)
-            return popupWebView
-        case .openExternalBrowser:
-            NSWorkspace.shared.open(url)
-            return nil
-        case .block:
-            return nil
-        }
+        WebKitUIHelper.handleCreateWebView(
+            configuration: configuration,
+            navigationAction: navigationAction,
+            windowFeatures: windowFeatures,
+            account: accountProvider(),
+            canOpenPopup: canOpenPopup(),
+            onOpenPopup: onOpenPopup
+        )
     }
 
     func webView(
@@ -477,21 +734,11 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping @MainActor ([URL]?) -> Void
     ) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = parameters.allowsDirectories
-        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-        panel.resolvesAliases = true
-
-        if let window = webView.window ?? NSApp.keyWindow {
-            Task { @MainActor in
-                let response = await panel.beginSheetModal(for: window)
-                completionHandler(response == .OK ? panel.urls : nil)
-            }
-        } else {
-            let response = panel.runModal()
-            completionHandler(response == .OK ? panel.urls : nil)
-        }
+        WebKitUIHelper.runOpenPanel(
+            parameters: parameters,
+            window: webView.window,
+            completionHandler: completionHandler
+        )
     }
 
     func webView(
@@ -519,7 +766,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         alert.informativeText = "\"\(account.name)\" (\(origin.host)) is requesting access to your camera or microphone for a call."
         alert.addButton(withTitle: "Allow")
         alert.addButton(withTitle: "Deny")
-        presentAlert(alert, attachedTo: webView.window) { [weak self] response in
+        WebKitUIHelper.presentAlert(alert, attachedTo: webView.window) { [weak self] response in
             let decision: WKPermissionDecision = (response == .alertFirstButtonReturn) ? .grant : .deny
             self?.mediaCaptureDecisions[cacheKey] = decision
             decisionHandler(decision)
@@ -532,13 +779,12 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping @MainActor @Sendable () -> Void
     ) {
-        let alert = NSAlert()
-        alert.messageText = accountProvider()?.name ?? "GV MultiChat"
-        alert.informativeText = message
-        alert.addButton(withTitle: "OK")
-        presentAlert(alert, attachedTo: webView.window) { _ in
-            completionHandler()
-        }
+        WebKitUIHelper.runAlert(
+            title: accountProvider()?.name ?? "GV MultiChat",
+            message: message,
+            window: webView.window,
+            completionHandler: completionHandler
+        )
     }
 
     func webView(
@@ -547,14 +793,12 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        let alert = NSAlert()
-        alert.messageText = accountProvider()?.name ?? "GV MultiChat"
-        alert.informativeText = message
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Cancel")
-        presentAlert(alert, attachedTo: webView.window) { response in
-            completionHandler(response == .alertFirstButtonReturn)
-        }
+        WebKitUIHelper.runConfirm(
+            title: accountProvider()?.name ?? "GV MultiChat",
+            message: message,
+            window: webView.window,
+            completionHandler: completionHandler
+        )
     }
 
     func webView(
@@ -564,31 +808,12 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping @MainActor @Sendable (String?) -> Void
     ) {
-        let alert = NSAlert()
-        alert.messageText = accountProvider()?.name ?? "GV MultiChat"
-        alert.informativeText = prompt
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Cancel")
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        input.stringValue = defaultText ?? ""
-        alert.accessoryView = input
-        presentAlert(alert, attachedTo: webView.window) { response in
-            completionHandler(response == .alertFirstButtonReturn ? input.stringValue : nil)
-        }
-    }
-
-    private func presentAlert(
-        _ alert: NSAlert,
-        attachedTo window: NSWindow?,
-        completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void
-    ) {
-        if let window {
-            Task { @MainActor in
-                let response = await alert.beginSheetModal(for: window)
-                completion(response)
-            }
-        } else {
-            completion(alert.runModal())
-        }
+        WebKitUIHelper.runTextInput(
+            title: accountProvider()?.name ?? "GV MultiChat",
+            prompt: prompt,
+            defaultText: defaultText,
+            window: webView.window,
+            completionHandler: completionHandler
+        )
     }
 }

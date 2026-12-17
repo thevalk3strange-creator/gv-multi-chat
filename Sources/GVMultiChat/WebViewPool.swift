@@ -24,10 +24,11 @@ final class WebViewPool {
     func webView(
         for account: ChatAccount,
         accountProvider: @escaping (UUID) -> ChatAccount?,
+        canOpenPopup: @escaping (UUID) -> Bool,
         onUnreadSignal: @escaping (UUID, String?, Int) -> Void,
         onWebNotification: @escaping (UUID, WebNotificationSignal) -> Void,
         onDomIncomingMessage: @escaping (UUID, IncomingDomMessageSignal) -> Void,
-        onOpenPopup: @escaping (UUID, WKWebView) -> Void,
+        onOpenPopup: @escaping (UUID, WKWebView, CGSize) -> Void,
         onStatusMessage: @escaping (String, Bool) -> Void,
         onNavigationStateChange: @escaping (UUID, WebNavigationState) -> Void
     ) -> WKWebView {
@@ -38,6 +39,7 @@ final class WebViewPool {
         let coordinator = WebViewCoordinator(
             accountID: account.id,
             accountProvider: { accountProvider(account.id) },
+            canOpenPopup: { canOpenPopup(account.id) },
             onUnreadSignal: onUnreadSignal,
             onWebNotification: onWebNotification,
             onDomIncomingMessage: onDomIncomingMessage,
