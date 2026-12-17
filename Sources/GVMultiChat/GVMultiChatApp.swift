@@ -1,0 +1,105 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var viewModel: AppViewModel?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        viewModel?.notificationBridge.configure()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            for window in NSApp.windows {
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        viewModel?.webViewPool.teardownAll()
+    }
+}
+
+@main
+struct GVMultiChatApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @State private var viewModel = AppViewModel()
+
+    var body: some Scene {
+        WindowGroup("GV MultiChat") {
+            MainWindowView(viewModel: viewModel)
+                .frame(minWidth: 920, minHeight: 620)
+                .onAppear {
+                    appDelegate.viewModel = viewModel
+                    viewModel.notificationBridge.configure()
+                }
+        }
+        .defaultSize(width: 1240, height: 820)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("Add Account...") {
+                    viewModel.isAddingAccount = true
+                }
+                .keyboardShortcut("n", modifiers: .command)
+            }
+
+            CommandGroup(after: .sidebar) {
+                Button("Toggle Channels Sidebar") {
+                    viewModel.toggleSidebar()
+                }
+                .keyboardShortcut("\\", modifiers: .command)
+            }
+
+            CommandMenu("Channels") {
+                Button("Reload Active Channel") {
+                    viewModel.reloadSelectedAccount(bypassCache: false)
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(viewModel.selectedAccount == nil)
+
+                Button("Hard Reload Active Channel") {
+                    viewModel.reloadSelectedAccount(bypassCache: true)
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(viewModel.selectedAccount == nil)
+
+                Divider()
+
+                Button("Back") {
+                    viewModel.goBackSelectedAccount()
+                }
+                .keyboardShortcut("[", modifiers: .command)
+                .disabled(!viewModel.selectedNavigationState.canGoBack)
+
+                Button("Forward") {
+                    viewModel.goForwardSelectedAccount()
+                }
+                .keyboardShortcut("]", modifiers: .command)
+                .disabled(!viewModel.selectedNavigationState.canGoForward)
+
+                Button(viewModel.selectedAccount?.isMuted == true ? "Unmute Active Channel" : "Mute Active Channel") {
+                    if let id = viewModel.selectedAccountID {
+                        viewModel.toggleMute(accountID: id)
+                    }
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .disabled(viewModel.selectedAccount == nil)
+
+                Divider()
+
+                ForEach(1...9, id: \.self) { index in
+                    Button("Switch to Channel \(index)") {
+                        viewModel.selectAccount(atOneBasedIndex: index)
+                    }
+                    .keyboardShortcut(KeyEquivalent(Character("\(index)")), modifiers: .command)
+                    .disabled(index > viewModel.accounts.count)
+                }
+            }
+        }
+    }
+}

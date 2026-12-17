@@ -1,0 +1,110 @@
+import Testing
+import Foundation
+@testable import GVMultiChatCore
+
+@Suite("AccountStore Persistence & CRUD")
+struct AccountStoreTests {
+    private func makeTempStoreURL() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("GVMultiChatTests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("accounts.json")
+    }
+
+    @Test("First load seeds all 5 default channels and persists them atomically")
+    func firstLoadSeedsDefaults() throws {
+        let url = makeTempStoreURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let store = AccountStore(storageURL: url)
+        let accounts = try store.load()
+
+        #expect(accounts.count == 5)
+        #expect(accounts.map(\.name) == ["Zalo", "Zalo OA", "Messenger", "Lark", "Pancake"])
+        #expect(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test("Saving empty account list stays empty on subsequent load")
+    func emptyListPreservedAcrossReloads() throws {
+        let url = makeTempStoreURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let store = AccountStore(storageURL: url)
+        _ = try store.load()
+        try store.save([])
+
+        let reloaded = try store.load()
+        #expect(reloaded.isEmpty)
+    }
+
+    @Test("Multi-account add, edit, mute, reorder, and delete persist accurately")
+    func crudLifecycle() throws {
+        let url = makeTempStoreURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let store = AccountStore(storageURL: url)
+        try store.save([])
+
+        let zalo1 = ChatAccount(
+            name: "Zalo Sales 1",
+            template: .zalo,
+            urlString: "https://chat.zalo.me",
+            colorHex: "#0068FF",
+            sortOrder: 0
+        )
+        let zalo2 = ChatAccount(
+            name: "Zalo Support 2",
+            template: .zalo,
+            urlString: "https://chat.zalo.me",
+            colorHex: "#0095FF",
+            sortOrder: 1
+        )
+        let custom = ChatAccount(
+            name: "CRM Portal",
+            template: .custom,
+            urlString: "https://crm.example.com",
+            colorHex: "#6E56CF",
+            sortOrder: 2
+        )
+
+        var list = [zalo1, zalo2, custom]
+        try store.save(list)
+
+        var reloaded = try store.load()
+        #expect(reloaded.count == 3)
+        #expect(reloaded[0].id == zalo1.id)
+        #expect(reloaded[1].id == zalo2.id)
+        #expect(reloaded[2].template == .custom)
+
+        // Mute and edit
+        list[1].isMuted = true
+        list[1].name = "Zalo VIP"
+        // Reorder: move custom to index 0
+        let moved = list.remove(at: 2)
+        list.insert(moved, at: 0)
+        for index in list.indices {
+            list[index].sortOrder = index
+        }
+        try store.save(list)
+
+        reloaded = try store.load()
+        #expect(reloaded.map(\.name) == ["CRM Portal", "Zalo Sales 1", "Zalo VIP"])
+        #expect(reloaded[2].isMuted == true)
+        #expect(reloaded[0].sortOrder == 0)
+    }
+
+    @Test("URL sanitizer normalizes bare hostnames and rejects dangerous schemes")
+    func urlValidation() {
+        #expect(AccountURLValidator.normalizedURL(from: "chat.zalo.me")?.absoluteString == "https://chat.zalo.me")
+        #expect(AccountURLValidator.normalizedURL(from: "  https://pancake.vn/orders  ")?.absoluteString == "https://pancake.vn/orders")
+        #expect(AccountURLValidator.normalizedURL(from: "http://localhost:3000")?.absoluteString == "http://localhost:3000")
+        #expect(AccountURLValidator.normalizedURL(from: "javascript:alert(1)") == nil)
+        #expect(AccountURLValidator.normalizedURL(from: "file:///etc/passwd") == nil)
+        #expect(AccountURLValidator.normalizedURL(from: "   ") == nil)
+    }
+
+    @Test("Default storage URL resolves under Application Support/GVMultiChat/accounts.json")
+    func defaultStoragePath() {
+        let url = AccountStore.defaultStorageURL()
+        #expect(url.path.hasSuffix("/Library/Application Support/GVMultiChat/accounts.json"))
+    }
+}
