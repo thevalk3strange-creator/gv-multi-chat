@@ -21,7 +21,7 @@ final class WebViewPool {
         for account: ChatAccount,
         accountProvider: @escaping (UUID) -> ChatAccount?,
         onUnreadSignal: @escaping (UUID, String?, Int) -> Void,
-        onWebNotification: @escaping (UUID, String, String) -> Void,
+        onWebNotification: @escaping (UUID, WebNotificationSignal) -> Void,
         onOpenPopup: @escaping (UUID, WKWebView) -> Void,
         onStatusMessage: @escaping (String, Bool) -> Void,
         onNavigationStateChange: @escaping (UUID, WebNavigationState) -> Void
@@ -51,8 +51,8 @@ final class WebViewPool {
         let userContentController = WKUserContentController()
         let userScript = WKUserScript(
             source: WebViewScripts.unreadAndNotificationBridgeJS,
-            injectionTime: .atDocumentEnd,
-            forMainFrameOnly: true
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
         )
         userContentController.addUserScript(userScript)
         userContentController.add(

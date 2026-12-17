@@ -105,36 +105,160 @@ public enum WebViewScripts {
         setTimeout(reportUnread, 750);
       }
 
-      var titleEl = document.querySelector('title');
-      if (titleEl) {
-        new MutationObserver(scheduleReport).observe(titleEl, {
-          childList: true,
-          characterData: true,
-          subtree: true
-        });
+      function startUnreadMonitor() {
+        var titleEl = document.querySelector('title');
+        if (titleEl) {
+          new MutationObserver(scheduleReport).observe(titleEl, {
+            childList: true,
+            characterData: true,
+            subtree: true
+          });
+        } else if (document.head) {
+          new MutationObserver(scheduleReport).observe(document.head, {
+            childList: true,
+            subtree: true
+          });
+        }
+
+        if (document.body) {
+          new MutationObserver(scheduleReport).observe(document.body, {
+            childList: true,
+            subtree: true
+          });
+        }
+
+        setInterval(reportUnread, 4000);
+        reportUnread();
       }
 
-      if (document.body) {
-        new MutationObserver(scheduleReport).observe(document.body, {
-          childList: true,
-          subtree: true
-        });
+      if (window === window.top) {
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', startUnreadMonitor, { once: true });
+        } else {
+          startUnreadMonitor();
+        }
       }
 
-      setInterval(reportUnread, 4000);
-      reportUnread();
+      // Bridge Web Notification API + ServiceWorkerRegistration.showNotification to native UNUserNotificationCenter
+      var notifSeq = 0;
+      var maxStoredNotifications = 50;
+      var notificationRegistry = [];
+      window.__gvNotificationRegistry = notificationRegistry;
 
-      // Bridge Web Notification API to native UNUserNotificationCenter
-      var NativeNotification = function (title, options) {
-        this.title = title ? String(title) : '';
-        this.body = options && options.body ? String(options.body) : '';
-        this.onclick = null;
-        this.onclose = null;
+      function registerNotification(entry) {
+        if (entry.tag) {
+          for (var i = notificationRegistry.length - 1; i >= 0; i--) {
+            if (notificationRegistry[i].tag === entry.tag) {
+              notificationRegistry.splice(i, 1);
+            }
+          }
+        }
+        notificationRegistry.push(entry);
+        if (notificationRegistry.length > maxStoredNotifications) {
+          notificationRegistry.splice(0, notificationRegistry.length - maxStoredNotifications);
+        }
+      }
+
+      function triggerLocalNotificationClick(notificationId, tag, title) {
+        var target = null;
+        if (notificationId) {
+          for (var i = notificationRegistry.length - 1; i >= 0; i--) {
+            if (notificationRegistry[i].id === notificationId) {
+              target = notificationRegistry[i];
+              break;
+            }
+          }
+        }
+        if (!target && tag) {
+          for (var j = notificationRegistry.length - 1; j >= 0; j--) {
+            if (notificationRegistry[j].tag === tag) {
+              target = notificationRegistry[j];
+              break;
+            }
+          }
+        }
+        if (!target && title) {
+          for (var k = notificationRegistry.length - 1; k >= 0; k--) {
+            if (notificationRegistry[k].title === title) {
+              target = notificationRegistry[k];
+              break;
+            }
+          }
+        }
+        if (!target || !target.instance) return false;
+
+        var inst = target.instance;
+        var invoked = false;
+        try {
+          if (typeof inst.onclick === 'function') {
+            inst.onclick(new Event('click'));
+            invoked = true;
+          }
+        } catch (_) {}
+        try {
+          if (inst.dispatchEvent(new Event('click'))) {
+            invoked = true;
+          } else if (inst._listeners && inst._listeners.click && inst._listeners.click.length > 0) {
+            invoked = true;
+          }
+        } catch (_) {}
+        return invoked;
+      }
+
+      window.__gvTriggerNotificationClick = function (notificationId, tag, title) {
+        if (triggerLocalNotificationClick(notificationId, tag, title)) {
+          return true;
+        }
+        try {
+          for (var i = 0; i < window.frames.length; i++) {
+            try {
+              var frame = window.frames[i];
+              if (frame && typeof frame.__gvTriggerNotificationClick === 'function') {
+                if (frame.__gvTriggerNotificationClick(notificationId, tag, title)) {
+                  return true;
+                }
+              }
+            } catch (_) {}
+          }
+        } catch (_) {}
+        return false;
+      };
+
+      function emitWebNotification(title, options, instance) {
+        notifSeq += 1;
+        var cleanTitle = title ? String(title) : '';
+        var cleanBody = options && options.body ? String(options.body) : '';
+        var cleanTag = options && options.tag ? String(options.tag) : '';
+        var cleanIcon = options && options.icon ? String(options.icon) : '';
+        var id = 'gvmc-notif-' + notifSeq;
+        if (instance) {
+          instance.title = cleanTitle;
+          instance.body = cleanBody;
+          instance.tag = cleanTag;
+          instance.icon = cleanIcon;
+          instance.data = options && options.data !== undefined ? options.data : null;
+          instance._gvNotificationId = id;
+          registerNotification({
+            id: id,
+            tag: cleanTag,
+            title: cleanTitle,
+            instance: instance
+          });
+        }
         post({
           type: 'notification',
-          title: this.title,
-          body: this.body
+          title: cleanTitle,
+          body: cleanBody,
+          tag: cleanTag,
+          notificationId: id
         });
+      }
+
+      var NativeNotification = function (title, options) {
+        this._listeners = {};
+        this.onclick = null;
+        this.onclose = null;
+        emitWebNotification(title, options, this);
       };
       NativeNotification.permission = 'granted';
       NativeNotification.requestPermission = function (callback) {
@@ -143,11 +267,60 @@ public enum WebViewScripts {
         }
         return Promise.resolve('granted');
       };
-      NativeNotification.prototype.close = function () {};
-      NativeNotification.prototype.addEventListener = function () {};
-      NativeNotification.prototype.removeEventListener = function () {};
-      NativeNotification.prototype.dispatchEvent = function () { return false; };
+      NativeNotification.prototype.close = function () {
+        if (typeof this.onclose === 'function') {
+          try { this.onclose(new Event('close')); } catch (_) {}
+        }
+      };
+      NativeNotification.prototype.addEventListener = function (type, listener) {
+        if (!type || typeof listener !== 'function') return;
+        if (!this._listeners[type]) this._listeners[type] = [];
+        if (this._listeners[type].indexOf(listener) === -1) {
+          this._listeners[type].push(listener);
+        }
+      };
+      NativeNotification.prototype.removeEventListener = function (type, listener) {
+        if (!type || !this._listeners[type]) return;
+        this._listeners[type] = this._listeners[type].filter(function (fn) { return fn !== listener; });
+      };
+      NativeNotification.prototype.dispatchEvent = function (event) {
+        if (!event || !event.type || !this._listeners[event.type]) return false;
+        var list = this._listeners[event.type].slice();
+        for (var i = 0; i < list.length; i++) {
+          try { list[i].call(this, event); } catch (_) {}
+        }
+        return list.length > 0;
+      };
       window.Notification = NativeNotification;
+
+      if (typeof ServiceWorkerRegistration !== 'undefined' && ServiceWorkerRegistration.prototype) {
+        try {
+          ServiceWorkerRegistration.prototype.showNotification = function (title, options) {
+            emitWebNotification(title, options, null);
+            return Promise.resolve();
+          };
+        } catch (_) {}
+      }
+
+      if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+        try {
+          var originalPermissionsQuery = navigator.permissions.query.bind(navigator.permissions);
+          navigator.permissions.query = function (descriptor) {
+            if (descriptor && descriptor.name === 'notifications') {
+              return Promise.resolve({
+                name: 'notifications',
+                state: 'granted',
+                status: 'granted',
+                onchange: null,
+                addEventListener: function () {},
+                removeEventListener: function () {},
+                dispatchEvent: function () { return false; }
+              });
+            }
+            return originalPermissionsQuery(descriptor);
+          };
+        } catch (_) {}
+      }
     })();
     """#
 }

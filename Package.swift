@@ -24,7 +24,8 @@ let package = Package(
             ],
             linkerSettings: [
                 .linkedFramework("Foundation"),
-                .linkedFramework("WebKit")
+                .linkedFramework("WebKit"),
+                .linkedFramework("UserNotifications")
             ]
         ),
         .executableTarget(

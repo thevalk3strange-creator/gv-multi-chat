@@ -15,7 +15,9 @@ Clean-room native macOS (15.0+) multi-account chat & sales channel wrapper built
   - Controlled OAuth/channel popup sheet sharing the account's session vs. external links opened in default browser
   - File upload picker (`NSOpenPanel`) and non-overwriting downloads saved to `~/Downloads`
   - Camera & microphone permission support for voice/video calls
-  - Unread badge extraction (page title + DOM selectors), Dock tile badge sum, and muted/inactive-aware `UNUserNotificationCenter` desktop notifications
+  - Unread badge extraction (page title + DOM selectors), Dock tile badge sum, and smart `UNUserNotificationCenter` desktop notifications (delivers for background/non-selected tabs even while GV MultiChat is active)
+- **Compact Icon-Only Sidebar Rail:** Toggle between Expanded Sidebar (`224pt`) and Compact Icon Rail (`60pt`) via `Cmd+\` or the toolbar sidebar button; keeps brand logos, selection highlights, unread badge overlays, tooltips, context menus, and `+` Add Account visible and persisted across launches.
+- **Notification Quick Reply (with Conversation-Match Safety):** Reply inline directly from macOS notification banners (`Reply` / `Mute Account` actions). Before submitting, GV MultiChat verifies the active conversation header matches the notification sender; if uncertain or mismatched, it safely focuses the channel and shows a non-blocking copy-ready banner instead of risking sending to the wrong conversation.
 - **Persistence:** Atomic JSON storage at `~/Library/Application Support/GVMultiChat/accounts.json`.
 
 ## Keyboard Shortcuts
@@ -25,7 +27,7 @@ Clean-room native macOS (15.0+) multi-account chat & sales channel wrapper built
 | `Cmd+1` .. `Cmd+9` | Switch to channel 1–9 |
 | `Cmd+R` | Reload active channel (`Cmd+Shift+R` hard reload) |
 | `Cmd+N` | Add new account |
-| `Cmd+\` | Toggle sidebar |
+| `Cmd+\` | Toggle Expanded / Compact Icon Rail sidebar |
 | `Cmd+[` / `Cmd+]` | Back / Forward in active channel |
 | `Cmd+Shift+M` | Mute / unmute active channel |
 
@@ -62,7 +64,7 @@ open dist/GVMultiChat.app
 ## Troubleshooting
 
 - **Notifications when running unbundled (`swift run`):** `UNUserNotificationCenter` requires a bundled `.app` with a `CFBundleIdentifier` (`com.gv.multichat`). Build and launch `dist/GVMultiChat.app` via `./scripts/build-app.sh` for desktop notifications.
-- **Notifications not appearing:** Check **System Settings → Notifications → GV MultiChat** and confirm the channel is not muted (`bell.slash` icon in the sidebar). Notifications are suppressed while the GV MultiChat window is active in the foreground.
+- **Notifications not appearing:** Check **System Settings → Notifications → GV MultiChat** and confirm the channel is not muted (`bell.slash` icon in the sidebar). Use **Channels → Send Test Notification** (or right-click a channel → **Send Test Notification**) to verify banner delivery in one click. Notifications are suppressed only for the currently focused active tab when the GV MultiChat window is in the foreground; background tabs still notify.
 - **Camera / microphone calls:** When a trusted channel requests camera or microphone access, confirm the in-app prompt and grant macOS permissions under **System Settings → Privacy & Security → Camera / Microphone**.
 - **Single instance & session storage:** Always launch a single instance (`open dist/GVMultiChat.app`) rather than `open -n`, so concurrent processes do not race on `~/Library/Application Support/GVMultiChat/accounts.json` or `WKWebsiteDataStore` directories.
 - **Corrupted `accounts.json`:** If `accounts.json` cannot be decoded, GV MultiChat automatically backs it up as `accounts.corrupt-<timestamp>-<id>.json` in `~/Library/Application Support/GVMultiChat/` and restores default channels.

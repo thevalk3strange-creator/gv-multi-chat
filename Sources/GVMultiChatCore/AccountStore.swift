@@ -22,6 +22,11 @@ public struct AccountStore: Sendable {
     }
 
     public static func defaultStorageURL(fileManager: FileManager = .default) -> URL {
+        if let customDir = ProcessInfo.processInfo.environment["GVMULTICHAT_DATA_DIR"],
+           !customDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return URL(fileURLWithPath: customDir, isDirectory: true)
+                .appendingPathComponent("accounts.json")
+        }
         let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
         return appSupport

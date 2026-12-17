@@ -153,7 +153,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
     private let accountProvider: () -> ChatAccount?
     private let onUnreadSignal: (UUID, String?, Int) -> Void
-    private let onWebNotification: (UUID, String, String) -> Void
+    private let onWebNotification: (UUID, WebNotificationSignal) -> Void
     private let onOpenPopup: (UUID, WKWebView) -> Void
     private let onStatusMessage: (String, Bool) -> Void
     private let onNavigationStateChange: (UUID, WebNavigationState) -> Void
@@ -169,7 +169,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         accountID: UUID,
         accountProvider: @escaping () -> ChatAccount?,
         onUnreadSignal: @escaping (UUID, String?, Int) -> Void,
-        onWebNotification: @escaping (UUID, String, String) -> Void,
+        onWebNotification: @escaping (UUID, WebNotificationSignal) -> Void,
         onOpenPopup: @escaping (UUID, WKWebView) -> Void,
         onStatusMessage: @escaping (String, Bool) -> Void,
         onNavigationStateChange: @escaping (UUID, WebNavigationState) -> Void
@@ -258,7 +258,6 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         didReceive message: WKScriptMessage
     ) {
         guard message.name == WebViewScripts.bridgeHandlerName,
-              message.frameInfo.isMainFrame,
               message.webView === observedWebView,
               let dict = message.body as? [String: Any],
               let type = dict["type"] as? String else {
@@ -267,6 +266,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
         switch type {
         case "unread":
+            guard message.frameInfo.isMainFrame else { return }
             let title = dict["title"] as? String
             let rawDomCount = (dict["domCount"] as? NSNumber)?.intValue ?? 0
             let clampedDomCount = min(max(0, rawDomCount), UnreadTitleParser.maxUnreadCount)
@@ -275,7 +275,12 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         case "notification":
             let title = dict["title"] as? String ?? ""
             let body = dict["body"] as? String ?? ""
-            onWebNotification(accountID, title, body)
+            let tag = dict["tag"] as? String ?? ""
+            let notificationId = dict["notificationId"] as? String ?? ""
+            onWebNotification(
+                accountID,
+                WebNotificationSignal(title: title, body: body, tag: tag, notificationId: notificationId)
+            )
         default:
             break
         }

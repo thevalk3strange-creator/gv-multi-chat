@@ -1,0 +1,990 @@
+import Foundation
+import UserNotifications
+
+/// Notification category and action identifiers registered with `UNUserNotificationCenter`.
+public enum NotificationCategoryConfig {
+    public static let categoryIdentifier = "GV_CHAT_MESSAGE"
+    public static let replyActionIdentifier = "GV_REPLY_ACTION"
+    public static let muteActionIdentifier = "GV_MUTE_ACCOUNT_ACTION"
+
+    public static func makeCategories() -> Set<UNNotificationCategory> {
+        let replyAction = UNTextInputNotificationAction(
+            identifier: replyActionIdentifier,
+            title: "Reply",
+            options: [],
+            textInputButtonTitle: "Send",
+            textInputPlaceholder: "Type a reply..."
+        )
+        let muteAction = UNNotificationAction(
+            identifier: muteActionIdentifier,
+            title: "Mute Account",
+            options: []
+        )
+        let category = UNNotificationCategory(
+            identifier: categoryIdentifier,
+            actions: [replyAction, muteAction],
+            intentIdentifiers: [],
+            options: []
+        )
+        return [category]
+    }
+}
+
+/// Signal emitted by the injected `window.Notification` shim inside a `WKWebView`.
+public struct WebNotificationSignal: Equatable, Sendable {
+    public let title: String
+    public let body: String
+    public let tag: String
+    public let notificationId: String
+
+    public init(title: String, body: String, tag: String = "", notificationId: String = "") {
+        self.title = title
+        self.body = body
+        self.tag = tag
+        self.notificationId = notificationId
+    }
+}
+
+/// Metadata attached to every delivered macOS notification so Quick Reply and click-through
+/// route strictly to the originating account and conversation.
+public struct NotificationPayload: Codable, Equatable, Sendable {
+    public enum UserInfoKey {
+        public static let accountID = "accountID"
+        public static let notificationTitle = "notificationTitle"
+        public static let notificationTag = "notificationTag"
+        public static let channelTemplate = "channelTemplate"
+        public static let notificationId = "notificationId"
+        public static let isUnreadSummary = "isUnreadSummary"
+    }
+
+    public let accountID: UUID
+    public let notificationTitle: String
+    public let notificationTag: String
+    public let channelTemplate: String
+    public let notificationId: String
+    public let isUnreadSummary: Bool
+
+    public init(
+        accountID: UUID,
+        notificationTitle: String,
+        notificationTag: String = "",
+        channelTemplate: String,
+        notificationId: String = "",
+        isUnreadSummary: Bool = false
+    ) {
+        self.accountID = accountID
+        self.notificationTitle = notificationTitle
+        self.notificationTag = notificationTag
+        self.channelTemplate = channelTemplate
+        self.notificationId = notificationId
+        self.isUnreadSummary = isUnreadSummary
+    }
+
+    public init?(userInfo: [AnyHashable: Any]) {
+        guard let rawAccountID = userInfo[UserInfoKey.accountID] as? String,
+              let accountID = UUID(uuidString: rawAccountID) else {
+            return nil
+        }
+        let title = userInfo[UserInfoKey.notificationTitle] as? String ?? ""
+        let tag = userInfo[UserInfoKey.notificationTag] as? String ?? ""
+        let template = userInfo[UserInfoKey.channelTemplate] as? String ?? ChannelTemplate.custom.rawValue
+        let notificationId = userInfo[UserInfoKey.notificationId] as? String ?? ""
+        let isUnreadSummary = (userInfo[UserInfoKey.isUnreadSummary] as? Bool)
+            ?? (userInfo[UserInfoKey.isUnreadSummary] as? NSNumber)?.boolValue
+            ?? false
+
+        self.init(
+            accountID: accountID,
+            notificationTitle: title,
+            notificationTag: tag,
+            channelTemplate: template,
+            notificationId: notificationId,
+            isUnreadSummary: isUnreadSummary
+        )
+    }
+
+    public func toUserInfo() -> [String: Any] {
+        [
+            UserInfoKey.accountID: accountID.uuidString,
+            UserInfoKey.notificationTitle: notificationTitle,
+            UserInfoKey.notificationTag: notificationTag,
+            UserInfoKey.channelTemplate: channelTemplate,
+            UserInfoKey.notificationId: notificationId,
+            UserInfoKey.isUnreadSummary: isUnreadSummary
+        ]
+    }
+
+    public func apply(to content: UNMutableNotificationContent) {
+        content.categoryIdentifier = NotificationCategoryConfig.categoryIdentifier
+        content.userInfo = toUserInfo()
+    }
+}
+
+/// Determines whether a desktop notification should be delivered given mute, app activity,
+/// and active-tab focus state.
+public enum NotificationDeliveryPolicy {
+    public static func shouldDeliver(
+        isAccountMuted: Bool,
+        isAppActive: Bool,
+        isSelectedAccount: Bool
+    ) -> Bool {
+        guard !isAccountMuted else { return false }
+        if !isAppActive {
+            return true
+        }
+        // Keep notifying for background/non-selected channels even while GV MultiChat is active.
+        return !isSelectedAccount
+    }
+}
+
+/// Coordinates startup-settle suppression and smart deduplication between Web Notifications
+/// and unread-count delta fallback notifications.
+public struct UnreadNotificationGate: Sendable {
+    public let settleInterval: TimeInterval
+    public let webDedupInterval: TimeInterval
+    public let unreadDedupInterval: TimeInterval
+
+    private struct WebKey: Hashable, Sendable {
+        let accountID: UUID
+        let title: String
+        let body: String
+    }
+
+    private var monitorStartedAt: [UUID: Date] = [:]
+    private var recentWebByKey: [WebKey: Date] = [:]
+    private var lastNotificationByAccount: [UUID: Date] = [:]
+
+    public init(
+        settleInterval: TimeInterval = 5.0,
+        webDedupInterval: TimeInterval = 1.5,
+        unreadDedupInterval: TimeInterval = 2.0
+    ) {
+        self.settleInterval = settleInterval
+        self.webDedupInterval = webDedupInterval
+        self.unreadDedupInterval = unreadDedupInterval
+    }
+
+    public mutating func markMonitorStarted(for accountID: UUID, at now: Date = Date()) {
+        if monitorStartedAt[accountID] == nil {
+            monitorStartedAt[accountID] = now
+        }
+    }
+
+    public mutating func reset(for accountID: UUID) {
+        monitorStartedAt.removeValue(forKey: accountID)
+        lastNotificationByAccount.removeValue(forKey: accountID)
+        recentWebByKey = recentWebByKey.filter { $0.key.accountID != accountID }
+    }
+
+    public mutating func shouldDeliverWebNotification(
+        accountID: UUID,
+        title: String,
+        body: String,
+        at now: Date = Date()
+    ) -> Bool {
+        let key = WebKey(accountID: accountID, title: title, body: body)
+        if let previous = recentWebByKey[key], now.timeIntervalSince(previous) < webDedupInterval {
+            return false
+        }
+        recentWebByKey[key] = now
+        lastNotificationByAccount[accountID] = now
+        pruneExpiredWebKeys(now: now)
+        return true
+    }
+
+    public mutating func shouldDeliverUnreadDelta(
+        accountID: UUID,
+        previousCount: Int,
+        newCount: Int,
+        at now: Date = Date()
+    ) -> Bool {
+        guard newCount > previousCount else { return false }
+
+        if let started = monitorStartedAt[accountID],
+           now.timeIntervalSince(started) < settleInterval {
+            return false
+        }
+
+        if let lastNotified = lastNotificationByAccount[accountID],
+           now.timeIntervalSince(lastNotified) < unreadDedupInterval {
+            return false
+        }
+
+        lastNotificationByAccount[accountID] = now
+        return true
+    }
+
+    private mutating func pruneExpiredWebKeys(now: Date) {
+        guard recentWebByKey.count > 64 else { return }
+        recentWebByKey = recentWebByKey.filter { now.timeIntervalSince($0.value) < webDedupInterval }
+    }
+}
+
+/// Snapshot of the currently active conversation inside a channel's `WKWebView`.
+public struct ActiveConversationSnapshot: Codable, Equatable, Sendable {
+    public let headerCandidates: [String]
+    public let pageTitle: String
+    public let currentURL: String
+    public let hasVisibleComposer: Bool
+    public let composerKind: String
+    public let isListOrHomeOnly: Bool
+
+    public init(
+        headerCandidates: [String],
+        pageTitle: String = "",
+        currentURL: String = "",
+        hasVisibleComposer: Bool,
+        composerKind: String = "none",
+        isListOrHomeOnly: Bool = false
+    ) {
+        self.headerCandidates = headerCandidates
+        self.pageTitle = pageTitle
+        self.currentURL = currentURL
+        self.hasVisibleComposer = hasVisibleComposer
+        self.composerKind = composerKind
+        self.isListOrHomeOnly = isListOrHomeOnly
+    }
+
+    public init?(dictionary: [String: Any]) {
+        let headers = (dictionary["headerCandidates"] as? [Any])?.compactMap { $0 as? String } ?? []
+        let pageTitle = dictionary["pageTitle"] as? String ?? ""
+        let currentURL = dictionary["currentURL"] as? String ?? ""
+        let hasComposer = (dictionary["hasVisibleComposer"] as? Bool)
+            ?? (dictionary["hasVisibleComposer"] as? NSNumber)?.boolValue
+            ?? false
+        let composerKind = dictionary["composerKind"] as? String ?? "none"
+        let isListOrHome = (dictionary["isListOrHomeOnly"] as? Bool)
+            ?? (dictionary["isListOrHomeOnly"] as? NSNumber)?.boolValue
+            ?? false
+
+        self.init(
+            headerCandidates: headers,
+            pageTitle: pageTitle,
+            currentURL: currentURL,
+            hasVisibleComposer: hasComposer,
+            composerKind: composerKind,
+            isListOrHomeOnly: isListOrHome
+        )
+    }
+}
+
+/// Result of attempting to insert and submit a quick reply in the page DOM.
+public struct QuickReplyExecutionResult: Equatable, Sendable {
+    public let ok: Bool
+    public let reason: String
+    public let method: String
+
+    public init(ok: Bool, reason: String = "", method: String = "") {
+        self.ok = ok
+        self.reason = reason
+        self.method = method
+    }
+
+    public init?(dictionary: [String: Any]) {
+        let ok = (dictionary["ok"] as? Bool)
+            ?? (dictionary["ok"] as? NSNumber)?.boolValue
+            ?? false
+        let reason = dictionary["reason"] as? String ?? ""
+        let method = dictionary["method"] as? String ?? ""
+        self.init(ok: ok, reason: reason, method: method)
+    }
+}
+
+public enum QuickReplyUncertaintyReason: String, Equatable, Sendable {
+    case emptyReply
+    case unreadSummaryWithoutSender
+    case missingSenderTitle
+    case genericSenderTitle
+    case noLoadedWebView
+    case noVisibleComposer
+    case listOrHomeView
+    case missingConversationHeader
+    case headerMismatch
+    case composerHasDraft
+    case submissionFailed
+
+    public var userMessage: String {
+        switch self {
+        case .emptyReply:
+            return "Reply was empty."
+        case .unreadSummaryWithoutSender:
+            return "Notification was a channel unread summary without a specific conversation."
+        case .missingSenderTitle:
+            return "Notification did not specify a sender or conversation title."
+        case .genericSenderTitle:
+            return "Notification title was too generic to identify a specific conversation."
+        case .noLoadedWebView:
+            return "Channel web view is not loaded yet."
+        case .noVisibleComposer:
+            return "No active message composer was found in the current view."
+        case .listOrHomeView:
+            return "Channel appears to be on a list or home view rather than an open chat."
+        case .missingConversationHeader:
+            return "Could not read the active conversation header to verify the recipient."
+        case .headerMismatch:
+            return "Active chat did not match the notification sender."
+        case .composerHasDraft:
+            return "Composer already contained an unsent draft."
+        case .submissionFailed:
+            return "Could not confirm automatic submission in the web composer."
+        }
+    }
+}
+
+public enum ConversationMatchResult: Equatable, Sendable {
+    case matched(matchedHeader: String)
+    case uncertain(reason: QuickReplyUncertaintyReason)
+    case mismatch(expected: String, observedHeaders: [String])
+
+    public var isMatched: Bool {
+        if case .matched = self { return true }
+        return false
+    }
+}
+
+/// Evaluates whether the open conversation in a channel's `WKWebView` safely matches
+/// the notification's sender/conversation before any quick reply text is inserted or sent.
+public enum ConversationMatcher {
+    private static let genericTitles: Set<String> = [
+        "zalo", "zalo oa", "messenger", "facebook", "facebook messenger", "lark",
+        "feishu", "pancake", "telegram", "whatsapp", "discord", "slack",
+        "instagram", "tiktok", "tiktok shop", "threads", "microsoft teams",
+        "teams", "gmail", "x", "youtube", "meta business", "shopee", "shopee seller",
+        "lazada", "lazada seller", "custom website",
+        "new message", "new messages", "unread message", "unread messages",
+        "message", "messages", "chat", "chats", "inbox", "home", "notifications",
+        "notification", "tin nhắn", "tin nhắn mới", "thông báo", "trang chủ",
+        "direct messages", "all messages", "tất cả tin nhắn"
+    ]
+
+    private static let leadingTitlePrefixes: [String] = [
+        "new message from ",
+        "new direct message from ",
+        "direct message from ",
+        "message from ",
+        "tin nhắn mới từ ",
+        "tin nhắn từ ",
+        "bạn có tin nhắn mới từ "
+    ]
+
+    private static let trailingTitleSuffixes: [String] = [
+        " sent you a message",
+        " sent a message",
+        " sent you a photo",
+        " sent you a sticker",
+        " sent you a voice message",
+        " mentioned you",
+        " đã gửi cho bạn một tin nhắn",
+        " đã gửi một tin nhắn",
+        " đã gửi tin nhắn",
+        " đã gửi một ảnh",
+        " đã nhắc đến bạn"
+    ]
+
+    private static let leadingCountRegex = try! NSRegularExpression(
+        pattern: #"^\s*[\(\[]\s*[0-9][0-9,]*\+?\s*[\)\]]\s*"#
+    )
+
+    public static func evaluate(
+        payload: NotificationPayload,
+        snapshot: ActiveConversationSnapshot,
+        accountName: String,
+        templateDisplayName: String
+    ) -> ConversationMatchResult {
+        if payload.isUnreadSummary {
+            return .uncertain(reason: .unreadSummaryWithoutSender)
+        }
+
+        let trimmedTitle = payload.notificationTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedTitle.isEmpty {
+            return .uncertain(reason: .missingSenderTitle)
+        }
+
+        let senderCandidates = normalizedSenderCandidates(
+            from: trimmedTitle,
+            templateDisplayName: templateDisplayName
+        )
+        if senderCandidates.isEmpty {
+            return .uncertain(reason: .genericSenderTitle)
+        }
+
+        if snapshot.isListOrHomeOnly {
+            return .uncertain(reason: .listOrHomeView)
+        }
+
+        if !snapshot.hasVisibleComposer {
+            return .uncertain(reason: .noVisibleComposer)
+        }
+
+        let observedPairs: [(raw: String, normalized: String)] = snapshot.headerCandidates.compactMap { raw in
+            let normalized = normalizeText(raw)
+            guard !normalized.isEmpty,
+                  !isGenericTitle(normalized, templateDisplayName: templateDisplayName),
+                  normalized != normalizeText(accountName) || senderCandidates.contains(normalized) else {
+                return nil
+            }
+            return (raw.trimmingCharacters(in: .whitespacesAndNewlines), normalized)
+        }
+
+        if observedPairs.isEmpty {
+            return .uncertain(reason: .missingConversationHeader)
+        }
+
+        for pair in observedPairs {
+            for sender in senderCandidates {
+                if headersMatch(observed: pair.normalized, sender: sender) {
+                    return .matched(matchedHeader: pair.raw)
+                }
+            }
+        }
+
+        return .mismatch(
+            expected: trimmedTitle,
+            observedHeaders: observedPairs.map(\.raw)
+        )
+    }
+
+    public static func normalizedSenderCandidates(
+        from notificationTitle: String,
+        templateDisplayName: String = ""
+    ) -> [String] {
+        var rawVariants: [String] = []
+        let stripped = stripLeadingUnreadCount(notificationTitle)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return [] }
+
+        rawVariants.append(stripped)
+
+        let lowerStripped = stripped.lowercased()
+        for prefix in leadingTitlePrefixes where lowerStripped.hasPrefix(prefix) {
+            rawVariants.append(String(stripped.dropFirst(prefix.count)))
+        }
+        for suffix in trailingTitleSuffixes where lowerStripped.hasSuffix(suffix) {
+            rawVariants.append(String(stripped.dropLast(suffix.count)))
+        }
+
+        // Discord/Slack style: "Alice (#general, Server)" -> ["Alice", "#general"]
+        if let parenStart = stripped.firstIndex(of: "("),
+           let parenEnd = stripped.lastIndex(of: ")"),
+           parenStart < parenEnd {
+            let beforeParen = String(stripped[..<parenStart]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !beforeParen.isEmpty {
+                rawVariants.append(beforeParen)
+            }
+            let inside = String(stripped[stripped.index(after: parenStart)..<parenEnd])
+            for part in inside.split(separator: ",") {
+                let cleaned = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                if cleaned.hasPrefix("#") || cleaned.count >= 3 {
+                    rawVariants.append(cleaned)
+                }
+            }
+        }
+
+        // "Channel — Sender" or "Sender: Preview"
+        for separator in [" — ", " - ", " | "] {
+            if stripped.contains(separator) {
+                for segment in stripped.components(separatedBy: separator) {
+                    let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        rawVariants.append(trimmed)
+                    }
+                }
+            }
+        }
+
+        var unique: [String] = []
+        var seen: Set<String> = []
+        for variant in rawVariants {
+            let normalized = normalizeText(variant)
+            guard normalized.count >= 2,
+                  !isGenericTitle(normalized, templateDisplayName: templateDisplayName),
+                  seen.insert(normalized).inserted else {
+                continue
+            }
+            unique.append(normalized)
+        }
+        return unique
+    }
+
+    public static func normalizeText(_ text: String) -> String {
+        let nfc = text.precomposedStringWithCanonicalMapping
+        let stripped = stripLeadingUnreadCount(nfc)
+        let components = stripped
+            .lowercased()
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+        return components.joined(separator: " ")
+    }
+
+    private static func stripLeadingUnreadCount(_ text: String) -> String {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return leadingCountRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+    }
+
+    private static func isGenericTitle(_ normalized: String, templateDisplayName: String) -> Bool {
+        if genericTitles.contains(normalized) {
+            return true
+        }
+        let normalizedTemplate = templateDisplayName
+            .precomposedStringWithCanonicalMapping
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return !normalizedTemplate.isEmpty && normalized == normalizedTemplate
+    }
+
+    private static func headersMatch(observed: String, sender: String) -> Bool {
+        if observed == sender {
+            return true
+        }
+
+        let observedTokens = tokenList(observed)
+        let senderTokens = tokenList(sender)
+        guard !observedTokens.isEmpty, !senderTokens.isEmpty else {
+            return false
+        }
+
+        // Allow contiguous token-sequence containment only when the shorter candidate has >= 3 chars
+        // so short names like "An" never match "Andy".
+        let (shorterTokens, longerTokens, shorterCharCount) =
+            observedTokens.count <= senderTokens.count
+            ? (observedTokens, senderTokens, observed.count)
+            : (senderTokens, observedTokens, sender.count)
+
+        guard shorterCharCount >= 3 else {
+            return false
+        }
+
+        return containsContiguousSlice(shorterTokens, in: longerTokens)
+    }
+
+    private static func tokenList(_ normalized: String) -> [String] {
+        normalized
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+    }
+
+    private static func containsContiguousSlice(_ needle: [String], in haystack: [String]) -> Bool {
+        guard !needle.isEmpty, needle.count <= haystack.count else { return false }
+        let limit = haystack.count - needle.count
+        for start in 0...limit {
+            if Array(haystack[start..<(start + needle.count)]) == needle {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// Generates safe, injection-resistant JavaScript snippets for inspecting active chat
+/// headers, triggering stored Web Notification click callbacks, and submitting quick replies.
+public enum QuickReplyScriptBuilder {
+    /// Produces a JSON-encoded JavaScript string literal safe for inline script embedding
+    /// (preserves Vietnamese diacritics & emoji, escapes quotes, newlines, `</script>`, and U+2028/U+2029).
+    public static func jsStringLiteral(_ value: String) -> String {
+        let encodedData = (try? JSONEncoder().encode(value)) ?? Data("\"\"".utf8)
+        var literal = String(decoding: encodedData, as: UTF8.self)
+        literal = literal.replacingOccurrences(of: "</", with: "<\\/")
+        literal = literal.replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+        literal = literal.replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        return literal
+    }
+
+    public static func triggerNotificationClickJS(
+        notificationId: String,
+        tag: String,
+        title: String
+    ) -> String {
+        """
+        (function () {
+          try {
+            if (typeof window.__gvTriggerNotificationClick === 'function') {
+              return Boolean(window.__gvTriggerNotificationClick(\(jsStringLiteral(notificationId)), \(jsStringLiteral(tag)), \(jsStringLiteral(title))));
+            }
+          } catch (_) {}
+          return false;
+        })();
+        """
+    }
+
+    public static func inspectActiveConversationJS(for template: ChannelTemplate) -> String {
+        let templateLiteral = jsStringLiteral(template.rawValue)
+        return """
+        (function () {
+          var template = \(templateLiteral);
+          function isVisible(el) {
+            if (!el) return false;
+            if (el.closest && el.closest('[aria-hidden="true"]')) return false;
+            if (el.getClientRects().length === 0) return false;
+            var rect = el.getBoundingClientRect();
+            if (rect.width < 2 || rect.height < 2) return false;
+            var style = window.getComputedStyle(el);
+            return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+          }
+
+          function isSearchInput(el) {
+            if (!el) return true;
+            if (el.tagName === 'INPUT' && (el.type === 'search' || el.type === 'password' || el.type === 'checkbox' || el.type === 'radio')) return true;
+            var attrs = [
+              el.getAttribute && el.getAttribute('aria-label'),
+              el.getAttribute && el.getAttribute('placeholder'),
+              el.getAttribute && el.getAttribute('name'),
+              el.getAttribute && el.getAttribute('data-testid'),
+              el.getAttribute && el.getAttribute('data-qa')
+            ].filter(Boolean).join(' ').toLowerCase();
+            return /\\b(search|tìm kiếm|tim kiem|filter|lọc)\\b/.test(attrs) || attrs.indexOf('search') !== -1 || attrs.indexOf('tìm') !== -1;
+          }
+
+          function isEditableComposer(el) {
+            if (!el || !isVisible(el) || isSearchInput(el)) return false;
+            if (el.disabled || el.readOnly) return false;
+            if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
+            if (el.tagName === 'TEXTAREA') return true;
+            if (el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') === 'true')) return true;
+            if (el.getAttribute && el.getAttribute('role') === 'textbox') return true;
+            return false;
+          }
+
+          var siteHeaderSelectors = {
+            zalo: ['#header .header-title', '[data-id="div_Header_Title"]', '.chat-header .title', 'header .truncate', 'header h1', 'header h2'],
+            zaloOA: ['.conv-header .name', '.chat-header .name', '.header-title', 'header h1', 'header h2'],
+            messenger: ['[role="main"] h1', '[role="main"] header [role="heading"]', '[role="main"] header a[role="link"] span'],
+            lark: ['[class*="chat-header"] [class*="name"]', '[class*="chatWindow_header"] [class*="name"]', '[data-testid*="chat-header"] [class*="name"]', '.header-title'],
+            pancake: ['.conversation-header [class*="name"]', '[class*="customer-name"]', '[class*="chat-header"] [class*="name"]', 'header .title'],
+            telegram: ['.ChatInfo .title', '.top .peer-title', '#MiddleColumn .top .title', '.chat-info .user-title'],
+            whatsapp: ['#main header span[title]', '#main header [data-testid="conversation-info-header-chat-title"]'],
+            discord: ['main header h1', 'h1[class*="title"]', '[aria-label*="Channel header" i] h1'],
+            slack: ['[data-qa="channel_name"]', '.p-view_header__channel_title', '[data-qa="view_header"] [data-qa*="name"]'],
+            instagram: ['[role="main"] header h1', '[role="main"] header a span', 'main header a'],
+            tiktok: ['[data-e2e="chat-header"] h1', '[data-e2e="chat-header"] span', '[class*="ChatHeader"] [class*="name"]'],
+            tiktokShop: ['[class*="chat-header"] [class*="name"]', '[class*="customer-name"]', 'header h2'],
+            threads: ['main header h1', 'main header span'],
+            teams: ['[data-tid="chat-title"]', '[data-tid="channel-header"] h2', 'h2[data-tid]']
+          };
+
+          var siteComposerSelectors = {
+            zalo: ['#richInput', '#input_line_0', '[data-id="div_Input_Msg"] [contenteditable="true"]', 'div[contenteditable="true"]'],
+            zaloOA: ['textarea', 'div[contenteditable="true"]', '[role="textbox"]'],
+            messenger: ['[role="main"] div[role="textbox"][contenteditable="true"]', 'div[aria-label*="Message" i][contenteditable="true"]', 'div[aria-label*="Tin nhắn" i][contenteditable="true"]'],
+            lark: ['.lark-editor [contenteditable="true"]', 'div[contenteditable="true"][class*="editor"]', 'div[role="textbox"][contenteditable="true"]'],
+            pancake: ['textarea', 'div[contenteditable="true"]', '[role="textbox"]'],
+            telegram: ['#editable-message-text', '.input-message-input[contenteditable="true"]', 'div[contenteditable="true"][data-placeholder]'],
+            whatsapp: ['#main footer div[contenteditable="true"][role="textbox"]', 'div[contenteditable="true"][data-tab="10"]'],
+            discord: ['div[role="textbox"][data-slate-editor="true"]', 'div[role="textbox"][aria-label*="Message" i]'],
+            slack: ['[data-qa="message_input"] div[contenteditable="true"]', '.ql-editor[contenteditable="true"]'],
+            instagram: ['main div[role="textbox"][contenteditable="true"]', 'main textarea'],
+            tiktok: ['div[contenteditable="true"]', 'textarea'],
+            tiktokShop: ['textarea', 'div[contenteditable="true"]'],
+            threads: ['div[role="textbox"][contenteditable="true"]', 'textarea'],
+            teams: ['div[role="textbox"][contenteditable="true"]', 'div[data-tid="ckeditor"] [contenteditable="true"]']
+          };
+
+          var genericHeaders = [
+            '[role="main"] header h1',
+            '[role="main"] header h2',
+            '[role="main"] header [role="heading"]',
+            '#main header h1',
+            '#main header h2',
+            'main header h1',
+            'main header h2',
+            'header h1',
+            'header h2'
+          ];
+
+          var headerSelectors = (siteHeaderSelectors[template] || []).concat(genericHeaders);
+          var seen = Object.create(null);
+          var headerCandidates = [];
+          for (var i = 0; i < headerSelectors.length; i++) {
+            var nodes = document.querySelectorAll(headerSelectors[i]);
+            for (var j = 0; j < nodes.length && j < 10; j++) {
+              var node = nodes[j];
+              if (!isVisible(node)) continue;
+              var text = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
+              if (!text || text.length > 140 || seen[text]) continue;
+              seen[text] = true;
+              headerCandidates.push(text);
+            }
+          }
+
+          var composerSelectors = (siteComposerSelectors[template] || []).concat([
+            '[role="main"] div[role="textbox"][contenteditable="true"]',
+            '[role="main"] div[contenteditable="true"]',
+            '[role="main"] textarea',
+            'main div[role="textbox"][contenteditable="true"]',
+            'footer div[contenteditable="true"]',
+            'footer textarea',
+            'div[role="textbox"][contenteditable="true"]',
+            'div[contenteditable="true"]',
+            'textarea'
+          ]);
+
+          var composer = null;
+          for (var k = 0; k < composerSelectors.length; k++) {
+            var cNodes = document.querySelectorAll(composerSelectors[k]);
+            for (var m = 0; m < cNodes.length; m++) {
+              if (isEditableComposer(cNodes[m])) {
+                composer = cNodes[m];
+                break;
+              }
+            }
+            if (composer) break;
+          }
+
+          var composerKind = 'none';
+          if (composer) {
+            composerKind = composer.tagName === 'TEXTAREA' ? 'textarea' : 'contenteditable';
+          }
+
+          var hasLoginForm = Boolean(document.querySelector('input[type="password"]'));
+          return {
+            headerCandidates: headerCandidates,
+            pageTitle: document.title || '',
+            currentURL: window.location.href || '',
+            hasVisibleComposer: Boolean(composer),
+            composerKind: composerKind,
+            isListOrHomeOnly: !composer || hasLoginForm
+          };
+        })();
+        """
+    }
+
+    /// Async JS function body intended for `WKWebView.callAsyncJavaScript(_:arguments:)`
+    /// with arguments `["replyText": String, "template": String]`.
+    public static let insertAndSubmitReplyAsyncScript: String = #"""
+    function isVisible(el) {
+      if (!el) return false;
+      if (el.closest && el.closest('[aria-hidden="true"]')) return false;
+      if (el.getClientRects().length === 0) return false;
+      var rect = el.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) return false;
+      var style = window.getComputedStyle(el);
+      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+    }
+
+    function isSearchInput(el) {
+      if (!el) return true;
+      if (el.tagName === 'INPUT' && (el.type === 'search' || el.type === 'password' || el.type === 'checkbox' || el.type === 'radio')) return true;
+      var attrs = [
+        el.getAttribute && el.getAttribute('aria-label'),
+        el.getAttribute && el.getAttribute('placeholder'),
+        el.getAttribute && el.getAttribute('name'),
+        el.getAttribute && el.getAttribute('data-testid'),
+        el.getAttribute && el.getAttribute('data-qa')
+      ].filter(Boolean).join(' ').toLowerCase();
+      return /\b(search|tìm kiếm|tim kiem|filter|lọc)\b/.test(attrs) || attrs.indexOf('search') !== -1 || attrs.indexOf('tìm') !== -1;
+    }
+
+    function isEditableComposer(el) {
+      if (!el || !isVisible(el) || isSearchInput(el)) return false;
+      if (el.disabled || el.readOnly) return false;
+      if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
+      if (el.tagName === 'TEXTAREA') return true;
+      if (el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') === 'true')) return true;
+      if (el.getAttribute && el.getAttribute('role') === 'textbox') return true;
+      return false;
+    }
+
+    var siteComposerSelectors = {
+      zalo: ['#richInput', '#input_line_0', '[data-id="div_Input_Msg"] [contenteditable="true"]', 'div[contenteditable="true"]'],
+      zaloOA: ['textarea', 'div[contenteditable="true"]', '[role="textbox"]'],
+      messenger: ['[role="main"] div[role="textbox"][contenteditable="true"]', 'div[aria-label*="Message" i][contenteditable="true"]', 'div[aria-label*="Tin nhắn" i][contenteditable="true"]'],
+      lark: ['.lark-editor [contenteditable="true"]', 'div[contenteditable="true"][class*="editor"]', 'div[role="textbox"][contenteditable="true"]'],
+      pancake: ['textarea', 'div[contenteditable="true"]', '[role="textbox"]'],
+      telegram: ['#editable-message-text', '.input-message-input[contenteditable="true"]', 'div[contenteditable="true"][data-placeholder]'],
+      whatsapp: ['#main footer div[contenteditable="true"][role="textbox"]', 'div[contenteditable="true"][data-tab="10"]'],
+      discord: ['div[role="textbox"][data-slate-editor="true"]', 'div[role="textbox"][aria-label*="Message" i]'],
+      slack: ['[data-qa="message_input"] div[contenteditable="true"]', '.ql-editor[contenteditable="true"]'],
+      instagram: ['main div[role="textbox"][contenteditable="true"]', 'main textarea'],
+      tiktok: ['div[contenteditable="true"]', 'textarea'],
+      tiktokShop: ['textarea', 'div[contenteditable="true"]'],
+      threads: ['div[role="textbox"][contenteditable="true"]', 'textarea'],
+      teams: ['div[role="textbox"][contenteditable="true"]', 'div[data-tid="ckeditor"] [contenteditable="true"]']
+    };
+
+    var composerSelectors = (siteComposerSelectors[template] || []).concat([
+      '[role="main"] div[role="textbox"][contenteditable="true"]',
+      '[role="main"] div[contenteditable="true"]',
+      '[role="main"] textarea',
+      'main div[role="textbox"][contenteditable="true"]',
+      'footer div[contenteditable="true"]',
+      'footer textarea',
+      'div[role="textbox"][contenteditable="true"]',
+      'div[contenteditable="true"]',
+      'textarea'
+    ]);
+
+    var composer = null;
+    for (var i = 0; i < composerSelectors.length; i++) {
+      var nodes = document.querySelectorAll(composerSelectors[i]);
+      for (var j = 0; j < nodes.length; j++) {
+        if (isEditableComposer(nodes[j])) {
+          composer = nodes[j];
+          break;
+        }
+      }
+      if (composer) break;
+    }
+
+    if (!composer) {
+      return { ok: false, reason: 'noVisibleComposer', method: '' };
+    }
+
+    function readComposerText(el) {
+      if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+        return String(el.value || '');
+      }
+      return String(el.textContent || '').replace(/\u200B/g, '');
+    }
+
+    if (readComposerText(composer).trim().length > 0) {
+      return { ok: false, reason: 'composerHasDraft', method: '' };
+    }
+
+    composer.focus();
+
+    if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+      var proto = composer.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && typeof desc.set === 'function') {
+        desc.set.call(composer, replyText);
+      } else {
+        composer.value = replyText;
+      }
+      composer.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: replyText }));
+      composer.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: false, inputType: 'insertText', data: replyText }));
+      composer.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+      var selection = window.getSelection();
+      if (selection) {
+        var range = document.createRange();
+        range.selectNodeContents(composer);
+        range.collapse(false);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+
+      // 1. Prefer WebKit's native execCommand('insertText') which fires trusted beforeinput/input for DraftJS, Quill, Lexical, Slate, Zalo, Telegram, WhatsApp.
+      try {
+        document.execCommand('insertText', false, replyText);
+      } catch (_) {}
+
+      // 2. Fallback to synthetic beforeinput for editors ignoring execCommand.
+      if (readComposerText(composer).trim().length === 0) {
+        try {
+          composer.dispatchEvent(new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            inputType: 'insertText',
+            data: replyText
+          }));
+        } catch (_) {}
+      }
+
+      // 3. Final fallback: set textContent and notify via InputEvent.
+      if (readComposerText(composer).trim().length === 0) {
+        composer.textContent = replyText;
+        try {
+          composer.dispatchEvent(new InputEvent('input', {
+            bubbles: true,
+            cancelable: false,
+            inputType: 'insertText',
+            data: replyText
+          }));
+        } catch (_) {
+          composer.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      }
+    }
+
+    await new Promise(function (resolve) { setTimeout(resolve, 60); });
+
+    if (readComposerText(composer).trim().length === 0) {
+      return { ok: false, reason: 'submissionFailed', method: 'insert_empty' };
+    }
+
+    var siteSendSelectors = {
+      zalo: ['[data-id="btn_Send_Msg"]', '.send-msg-btn', 'button[title*="Gửi" i]', 'button[title*="Send" i]'],
+      zaloOA: ['button[type="submit"]', 'button[aria-label*="Gửi" i]', 'button[aria-label*="Send" i]'],
+      messenger: ['[role="main"] div[aria-label*="Press enter to send" i][role="button"]', '[role="main"] div[aria-label*="Send" i][role="button"]', '[role="main"] button[aria-label*="Send" i]'],
+      telegram: ['button.btn-send', 'button[aria-label*="Send" i]'],
+      whatsapp: ['#main footer button[data-testid="compose-btn-send"]', '#main footer button[aria-label="Send"]'],
+      slack: ['[data-qa="texty_send_button"]'],
+      teams: ['button[data-tid="send-button"]', 'button[name="send"]']
+    };
+
+    var sendSelectors = (siteSendSelectors[template] || []).concat([
+      'button[data-testid*="send" i]',
+      'button[aria-label*="Send" i]',
+      'button[aria-label*="Gửi" i]',
+      'div[role="button"][aria-label*="Send" i]',
+      'div[role="button"][aria-label*="Gửi" i]'
+    ]);
+
+    function isClickableSend(btn) {
+      if (!btn || !isVisible(btn)) return false;
+      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+      var label = [
+        btn.getAttribute('aria-label'),
+        btn.getAttribute('title'),
+        btn.textContent
+      ].filter(Boolean).join(' ').toLowerCase();
+      if (/(like|thumb|emoji|sticker|attach|file|image|photo|voice|mic|record|cancel|close)/.test(label)) {
+        return false;
+      }
+      return true;
+    }
+
+    var sendButton = null;
+    for (var s = 0; s < sendSelectors.length; s++) {
+      var btns = document.querySelectorAll(sendSelectors[s]);
+      for (var b = 0; b < btns.length; b++) {
+        if (isClickableSend(btns[b])) {
+          sendButton = btns[b];
+          break;
+        }
+      }
+      if (sendButton) break;
+    }
+
+    var method = '';
+    if (sendButton) {
+      sendButton.click();
+      method = 'send_button';
+    } else {
+      var kd = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 13,
+        which: 13,
+        bubbles: true,
+        cancelable: true
+      });
+      var kp = new KeyboardEvent('keypress', {
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 13,
+        which: 13,
+        bubbles: true,
+        cancelable: true
+      });
+      var ku = new KeyboardEvent('keyup', {
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 13,
+        which: 13,
+        bubbles: true,
+        cancelable: true
+      });
+      var notCancelled = composer.dispatchEvent(kd);
+      composer.dispatchEvent(kp);
+      composer.dispatchEvent(ku);
+      method = notCancelled ? 'enter_key' : 'enter_key_handled';
+    }
+
+    await new Promise(function (resolve) { setTimeout(resolve, 140); });
+    var cleared = readComposerText(composer).trim().length === 0;
+    if (cleared || method === 'send_button' || method === 'enter_key_handled') {
+      return { ok: true, reason: cleared ? 'cleared' : 'dispatched', method: method };
+    }
+    return { ok: false, reason: 'submissionFailed', method: method };
+    """#
+}
