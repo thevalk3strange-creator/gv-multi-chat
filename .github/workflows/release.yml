@@ -1,0 +1,163 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 1.0.0)'
+        required: false
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS Release (.zip & .dmg)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ github.event.inputs.version || '1.0.0' }}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Run Swift unit tests
+        run: swift test
+
+      - name: Build macOS .app bundle
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: bash scripts/build-app.sh
+
+      - name: Package macOS ZIP and DMG
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent dist/GVMultiChat.app dist/GVMultiChat-macOS-arm64.zip
+          hdiutil create -volname "GV MultiChat" -srcfolder dist/GVMultiChat.app -ov -format UDZO dist/GVMultiChat-macOS-arm64.dmg
+          ls -lh dist/GVMultiChat-macOS-arm64.zip dist/GVMultiChat-macOS-arm64.dmg
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            dist/GVMultiChat-macOS-arm64.zip
+            dist/GVMultiChat-macOS-arm64.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows Release (Setup & Portable .exe)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: windows/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $ver = "${{ github.ref_name }}" -replace '^v', ''
+          } else {
+            $ver = "${{ github.event.inputs.version }}"
+            if (-not $ver) { $ver = "1.0.0" }
+          }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          if ($ver -match '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            npm version --no-git-tag-version --allow-same-version $ver
+          }
+
+      - name: Typecheck TypeScript
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Package Windows NSIS & Portable executables
+        run: npm run dist:win
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            windows/release/GVMultiChat-Setup-*.exe
+            windows/release/GVMultiChat-Portable-*.exe
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum GVMultiChat-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create Release Notes
+        id: notes
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          cat <<EOF > release-notes.md
+          ## GV MultiChat ${GITHUB_REF_NAME}
+
+          Clean-room multi-account messaging, social, and seller desktop workspace for **Windows** and **macOS**.
+
+          ### Downloads
+          - **Windows (Installer):** \`GVMultiChat-Setup-${VERSION}.exe\`
+          - **Windows (Portable):** \`GVMultiChat-Portable-${VERSION}.exe\`
+          - **macOS (Apple Silicon DMG):** \`GVMultiChat-macOS-arm64.dmg\`
+          - **macOS (Apple Silicon ZIP):** \`GVMultiChat-macOS-arm64.zip\`
+
+          ### Highlights
+          - **21 Built-in Channels + Custom Website:** Zalo, Zalo OA, Messenger, Lark, Pancake, Telegram, WhatsApp, Discord, Slack, Microsoft Teams, Gmail, Facebook, Instagram, TikTok, TikTok Shop, Threads, X, YouTube, Meta Business, Shopee Seller, Lazada Seller, plus any custom website.
+          - **Per-Account Session Isolation:** Independent persistent cookie & login partitions per account.
+          - **Compact Sidebar & Quick Reply:** Collapsible icon-only rail (\`Ctrl+\\\` / \`Cmd+\\\`), unread badges, OAuth popup support, and conversation-guarded quick replies.
+
+          ### Checksums (SHA256)
+          \`\`\`
+          $(cat release-assets/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release-notes.md
+          files: |
+            release-assets/GVMultiChat-*
+            release-assets/SHA256SUMS.txt
+          draft: false
+          prerelease: false

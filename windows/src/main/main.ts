@@ -1,0 +1,814 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  BrowserWindow,
+  Menu,
+  app,
+  dialog,
+  ipcMain,
+  shell,
+  type IpcMainEvent,
+  type IpcMainInvokeEvent
+} from 'electron';
+import {
+  ACCOUNT_COLOR_PRESETS,
+  CHANNEL_CATEGORIES,
+  CHANNEL_TEMPLATES,
+  getChannelTemplate,
+  isValidChannelTemplateId,
+  normalizeAccountUrl,
+  normalizeHexColor
+} from '../shared/channels';
+import { isSafeExternalUrl } from '../shared/navigationPolicy';
+import type {
+  AccountInputPayload,
+  AccountUpdatePayload,
+  AppConfig,
+  ChatAccount,
+  PendingQuickReply,
+  RendererSnapshot
+} from '../shared/types';
+import { MAX_UNREAD_COUNT } from '../shared/unreadParser';
+import { AccountStore } from './accountStore';
+import { buildApplicationMenu } from './appMenu';
+import { ChannelManager, type ShortcutAction } from './channelManager';
+import { NotificationBridge } from './notificationBridge';
+
+const EXPANDED_SIDEBAR_WIDTH = 240;
+const COMPACT_SIDEBAR_WIDTH = 60;
+const TOOLBAR_HEIGHT = 48;
+const QUICK_REPLY_BAR_HEIGHT = 44;
+
+const ALLOWED_FAVICON_MIME_TYPES = new Set([
+  'image/png',
+  'image/x-icon',
+  'image/vnd.microsoft.icon',
+  'image/jpeg',
+  'image/webp',
+  'image/gif'
+]);
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+}
+
+let mainWindow: BrowserWindow | null = null;
+let accountStore: AccountStore;
+let channelManager: ChannelManager;
+let notificationBridge: NotificationBridge;
+let accounts: ChatAccount[] = [];
+let appConfig: AppConfig = { sidebarCompact: false, selectedAccountId: null };
+let iconUrlMap: Record<string, string> = {};
+
+function resolveAssetsDir(): string {
+  const packagedAssets = path.join(process.resourcesPath, 'assets');
+  const localAssets = path.join(__dirname, '..', '..', 'assets');
+  const candidates = app.isPackaged
+    ? [packagedAssets, localAssets]
+    : [localAssets, packagedAssets];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return candidates[0];
+}
+
+function loadIconUrlMap(): Record<string, string> {
+  const assetsDir = resolveAssetsDir();
+  const iconsDir = path.join(assetsDir, 'icons');
+  const map: Record<string, string> = {};
+
+  for (const template of CHANNEL_TEMPLATES) {
+    if (!template.iconResourceName) {
+      continue;
+    }
+    const pngPath = path.join(iconsDir, `${template.iconResourceName}.png`);
+    if (fs.existsSync(pngPath)) {
+      map[template.id] = pathToFileURL(pngPath).toString();
+    }
+  }
+  return map;
+}
+
+function getSelectedAccount(): ChatAccount | undefined {
+  if (!appConfig.selectedAccountId) {
+    return undefined;
+  }
+  return accounts.find((acc) => acc.id === appConfig.selectedAccountId);
+}
+
+function computeTotalUnread(): number {
+  const unreadMap = channelManager.getUnreadCounts();
+  let sum = 0;
+  for (const account of accounts) {
+    if (account.isMuted) {
+      continue;
+    }
+    const count = unreadMap[account.id] ?? 0;
+    sum = Math.min(sum + Math.max(0, count), MAX_UNREAD_COUNT);
+  }
+  return sum;
+}
+
+function buildSnapshot(): RendererSnapshot {
+  return {
+    accounts: accounts.map((a) => ({ ...a })),
+    selectedAccountId: appConfig.selectedAccountId,
+    sidebarCompact: appConfig.sidebarCompact,
+    unreadCounts: channelManager.getUnreadCounts(),
+    totalUnread: computeTotalUnread(),
+    navigationStates: channelManager.getNavigationStates(),
+    templates: CHANNEL_TEMPLATES,
+    categories: CHANNEL_CATEGORIES,
+    colorPresets: ACCOUNT_COLOR_PRESETS,
+    iconUrls: iconUrlMap,
+    platform: process.platform,
+    pendingQuickReply: notificationBridge.getActivePendingQuickReply()
+  };
+}
+
+function updateChannelLayout(): void {
+  const sidebarWidth = appConfig.sidebarCompact ? COMPACT_SIDEBAR_WIDTH : EXPANDED_SIDEBAR_WIDTH;
+  const quickReplyHeight = notificationBridge.getActivePendingQuickReply() ? QUICK_REPLY_BAR_HEIGHT : 0;
+  channelManager.setLayout(sidebarWidth, TOOLBAR_HEIGHT + quickReplyHeight);
+}
+
+function broadcastState(): void {
+  const totalUnread = computeTotalUnread();
+  notificationBridge.updateTaskbarBadge(totalUnread);
+  updateChannelLayout();
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('app:stateChanged', buildSnapshot());
+  }
+}
+
+function sendStatusBanner(message: string, isError: boolean): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('app:statusBanner', { message, isError });
+  }
+}
+
+function selectAccountById(accountId: string | null): void {
+  if (!accountId) {
+    appConfig.selectedAccountId = null;
+    accountStore.saveConfig(appConfig);
+    channelManager.selectAccount(undefined);
+    broadcastState();
+    return;
+  }
+
+  const found = accounts.find((acc) => acc.id === accountId);
+  if (!found) {
+    return;
+  }
+  appConfig.selectedAccountId = found.id;
+  accountStore.saveConfig(appConfig);
+  channelManager.selectAccount(found);
+  broadcastState();
+}
+
+function focusAndSelectAccount(accountId: string): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) {
+      mainWindow.restore();
+    }
+    mainWindow.show();
+    mainWindow.focus();
+  }
+  selectAccountById(accountId);
+}
+
+function handleShortcutCommand(action: ShortcutAction): void {
+  switch (action.type) {
+    case 'selectIndex': {
+      const target = accounts[action.index - 1];
+      if (target) {
+        selectAccountById(target.id);
+      }
+      break;
+    }
+    case 'reload': {
+      if (appConfig.selectedAccountId) {
+        channelManager.reloadAccount(appConfig.selectedAccountId, action.bypassCache);
+      }
+      break;
+    }
+    case 'addAccount': {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('app:openAddModal');
+      }
+      break;
+    }
+    case 'toggleSidebar': {
+      appConfig.sidebarCompact = !appConfig.sidebarCompact;
+      accountStore.saveConfig(appConfig);
+      broadcastState();
+      break;
+    }
+    case 'goBack': {
+      if (appConfig.selectedAccountId) {
+        channelManager.goBack(appConfig.selectedAccountId);
+      }
+      break;
+    }
+    case 'goForward': {
+      if (appConfig.selectedAccountId) {
+        channelManager.goForward(appConfig.selectedAccountId);
+      }
+      break;
+    }
+    case 'toggleMute': {
+      if (appConfig.selectedAccountId) {
+        toggleMuteById(appConfig.selectedAccountId);
+      }
+      break;
+    }
+  }
+}
+
+function toggleMuteById(accountId: string): void {
+  const target = accounts.find((acc) => acc.id === accountId);
+  if (!target) {
+    return;
+  }
+  target.isMuted = !target.isMuted;
+  accountStore.saveAccounts(accounts);
+  broadcastState();
+}
+
+function moveAccountByOffset(accountId: string, offset: -1 | 1): void {
+  const index = accounts.findIndex((acc) => acc.id === accountId);
+  if (index === -1) {
+    return;
+  }
+  const targetIndex = index + offset;
+  if (targetIndex < 0 || targetIndex >= accounts.length) {
+    return;
+  }
+  const [moved] = accounts.splice(index, 1);
+  accounts.splice(targetIndex, 0, moved);
+  accountStore.saveAccounts(accounts);
+  broadcastState();
+}
+
+function reorderAccountById(sourceId: string, targetId: string): void {
+  if (sourceId === targetId) {
+    return;
+  }
+  const sourceIndex = accounts.findIndex((acc) => acc.id === sourceId);
+  const targetIndex = accounts.findIndex((acc) => acc.id === targetId);
+  if (sourceIndex === -1 || targetIndex === -1) {
+    return;
+  }
+  const [moved] = accounts.splice(sourceIndex, 1);
+  accounts.splice(targetIndex, 0, moved);
+  accountStore.saveAccounts(accounts);
+  broadcastState();
+}
+
+async function removeAccountById(accountId: string): Promise<void> {
+  const index = accounts.findIndex((acc) => acc.id === accountId);
+  if (index === -1) {
+    return;
+  }
+  accounts.splice(index, 1);
+  accountStore.saveAccounts(accounts);
+  notificationBridge.clearAccountNotifications(accountId);
+  await channelManager.removeAccount(accountId, true);
+
+  if (appConfig.selectedAccountId === accountId) {
+    const nextAccount = accounts[Math.min(index, accounts.length - 1)] ?? null;
+    appConfig.selectedAccountId = nextAccount?.id ?? null;
+    accountStore.saveConfig(appConfig);
+    channelManager.selectAccount(nextAccount ?? undefined);
+  }
+  broadcastState();
+}
+
+function assertShellSender(event: IpcMainInvokeEvent): void {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
+    throw new Error('Unauthorized IPC sender');
+  }
+}
+
+function validateAccountInput(raw: unknown): AccountInputPayload {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Invalid account payload');
+  }
+  const obj = raw as Record<string, unknown>;
+  const templateId =
+    typeof obj.template === 'string' && isValidChannelTemplateId(obj.template)
+      ? obj.template
+      : 'custom';
+  const template = getChannelTemplate(templateId);
+
+  const rawName = typeof obj.name === 'string' ? obj.name.trim().slice(0, 80) : '';
+  const name = rawName || template.displayName;
+
+  const rawUrl = typeof obj.urlString === 'string' ? obj.urlString : template.defaultUrl;
+  const parsedUrl = normalizeAccountUrl(rawUrl);
+  if (!parsedUrl) {
+    throw new Error('Please enter a valid http:// or https:// URL.');
+  }
+
+  const colorHex = normalizeHexColor(
+    typeof obj.colorHex === 'string' ? obj.colorHex : undefined,
+    template.defaultColorHex
+  );
+  const isMuted = Boolean(obj.isMuted);
+
+  return {
+    name,
+    template: template.id,
+    urlString: parsedUrl.toString(),
+    colorHex,
+    isMuted
+  };
+}
+
+function showAccountContextMenu(accountId: string): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  const index = accounts.findIndex((acc) => acc.id === accountId);
+  if (index === -1) {
+    return;
+  }
+  const account = accounts[index];
+  const menu = Menu.buildFromTemplate([
+    {
+      label: 'Reload',
+      click: () => {
+        selectAccountById(account.id);
+        channelManager.reloadAccount(account.id, false);
+      }
+    },
+    {
+      label: 'Hard Reload (Bypass Cache)',
+      click: () => {
+        selectAccountById(account.id);
+        channelManager.reloadAccount(account.id, true);
+      }
+    },
+    {
+      label: account.isMuted ? 'Unmute Notifications' : 'Mute Notifications',
+      click: () => toggleMuteById(account.id)
+    },
+    {
+      label: 'Edit Account...',
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('app:openEditModal', { ...account });
+        }
+      }
+    },
+    { type: 'separator' },
+    {
+      label: 'Move Up',
+      enabled: index > 0,
+      click: () => moveAccountByOffset(account.id, -1)
+    },
+    {
+      label: 'Move Down',
+      enabled: index < accounts.length - 1,
+      click: () => moveAccountByOffset(account.id, 1)
+    },
+    { type: 'separator' },
+    {
+      label: 'Remove Account...',
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('app:confirmRemoveAccount', { ...account });
+        }
+      }
+    }
+  ]);
+
+  menu.popup({ window: mainWindow });
+}
+
+function sniffRasterImageMime(bytes: Buffer): string | null {
+  if (bytes.length < 4) return null;
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return 'image/png';
+  }
+  if (bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x01 && bytes[3] === 0x00) {
+    return 'image/x-icon';
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    return 'image/gif';
+  }
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  return null;
+}
+
+async function fetchSafeFaviconDataUrl(rawUrl: string): Promise<string | null> {
+  const parsed = normalizeAccountUrl(rawUrl);
+  if (!parsed) {
+    return null;
+  }
+
+  const candidates = [
+    `${parsed.origin}/apple-touch-icon.png`,
+    `${parsed.origin}/favicon.ico`
+  ];
+
+  for (const candidate of candidates) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const response = await fetch(candidate, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': channelManager.getDesktopUserAgent()
+        }
+      });
+      if (!response.ok) {
+        continue;
+      }
+      const contentType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (contentType && !ALLOWED_FAVICON_MIME_TYPES.has(contentType)) {
+        continue;
+      }
+      const arrayBuf = await response.arrayBuffer();
+      if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > 512_000) {
+        continue;
+      }
+      const buffer = Buffer.from(arrayBuf);
+      const sniffedMime = sniffRasterImageMime(buffer);
+      if (!sniffedMime) {
+        continue;
+      }
+      const mime = ALLOWED_FAVICON_MIME_TYPES.has(contentType) ? contentType : sniffedMime;
+      return `data:${mime};base64,${buffer.toString('base64')}`;
+    } catch {
+      // Try next candidate.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('app:getSnapshot', (event) => {
+    assertShellSender(event);
+    return buildSnapshot();
+  });
+
+  ipcMain.handle('accounts:select', (event, rawAccountId: unknown) => {
+    assertShellSender(event);
+    if (typeof rawAccountId !== 'string') {
+      throw new Error('Invalid accountId');
+    }
+    selectAccountById(rawAccountId);
+  });
+
+  ipcMain.handle('accounts:add', (event, rawPayload: unknown) => {
+    assertShellSender(event);
+    const input = validateAccountInput(rawPayload);
+    const newAccount: ChatAccount = {
+      id: crypto.randomUUID(),
+      name: input.name,
+      template: input.template,
+      urlString: input.urlString,
+      colorHex: input.colorHex,
+      isMuted: input.isMuted,
+      sortOrder: accounts.length,
+      createdAt: new Date().toISOString()
+    };
+    accounts.push(newAccount);
+    accountStore.saveAccounts(accounts);
+    appConfig.selectedAccountId = newAccount.id;
+    accountStore.saveConfig(appConfig);
+    channelManager.selectAccount(newAccount);
+    broadcastState();
+    return newAccount;
+  });
+
+  ipcMain.handle('accounts:update', (event, rawPayload: unknown) => {
+    assertShellSender(event);
+    if (!rawPayload || typeof rawPayload !== 'object') {
+      throw new Error('Invalid update payload');
+    }
+    const rawId = (rawPayload as AccountUpdatePayload).id;
+    if (typeof rawId !== 'string') {
+      throw new Error('Missing account id');
+    }
+    const existing = accounts.find((acc) => acc.id === rawId);
+    if (!existing) {
+      return null;
+    }
+
+    const input = validateAccountInput(rawPayload);
+    const previousUrl = existing.urlString;
+    existing.name = input.name;
+    existing.template = input.template;
+    existing.urlString = input.urlString;
+    existing.colorHex = input.colorHex;
+    existing.isMuted = input.isMuted;
+
+    accountStore.saveAccounts(accounts);
+    channelManager.updateAccountUrlIfChanged(existing, previousUrl);
+    broadcastState();
+    return { ...existing };
+  });
+
+  ipcMain.handle('accounts:remove', async (event, rawAccountId: unknown) => {
+    assertShellSender(event);
+    if (typeof rawAccountId !== 'string') {
+      throw new Error('Invalid accountId');
+    }
+    await removeAccountById(rawAccountId);
+  });
+
+  ipcMain.handle('accounts:toggleMute', (event, rawAccountId: unknown) => {
+    assertShellSender(event);
+    if (typeof rawAccountId !== 'string') {
+      throw new Error('Invalid accountId');
+    }
+    toggleMuteById(rawAccountId);
+  });
+
+  ipcMain.handle('accounts:move', (event, rawAccountId: unknown, rawOffset: unknown) => {
+    assertShellSender(event);
+    if (typeof rawAccountId !== 'string' || (rawOffset !== -1 && rawOffset !== 1)) {
+      throw new Error('Invalid move arguments');
+    }
+    moveAccountByOffset(rawAccountId, rawOffset);
+  });
+
+  ipcMain.handle('accounts:reorder', (event, rawSourceId: unknown, rawTargetId: unknown) => {
+    assertShellSender(event);
+    if (typeof rawSourceId !== 'string' || typeof rawTargetId !== 'string') {
+      throw new Error('Invalid reorder arguments');
+    }
+    reorderAccountById(rawSourceId, rawTargetId);
+  });
+
+  ipcMain.handle('accounts:contextMenu', (event, rawAccountId: unknown) => {
+    assertShellSender(event);
+    if (typeof rawAccountId !== 'string') {
+      throw new Error('Invalid accountId');
+    }
+    showAccountContextMenu(rawAccountId);
+  });
+
+  ipcMain.handle('channel:reload', (event, rawAccountId: unknown, rawBypassCache: unknown) => {
+    assertShellSender(event);
+    if (typeof rawAccountId !== 'string') {
+      throw new Error('Invalid accountId');
+    }
+    channelManager.reloadAccount(rawAccountId, Boolean(rawBypassCache));
+  });
+
+  ipcMain.handle('channel:goBack', (event) => {
+    assertShellSender(event);
+    if (appConfig.selectedAccountId) {
+      channelManager.goBack(appConfig.selectedAccountId);
+    }
+  });
+
+  ipcMain.handle('channel:goForward', (event) => {
+    assertShellSender(event);
+    if (appConfig.selectedAccountId) {
+      channelManager.goForward(appConfig.selectedAccountId);
+    }
+  });
+
+  ipcMain.handle('channel:openInBrowser', async (event) => {
+    assertShellSender(event);
+    const account = getSelectedAccount();
+    if (!account) {
+      return;
+    }
+    const targetUrl = channelManager.getCurrentUrl(account.id) || account.urlString;
+    if (isSafeExternalUrl(targetUrl)) {
+      await shell.openExternal(targetUrl);
+    }
+  });
+
+  ipcMain.handle('app:toggleSidebar', (event) => {
+    assertShellSender(event);
+    appConfig.sidebarCompact = !appConfig.sidebarCompact;
+    accountStore.saveConfig(appConfig);
+    broadcastState();
+    return appConfig.sidebarCompact;
+  });
+
+  ipcMain.handle('app:setModalOpen', (event, isOpen: unknown) => {
+    assertShellSender(event);
+    channelManager.setModalOpen(Boolean(isOpen));
+  });
+
+  ipcMain.handle('app:fetchFavicon', async (event, rawUrl: unknown) => {
+    assertShellSender(event);
+    if (typeof rawUrl !== 'string') {
+      return null;
+    }
+    return fetchSafeFaviconDataUrl(rawUrl);
+  });
+
+  ipcMain.handle('quickReply:submit', async (event, rawNotificationId: unknown, rawText: unknown) => {
+    assertShellSender(event);
+    if (typeof rawNotificationId !== 'string' || typeof rawText !== 'string') {
+      return { sent: false, reason: 'Invalid quick reply payload.' };
+    }
+    return notificationBridge.handleQuickReplySubmission(rawNotificationId, rawText);
+  });
+
+  ipcMain.handle('quickReply:dismiss', (event, rawNotificationId: unknown) => {
+    assertShellSender(event);
+    if (typeof rawNotificationId === 'string') {
+      notificationBridge.dismissQuickReply(rawNotificationId);
+      broadcastState();
+    }
+  });
+
+  // Channel WebContentsView -> Main bridge (validated strictly by registered WebContents ID)
+  ipcMain.on('channel:unread', (event: IpcMainEvent, payload: unknown) => {
+    if (!channelManager.getAccountIdForWebContents(event.sender.id)) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') {
+      return;
+    }
+    const data = payload as Record<string, unknown>;
+    channelManager.handleUnreadIpc(event.sender.id, data.title, data.domCount);
+  });
+
+  ipcMain.on('channel:notification', (event: IpcMainEvent, payload: unknown) => {
+    if (!channelManager.getAccountIdForWebContents(event.sender.id)) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') {
+      return;
+    }
+    const data = payload as Record<string, unknown>;
+    channelManager.handleNotificationIpc(event.sender.id, data.title, data.body);
+  });
+}
+
+function createMainWindow(): void {
+  const assetsDir = resolveAssetsDir();
+  const windowIconPath =
+    process.platform === 'win32'
+      ? path.join(assetsDir, 'icon.ico')
+      : path.join(assetsDir, 'icon.png');
+
+  mainWindow = new BrowserWindow({
+    width: 1280,
+    height: 820,
+    minWidth: 920,
+    minHeight: 600,
+    title: 'GV MultiChat',
+    icon: fs.existsSync(windowIconPath) ? windowIconPath : undefined,
+    backgroundColor: '#0F172A',
+    webPreferences: {
+      preload: path.join(__dirname, '..', 'preload', 'shellPreload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true
+    }
+  });
+
+  // Prevent the shell renderer from navigating away or opening unexpected popups.
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!url.startsWith('file://')) {
+      event.preventDefault();
+    }
+  });
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+  mainWindow.on('resize', () => updateChannelLayout());
+  mainWindow.on('maximize', () => updateChannelLayout());
+  mainWindow.on('unmaximize', () => updateChannelLayout());
+  mainWindow.on('restore', () => updateChannelLayout());
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+
+  const rendererHtmlPath = path.join(__dirname, '..', 'renderer', 'index.html');
+  void mainWindow.loadFile(rendererHtmlPath).then(() => {
+    const selected = getSelectedAccount();
+    channelManager.selectAccount(selected);
+    broadcastState();
+  });
+}
+
+if (gotSingleInstanceLock) {
+  app.setAppUserModelId('com.gv.multichat');
+
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) {
+        mainWindow.restore();
+      }
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady().then(() => {
+    const userDataDir = app.getPath('userData');
+    accountStore = new AccountStore(userDataDir);
+    iconUrlMap = loadIconUrlMap();
+
+    const loadResult = accountStore.loadAccountsWithRecovery();
+    accounts = loadResult.accounts;
+    appConfig = accountStore.loadConfig();
+
+    if (!appConfig.selectedAccountId || !accounts.some((acc) => acc.id === appConfig.selectedAccountId)) {
+      appConfig.selectedAccountId = accounts[0]?.id ?? null;
+      accountStore.saveConfig(appConfig);
+    }
+
+    channelManager = new ChannelManager({
+      getMainWindow: () => mainWindow,
+      getAccount: (id) => accounts.find((acc) => acc.id === id),
+      onUnreadCountChanged: (accountId, previousCount, newCount, currentUrl) => {
+        const account = accounts.find((acc) => acc.id === accountId);
+        if (account) {
+          notificationBridge.postUnreadIncreaseIfEligible(account, previousCount, newCount, currentUrl);
+        }
+        broadcastState();
+      },
+      onWebNotification: (accountId, title, body, currentUrl) => {
+        const account = accounts.find((acc) => acc.id === accountId);
+        if (account) {
+          notificationBridge.postWebNotificationIfEligible(account, title, body, currentUrl);
+        }
+      },
+      onNavigationStateChanged: () => {
+        broadcastState();
+      },
+      onStatusMessage: (message, isError) => {
+        sendStatusBanner(message, isError);
+      },
+      onShortcutCommand: handleShortcutCommand
+    });
+
+    app.userAgentFallback = channelManager.getDesktopUserAgent();
+
+    notificationBridge = new NotificationBridge({
+      getMainWindow: () => mainWindow,
+      getAccount: (id) => accounts.find((acc) => acc.id === id),
+      isAppFocused: () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
+      focusAndSelectAccount: (id) => focusAndSelectAccount(id),
+      probeActiveConversation: (id) => channelManager.probeActiveConversation(id),
+      sendReplyIntoActiveComposer: (id, text) => channelManager.sendReplyIntoActiveComposer(id, text),
+      onPendingQuickReplyChanged: (_pending: PendingQuickReply | null) => {
+        broadcastState();
+      },
+      onQuickReplyDraftRequired: (accountId, senderTitle, draftText, reason) => {
+        const pending = notificationBridge.getActivePendingQuickReply();
+        if (mainWindow && !mainWindow.isDestroyed() && pending) {
+          mainWindow.webContents.send('app:quickReplyDraft', {
+            notificationId: pending.notificationId,
+            accountId,
+            senderTitle,
+            draftText,
+            reason
+          });
+        }
+      },
+      onStatusMessage: (message, isError) => {
+        sendStatusBanner(message, isError);
+      }
+    });
+
+    Menu.setApplicationMenu(buildApplicationMenu(handleShortcutCommand));
+    registerIpcHandlers();
+    createMainWindow();
+
+    if (loadResult.recoveryError) {
+      const msg = loadResult.backupPath
+        ? `Recovered from unreadable accounts.json (backup: ${path.basename(loadResult.backupPath)}).`
+        : `Failed to read accounts.json: ${loadResult.recoveryError}`;
+      setTimeout(() => sendStatusBanner(msg, true), 400);
+    }
+  }).catch((err) => {
+    dialog.showErrorBox('GV MultiChat Startup Error', String(err));
+    app.quit();
+  });
+
+  app.on('window-all-closed', () => {
+    channelManager?.disposeAll();
+    app.quit();
+  });
+
+  app.on('before-quit', () => {
+    channelManager?.disposeAll();
+  });
+}

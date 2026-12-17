@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-build:
+    name: Windows Electron Build & Test
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: windows/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck TypeScript
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Package Windows NSIS & Portable executables
+        run: npm run dist:win
+
+      - name: Verify built Windows executables
+        shell: pwsh
+        run: |
+          $exes = Get-ChildItem -Path release -Filter "*.exe"
+          if (-not $exes -or $exes.Count -lt 2) {
+            throw "Expected NSIS Setup and Portable .exe artifacts in windows/release/"
+          }
+          $exes | Select-Object Name, Length
+
+      - name: Upload Windows installer & portable artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-executables
+          path: windows/release/*.exe
+          if-no-files-found: error
+
+  macos-test:
+    name: macOS Swift Test & App Bundle
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Swift unit tests
+        run: swift test
+
+      - name: Build macOS .app bundle
+        run: bash scripts/build-app.sh
+
+      - name: Verify macOS app bundle
+        run: test -d dist/GVMultiChat.app/Contents/MacOS

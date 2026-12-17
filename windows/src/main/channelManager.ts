@@ -1,0 +1,793 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  BrowserWindow,
+  WebContentsView,
+  app,
+  dialog,
+  session,
+  shell,
+  type Session,
+  type WebContents
+} from 'electron';
+import { normalizeAccountUrl } from '../shared/channels';
+import { uniqueDownloadPath } from '../shared/downloadResolver';
+import {
+  isSafeExternalUrl,
+  isTrustedChannelOrigin,
+  routeInPopup,
+  routeNavigation
+} from '../shared/navigationPolicy';
+import type { ConversationProbeResult } from '../shared/quickReplyGuard';
+import type { ChatAccount, WebNavigationState } from '../shared/types';
+import { effectiveUnreadCount } from '../shared/unreadParser';
+import { buildDesktopChromeUserAgent } from '../shared/userAgent';
+
+export interface ChannelManagerCallbacks {
+  getMainWindow: () => BrowserWindow | null;
+  getAccount: (accountId: string) => ChatAccount | undefined;
+  onUnreadCountChanged: (accountId: string, previousCount: number, newCount: number, currentUrl: string | null) => void;
+  onWebNotification: (accountId: string, title: string, body: string, currentUrl: string | null) => void;
+  onNavigationStateChanged: (accountId: string, state: WebNavigationState) => void;
+  onStatusMessage: (message: string, isError: boolean) => void;
+  onShortcutCommand: (command: ShortcutAction) => void;
+}
+
+export type ShortcutAction =
+  | { type: 'selectIndex'; index: number }
+  | { type: 'reload'; bypassCache: boolean }
+  | { type: 'addAccount' }
+  | { type: 'toggleSidebar' }
+  | { type: 'goBack' }
+  | { type: 'goForward' }
+  | { type: 'toggleMute' };
+
+interface LayoutBounds {
+  sidebarWidth: number;
+  toolbarHeight: number;
+}
+
+const DEFAULT_NAV_STATE: WebNavigationState = {
+  title: '',
+  currentUrl: null,
+  isLoading: false,
+  canGoBack: false,
+  canGoForward: false,
+  lastError: null
+};
+
+/**
+ * Manages isolated `WebContentsView` instances per account (`persist:gvmc-<id>`),
+ * OAuth popups sharing the account partition, non-overwriting downloads, media permissions,
+ * and keyboard shortcuts when a channel view holds focus.
+ */
+export class ChannelManager {
+  private readonly callbacks: ChannelManagerCallbacks;
+  private readonly views = new Map<string, WebContentsView>();
+  private readonly viewByWebContentsId = new Map<number, string>();
+  private readonly navStates = new Map<string, WebNavigationState>();
+  private readonly unreadCounts = new Map<string, number>();
+  private readonly domCounts = new Map<string, number>();
+  private readonly popupsByAccount = new Map<string, Set<BrowserWindow>>();
+  private readonly configuredPartitions = new Set<string>();
+  private readonly reservedDownloadPaths = new Set<string>();
+  private readonly mediaPermissionCache = new Map<string, boolean>();
+
+  private activeAccountId: string | null = null;
+  private modalOpen = false;
+  private layout: LayoutBounds = { sidebarWidth: 240, toolbarHeight: 48 };
+  private readonly desktopUserAgent: string;
+
+  constructor(callbacks: ChannelManagerCallbacks) {
+    this.callbacks = callbacks;
+    this.desktopUserAgent = buildDesktopChromeUserAgent(process.versions.chrome, process.platform);
+  }
+
+  public getDesktopUserAgent(): string {
+    return this.desktopUserAgent;
+  }
+
+  public getNavigationStates(): Record<string, WebNavigationState> {
+    const result: Record<string, WebNavigationState> = {};
+    for (const [id, state] of this.navStates.entries()) {
+      result[id] = { ...state };
+    }
+    return result;
+  }
+
+  public getUnreadCounts(): Record<string, number> {
+    const result: Record<string, number> = {};
+    for (const [id, count] of this.unreadCounts.entries()) {
+      result[id] = count;
+    }
+    return result;
+  }
+
+  public getAccountIdForWebContents(webContentsId: number): string | undefined {
+    return this.viewByWebContentsId.get(webContentsId);
+  }
+
+  public getCurrentUrl(accountId: string): string | null {
+    const view = this.views.get(accountId);
+    if (!view || view.webContents.isDestroyed()) {
+      return this.navStates.get(accountId)?.currentUrl ?? null;
+    }
+    return view.webContents.getURL() || this.navStates.get(accountId)?.currentUrl || null;
+  }
+
+  public setLayout(sidebarWidth: number, toolbarHeight: number): void {
+    this.layout = { sidebarWidth, toolbarHeight };
+    this.layoutActiveView();
+  }
+
+  public setModalOpen(isOpen: boolean): void {
+    this.modalOpen = isOpen;
+    this.syncVisibility();
+    if (!isOpen) {
+      this.layoutActiveView();
+    }
+  }
+
+  public selectAccount(account: ChatAccount | undefined): void {
+    this.activeAccountId = account?.id ?? null;
+    if (account && !this.views.has(account.id)) {
+      this.createViewForAccount(account);
+    }
+    this.syncVisibility();
+    this.layoutActiveView();
+  }
+
+  public updateAccountUrlIfChanged(account: ChatAccount, previousUrlString: string): void {
+    const view = this.views.get(account.id);
+    if (!view || view.webContents.isDestroyed()) {
+      return;
+    }
+    if (account.urlString !== previousUrlString) {
+      const parsed = normalizeAccountUrl(account.urlString);
+      if (parsed) {
+        void view.webContents.loadURL(parsed.toString(), { userAgent: this.desktopUserAgent });
+      }
+    }
+  }
+
+  public reloadAccount(accountId: string, bypassCache = false): void {
+    const view = this.views.get(accountId);
+    if (!view || view.webContents.isDestroyed()) {
+      const account = this.callbacks.getAccount(accountId);
+      if (account) {
+        this.selectAccount(account);
+      }
+      return;
+    }
+
+    const currentUrl = view.webContents.getURL();
+    const account = this.callbacks.getAccount(accountId);
+    if (!currentUrl && account) {
+      const parsed = normalizeAccountUrl(account.urlString);
+      if (parsed) {
+        void view.webContents.loadURL(parsed.toString(), { userAgent: this.desktopUserAgent });
+        return;
+      }
+    }
+
+    if (bypassCache) {
+      view.webContents.reloadIgnoringCache();
+    } else {
+      view.webContents.reload();
+    }
+  }
+
+  public goBack(accountId: string): void {
+    const view = this.views.get(accountId);
+    if (view && !view.webContents.isDestroyed() && view.webContents.navigationHistory.canGoBack()) {
+      view.webContents.navigationHistory.goBack();
+    }
+  }
+
+  public goForward(accountId: string): void {
+    const view = this.views.get(accountId);
+    if (view && !view.webContents.isDestroyed() && view.webContents.navigationHistory.canGoForward()) {
+      view.webContents.navigationHistory.goForward();
+    }
+  }
+
+  public handleUnreadIpc(webContentsId: number, rawTitle: unknown, rawDomCount: unknown): void {
+    const accountId = this.viewByWebContentsId.get(webContentsId);
+    if (!accountId) {
+      return;
+    }
+    const title = typeof rawTitle === 'string' ? rawTitle.slice(0, 500) : '';
+    const domCount = typeof rawDomCount === 'number' && Number.isFinite(rawDomCount) ? rawDomCount : 0;
+    this.domCounts.set(accountId, domCount);
+    this.updateUnreadForAccount(accountId, title, domCount);
+  }
+
+  public handleNotificationIpc(webContentsId: number, rawTitle: unknown, rawBody: unknown): void {
+    const accountId = this.viewByWebContentsId.get(webContentsId);
+    if (!accountId) {
+      return;
+    }
+    const title = typeof rawTitle === 'string' ? rawTitle.slice(0, 500) : '';
+    const body = typeof rawBody === 'string' ? rawBody.slice(0, 2000) : '';
+    this.callbacks.onWebNotification(accountId, title, body, this.getCurrentUrl(accountId));
+  }
+
+  public async removeAccount(accountId: string, clearSessionData: boolean): Promise<void> {
+    if (this.activeAccountId === accountId) {
+      this.activeAccountId = null;
+    }
+
+    const popups = this.popupsByAccount.get(accountId);
+    if (popups) {
+      for (const popup of popups) {
+        if (!popup.isDestroyed()) {
+          popup.close();
+        }
+      }
+      this.popupsByAccount.delete(accountId);
+    }
+
+    const view = this.views.get(accountId);
+    if (view) {
+      this.views.delete(accountId);
+      if (!view.webContents.isDestroyed()) {
+        this.viewByWebContentsId.delete(view.webContents.id);
+      }
+      const win = this.callbacks.getMainWindow();
+      if (win && !win.isDestroyed()) {
+        try {
+          win.contentView.removeChildView(view);
+        } catch {
+          // Ignore if already detached.
+        }
+      }
+      if (!view.webContents.isDestroyed()) {
+        view.webContents.close({ waitForBeforeUnload: false });
+      }
+    }
+
+    this.navStates.delete(accountId);
+    this.unreadCounts.delete(accountId);
+    this.domCounts.delete(accountId);
+
+    if (clearSessionData) {
+      const partition = ChannelManager.partitionForAccount(accountId);
+      const ses = session.fromPartition(partition);
+      try {
+        await ses.clearStorageData();
+        await ses.clearCache();
+      } catch {
+        // Best-effort cleanup of partition storage.
+      }
+    }
+  }
+
+  public async probeActiveConversation(accountId: string): Promise<ConversationProbeResult> {
+    const view = this.views.get(accountId);
+    if (!view || view.webContents.isDestroyed()) {
+      return {
+        activeConversationTitle: null,
+        hasFocusedComposer: false,
+        currentOrigin: null
+      };
+    }
+
+    let currentOrigin: string | null = null;
+    try {
+      const rawUrl = view.webContents.getURL();
+      currentOrigin = rawUrl ? new URL(rawUrl).origin : null;
+    } catch {
+      currentOrigin = null;
+    }
+
+    try {
+      const probe = (await view.webContents.executeJavaScript(
+        `(() => {
+          const selectors = [
+            '[data-testid="conversation-header"] h1',
+            '[data-testid="conversation-header"] h2',
+            '[role="main"] header h1',
+            '[role="main"] header h2',
+            'header .header-title',
+            'header .chat-title',
+            '.chat-header .title',
+            '#conversationTitle',
+            '[role="main"] header [dir="auto"]'
+          ];
+          let activeTitle = null;
+          for (const sel of selectors) {
+            const el = document.querySelector(sel);
+            if (el && el.textContent && el.textContent.trim()) {
+              activeTitle = el.textContent.trim().slice(0, 160);
+              break;
+            }
+          }
+          const composers = document.querySelectorAll(
+            '[contenteditable="true"][role="textbox"], [contenteditable="true"], textarea'
+          );
+          let hasComposer = false;
+          for (const c of composers) {
+            const rect = c.getBoundingClientRect();
+            if (rect.width > 40 && rect.height > 16) {
+              hasComposer = true;
+              break;
+            }
+          }
+          return { activeTitle, hasComposer };
+        })();`,
+        true
+      )) as { activeTitle?: unknown; hasComposer?: unknown } | null;
+
+      return {
+        activeConversationTitle:
+          probe && typeof probe.activeTitle === 'string' ? probe.activeTitle : null,
+        hasFocusedComposer: Boolean(probe && probe.hasComposer),
+        currentOrigin
+      };
+    } catch {
+      return {
+        activeConversationTitle: null,
+        hasFocusedComposer: false,
+        currentOrigin
+      };
+    }
+  }
+
+  public async sendReplyIntoActiveComposer(accountId: string, text: string): Promise<boolean> {
+    const view = this.views.get(accountId);
+    if (!view || view.webContents.isDestroyed()) {
+      return false;
+    }
+
+    try {
+      const focused = (await view.webContents.executeJavaScript(
+        `(() => {
+          const candidates = Array.from(document.querySelectorAll(
+            '[contenteditable="true"][role="textbox"], [contenteditable="true"], textarea'
+          )).filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 40 && r.height > 16 && r.bottom > window.innerHeight * 0.35;
+          });
+          const target = candidates[candidates.length - 1];
+          if (!target) return false;
+          target.focus();
+          return true;
+        })();`,
+        true
+      )) as boolean;
+
+      if (!focused) {
+        return false;
+      }
+
+      view.webContents.focus();
+      await view.webContents.insertText(text);
+      view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+      view.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public disposeAll(): void {
+    for (const popups of this.popupsByAccount.values()) {
+      for (const popup of popups) {
+        if (!popup.isDestroyed()) {
+          popup.close();
+        }
+      }
+    }
+    this.popupsByAccount.clear();
+
+    for (const view of this.views.values()) {
+      if (!view.webContents.isDestroyed()) {
+        view.webContents.close({ waitForBeforeUnload: false });
+      }
+    }
+    this.views.clear();
+    this.viewByWebContentsId.clear();
+  }
+
+  public static partitionForAccount(accountId: string): string {
+    return `persist:gvmc-${accountId}`;
+  }
+
+  private createViewForAccount(account: ChatAccount): WebContentsView {
+    const partition = ChannelManager.partitionForAccount(account.id);
+    const ses = session.fromPartition(partition);
+    this.configureSessionIfNeeded(partition, ses, account.id);
+
+    const view = new WebContentsView({
+      webPreferences: {
+        partition,
+        preload: path.join(__dirname, '..', 'preload', 'channelPreload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        spellcheck: true
+      }
+    });
+
+    this.views.set(account.id, view);
+    this.viewByWebContentsId.set(view.webContents.id, account.id);
+    this.navStates.set(account.id, { ...DEFAULT_NAV_STATE });
+
+    const win = this.callbacks.getMainWindow();
+    if (win && !win.isDestroyed()) {
+      win.contentView.addChildView(view);
+    }
+
+    this.attachWebContentsObservers(view.webContents, account.id);
+    this.attachNavigationAndPopupPolicy(view.webContents, account.id, partition);
+    this.attachShortcutIntercept(view.webContents);
+
+    const initialUrl = normalizeAccountUrl(account.urlString);
+    if (initialUrl) {
+      void view.webContents.loadURL(initialUrl.toString(), { userAgent: this.desktopUserAgent });
+    }
+
+    return view;
+  }
+
+  private configureSessionIfNeeded(partition: string, ses: Session, accountId: string): void {
+    if (this.configuredPartitions.has(partition)) {
+      return;
+    }
+    this.configuredPartitions.add(partition);
+    ses.setUserAgent(this.desktopUserAgent);
+
+    // Strip Electron/app tokens from User-Agent headers if any subresource overrides them.
+    ses.webRequest.onBeforeSendHeaders((details, callback) => {
+      const headers = { ...details.requestHeaders };
+      delete headers['user-agent'];
+      headers['User-Agent'] = this.desktopUserAgent;
+      callback({ requestHeaders: headers });
+    });
+
+    // Non-overwriting download handler saving directly to user's Downloads folder.
+    ses.on('will-download', (_event, item) => {
+      const downloadsDir = app.getPath('downloads');
+      try {
+        fs.mkdirSync(downloadsDir, { recursive: true });
+      } catch {
+        this.callbacks.onStatusMessage('Could not access Downloads directory.', true);
+        item.cancel();
+        return;
+      }
+
+      const destination = uniqueDownloadPath(
+        downloadsDir,
+        item.getFilename() || 'download',
+        this.reservedDownloadPaths
+      );
+      this.reservedDownloadPaths.add(destination);
+      item.setSavePath(destination);
+
+      const basename = path.basename(destination);
+      this.callbacks.onStatusMessage(`Downloading ${basename}...`, false);
+
+      item.once('done', (_doneEvent, state) => {
+        this.reservedDownloadPaths.delete(destination);
+        if (state === 'completed') {
+          this.callbacks.onStatusMessage(`Saved to Downloads: ${basename}`, false);
+        } else if (state !== 'cancelled') {
+          this.callbacks.onStatusMessage(`Download failed: ${basename}`, true);
+        }
+      });
+    });
+
+    ses.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
+      const account = this.callbacks.getAccount(accountId);
+      if (!account) {
+        return false;
+      }
+      if (permission === 'notifications') {
+        return isTrustedChannelOrigin(requestingOrigin, account);
+      }
+      if (permission === 'media' || permission === 'mediaKeySystem' || permission === 'fullscreen') {
+        const key = `${accountId}|${requestingOrigin}|${permission}`;
+        return this.mediaPermissionCache.get(key) ?? false;
+      }
+      return false;
+    });
+
+    ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      const account = this.callbacks.getAccount(accountId);
+      const origin = details.requestingUrl || webContents.getURL();
+      if (!account || !isTrustedChannelOrigin(origin, account)) {
+        callback(false);
+        return;
+      }
+
+      if (permission === 'notifications' || permission === 'fullscreen' || permission === 'clipboard-sanitized-write') {
+        callback(true);
+        return;
+      }
+
+      if (permission === 'media' || permission === 'display-capture') {
+        const cacheKey = `${accountId}|${origin}|${permission}`;
+        const cached = this.mediaPermissionCache.get(cacheKey);
+        if (cached !== undefined) {
+          callback(cached);
+          return;
+        }
+
+        const mainWindow = this.callbacks.getMainWindow();
+        const promptHost = (() => {
+          try {
+            return new URL(origin).hostname;
+          } catch {
+            return origin;
+          }
+        })();
+
+        const promptOptions: Electron.MessageBoxOptions = {
+          type: 'question',
+          buttons: ['Allow', 'Deny'],
+          defaultId: 0,
+          cancelId: 1,
+          title: 'Camera & Microphone Access',
+          message: `Allow "${account.name}" to access your camera or microphone?`,
+          detail: `${promptHost} is requesting ${permission} permission for voice or video calls.`
+        };
+
+        const showPrompt = mainWindow && !mainWindow.isDestroyed()
+          ? dialog.showMessageBox(mainWindow, promptOptions)
+          : dialog.showMessageBox(promptOptions);
+
+        void showPrompt.then(({ response }) => {
+          const granted = response === 0;
+          this.mediaPermissionCache.set(cacheKey, granted);
+          callback(granted);
+        });
+        return;
+      }
+
+      callback(false);
+    });
+  }
+
+  private attachWebContentsObservers(wc: WebContents, accountId: string): void {
+    const emitNav = (patch: Partial<WebNavigationState>) => {
+      const current = this.navStates.get(accountId) ?? { ...DEFAULT_NAV_STATE };
+      const next: WebNavigationState = {
+        ...current,
+        ...patch,
+        canGoBack: !wc.isDestroyed() ? wc.navigationHistory.canGoBack() : false,
+        canGoForward: !wc.isDestroyed() ? wc.navigationHistory.canGoForward() : false
+      };
+      this.navStates.set(accountId, next);
+      this.callbacks.onNavigationStateChanged(accountId, next);
+    };
+
+    wc.on('page-title-updated', (_event, title) => {
+      emitNav({ title });
+      this.updateUnreadForAccount(accountId, title, this.domCounts.get(accountId) ?? 0);
+    });
+
+    wc.on('did-start-loading', () => {
+      emitNav({ isLoading: true, lastError: null });
+      this.syncVisibility();
+    });
+
+    wc.on('did-stop-loading', () => {
+      emitNav({
+        isLoading: false,
+        currentUrl: wc.getURL() || null,
+        title: wc.getTitle() || ''
+      });
+      this.syncVisibility();
+    });
+
+    wc.on('did-navigate', (_event, url) => {
+      this.domCounts.set(accountId, 0);
+      emitNav({ currentUrl: url, lastError: null });
+      this.syncVisibility();
+    });
+
+    wc.on('did-navigate-in-page', (_event, url) => {
+      emitNav({ currentUrl: url });
+    });
+
+    wc.on('did-fail-load', (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3 /* ERR_ABORTED */) {
+        return;
+      }
+      emitNav({
+        isLoading: false,
+        lastError: `${errorDescription} (code ${errorCode})`
+      });
+      this.syncVisibility();
+      this.callbacks.onStatusMessage(`Failed to load page: ${errorDescription}`, true);
+    });
+  }
+
+  private attachNavigationAndPopupPolicy(wc: WebContents, accountId: string, partition: string): void {
+    wc.on('will-navigate', (event, url) => {
+      const account = this.callbacks.getAccount(accountId);
+      if (!account) {
+        event.preventDefault();
+        return;
+      }
+      const route = routeNavigation(url, account, { isNewWindow: false, isMainFrame: true });
+      if (route === 'block') {
+        event.preventDefault();
+      } else if (route === 'openExternalBrowser') {
+        event.preventDefault();
+        if (isSafeExternalUrl(url)) {
+          void shell.openExternal(url);
+        }
+      }
+    });
+
+    wc.setWindowOpenHandler((details) => {
+      const account = this.callbacks.getAccount(accountId);
+      if (!account) {
+        return { action: 'deny' };
+      }
+
+      const route = routeNavigation(details.url, account, { isNewWindow: true, isMainFrame: true });
+      if (route === 'openPopup' || route === 'allowInApp') {
+        const mainWindow = this.callbacks.getMainWindow();
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            width: 520,
+            height: 680,
+            minWidth: 380,
+            minHeight: 460,
+            title: `${account.name} — Sign In`,
+            parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
+            autoHideMenuBar: true,
+            webPreferences: {
+              partition,
+              contextIsolation: true,
+              nodeIntegration: false,
+              sandbox: true
+            }
+          }
+        };
+      }
+
+      if (route === 'openExternalBrowser' && isSafeExternalUrl(details.url)) {
+        void shell.openExternal(details.url);
+      }
+
+      return { action: 'deny' };
+    });
+
+    wc.on('did-create-window', (popupWindow) => {
+      popupWindow.webContents.setUserAgent(this.desktopUserAgent);
+
+      let tracked = this.popupsByAccount.get(accountId);
+      if (!tracked) {
+        tracked = new Set();
+        this.popupsByAccount.set(accountId, tracked);
+      }
+      tracked.add(popupWindow);
+
+      popupWindow.once('closed', () => {
+        this.popupsByAccount.get(accountId)?.delete(popupWindow);
+      });
+
+      popupWindow.webContents.on('will-navigate', (event, url) => {
+        const account = this.callbacks.getAccount(accountId);
+        if (!account) {
+          event.preventDefault();
+          return;
+        }
+        const route = routeInPopup(url, account, true);
+        if (route === 'block') {
+          event.preventDefault();
+        } else if (route === 'openExternalBrowser') {
+          event.preventDefault();
+          if (isSafeExternalUrl(url)) {
+            void shell.openExternal(url);
+          }
+        }
+      });
+
+      popupWindow.webContents.setWindowOpenHandler((details) => {
+        const account = this.callbacks.getAccount(accountId);
+        if (!account) {
+          return { action: 'deny' };
+        }
+        const route = routeInPopup(details.url, account, true);
+        if (route === 'allowInApp' || route === 'openPopup') {
+          if (details.url && details.url.toLowerCase() !== 'about:blank') {
+            void popupWindow.loadURL(details.url, { userAgent: this.desktopUserAgent });
+          }
+          return { action: 'deny' };
+        }
+        if (route === 'openExternalBrowser' && isSafeExternalUrl(details.url)) {
+          void shell.openExternal(details.url);
+        }
+        return { action: 'deny' };
+      });
+    });
+  }
+
+  private attachShortcutIntercept(wc: WebContents): void {
+    wc.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown') {
+        return;
+      }
+      const primaryMod = process.platform === 'darwin' ? input.meta : input.control;
+      if (!primaryMod || input.alt) {
+        return;
+      }
+
+      const key = input.key.toLowerCase();
+      if (/^[1-9]$/.test(key) && !input.shift) {
+        event.preventDefault();
+        this.callbacks.onShortcutCommand({ type: 'selectIndex', index: Number(key) });
+        return;
+      }
+      if (key === '\\' && !input.shift) {
+        event.preventDefault();
+        this.callbacks.onShortcutCommand({ type: 'toggleSidebar' });
+        return;
+      }
+      if (key === 'n' && !input.shift) {
+        event.preventDefault();
+        this.callbacks.onShortcutCommand({ type: 'addAccount' });
+        return;
+      }
+      if (key === 'r') {
+        event.preventDefault();
+        this.callbacks.onShortcutCommand({ type: 'reload', bypassCache: input.shift });
+        return;
+      }
+      if (key === '[' && !input.shift) {
+        event.preventDefault();
+        this.callbacks.onShortcutCommand({ type: 'goBack' });
+        return;
+      }
+      if (key === ']' && !input.shift) {
+        event.preventDefault();
+        this.callbacks.onShortcutCommand({ type: 'goForward' });
+        return;
+      }
+      if (key === 'm' && input.shift) {
+        event.preventDefault();
+        this.callbacks.onShortcutCommand({ type: 'toggleMute' });
+      }
+    });
+  }
+
+  private updateUnreadForAccount(accountId: string, title: string, domCount: number): void {
+    const previous = this.unreadCounts.get(accountId) ?? 0;
+    const next = effectiveUnreadCount(title, domCount);
+    if (previous !== next) {
+      this.unreadCounts.set(accountId, next);
+      this.callbacks.onUnreadCountChanged(accountId, previous, next, this.getCurrentUrl(accountId));
+    }
+  }
+
+  private syncVisibility(): void {
+    for (const [id, view] of this.views.entries()) {
+      const nav = this.navStates.get(id);
+      const hasErrorOverlay = Boolean(nav?.lastError && !nav.isLoading);
+      const shouldShow = !this.modalOpen && !hasErrorOverlay && id === this.activeAccountId;
+      view.setVisible(shouldShow);
+    }
+  }
+
+  private layoutActiveView(): void {
+    const win = this.callbacks.getMainWindow();
+    if (!win || win.isDestroyed() || !this.activeAccountId) {
+      return;
+    }
+    const activeView = this.views.get(this.activeAccountId);
+    if (!activeView) {
+      return;
+    }
+    const [width, height] = win.getContentSize();
+    const x = Math.max(0, Math.round(this.layout.sidebarWidth));
+    const y = Math.max(0, Math.round(this.layout.toolbarHeight));
+    const viewWidth = Math.max(0, width - x);
+    const viewHeight = Math.max(0, height - y);
+    activeView.setBounds({ x, y, width: viewWidth, height: viewHeight });
+  }
+}

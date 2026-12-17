@@ -1,0 +1,7 @@
+node_modules/
+dist/
+out/
+release/
+assets/icons/*.png
+*.tsbuildinfo
+.vitest/

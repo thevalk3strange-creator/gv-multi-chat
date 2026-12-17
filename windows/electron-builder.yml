@@ -1,0 +1,43 @@
+appId: com.gv.multichat
+productName: GV MultiChat
+copyright: Copyright © 2026 GV MultiChat Contributors
+
+directories:
+  output: release
+  buildResources: assets
+
+files:
+  - dist/**/*
+  - package.json
+
+extraResources:
+  - from: assets
+    to: assets
+    filter:
+      - icon.ico
+      - icon.png
+      - icons/*.png
+
+asar: true
+
+win:
+  icon: assets/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+nsis:
+  artifactName: GVMultiChat-Setup-${version}.${ext}
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: GV MultiChat
+
+portable:
+  artifactName: GVMultiChat-Portable-${version}.${ext}
