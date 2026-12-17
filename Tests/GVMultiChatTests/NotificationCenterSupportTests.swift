@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import UserNotifications
 @testable import GVMultiChatCore
 
 @Suite("NotificationCenterSupport")
@@ -26,5 +27,37 @@ struct NotificationCenterSupportTests {
         #expect(!NotificationCenterSupport.isAvailable(bundleURL: appURL, bundleIdentifier: nil))
         #expect(!NotificationCenterSupport.isAvailable(bundleURL: appURL, bundleIdentifier: ""))
         #expect(!NotificationCenterSupport.isAvailable(bundleURL: appURL, bundleIdentifier: "   "))
+    }
+
+    @Test("Diagnoses denied permissions and disabled banner alert style accurately")
+    func diagnosesSettingsIssues() {
+        #expect(
+            NotificationCenterSupport.diagnose(
+                authorizationStatus: .denied,
+                alertStyle: .banner,
+                notificationCenterSetting: .enabled
+            ) == .denied
+        )
+        #expect(
+            NotificationCenterSupport.diagnose(
+                authorizationStatus: .authorized,
+                alertStyle: .none,
+                notificationCenterSetting: .enabled
+            ) == .bannersDisabled
+        )
+        #expect(
+            NotificationCenterSupport.diagnose(
+                authorizationStatus: .authorized,
+                alertStyle: .banner,
+                notificationCenterSetting: .enabled
+            ) == nil
+        )
+        #expect(
+            NotificationCenterSupport.diagnose(
+                authorizationStatus: .notDetermined,
+                alertStyle: .none,
+                notificationCenterSetting: .notSupported
+            ) == nil
+        )
     }
 }

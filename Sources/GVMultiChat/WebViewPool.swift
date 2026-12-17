@@ -13,6 +13,10 @@ final class WebViewPool {
 
     private var entries: [UUID: Entry] = [:]
 
+    var allWebViews: [WKWebView] {
+        entries.values.map(\.webView)
+    }
+
     func existingWebView(for accountID: UUID) -> WKWebView? {
         entries[accountID]?.webView
     }
@@ -22,6 +26,7 @@ final class WebViewPool {
         accountProvider: @escaping (UUID) -> ChatAccount?,
         onUnreadSignal: @escaping (UUID, String?, Int) -> Void,
         onWebNotification: @escaping (UUID, WebNotificationSignal) -> Void,
+        onDomIncomingMessage: @escaping (UUID, IncomingDomMessageSignal) -> Void,
         onOpenPopup: @escaping (UUID, WKWebView) -> Void,
         onStatusMessage: @escaping (String, Bool) -> Void,
         onNavigationStateChange: @escaping (UUID, WebNavigationState) -> Void
@@ -35,6 +40,7 @@ final class WebViewPool {
             accountProvider: { accountProvider(account.id) },
             onUnreadSignal: onUnreadSignal,
             onWebNotification: onWebNotification,
+            onDomIncomingMessage: onDomIncomingMessage,
             onOpenPopup: onOpenPopup,
             onStatusMessage: onStatusMessage,
             onNavigationStateChange: onNavigationStateChange
@@ -50,7 +56,7 @@ final class WebViewPool {
 
         let userContentController = WKUserContentController()
         let userScript = WKUserScript(
-            source: WebViewScripts.unreadAndNotificationBridgeJS,
+            source: WebViewScripts.bridgeScript(for: account.template),
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false
         )
