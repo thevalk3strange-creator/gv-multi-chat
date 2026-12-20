@@ -26,12 +26,12 @@ struct ChannelTemplateTests {
         }
     }
 
-    @Test("All 21 built-in channels bundle valid PNG brand logos and categories cover all cases")
+    @Test("All 22 built-in channels bundle valid PNG brand logos and categories cover all cases")
     func bundledChannelIconsAndCategories() throws {
         let categorized = ChannelCategory.allCases.flatMap { ChannelTemplate.templates(in: $0) }
         #expect(categorized.count == ChannelTemplate.allCases.count)
         #expect(Set(categorized) == Set(ChannelTemplate.allCases))
-        #expect(ChannelTemplate.allCases.count == 22)
+        #expect(ChannelTemplate.allCases.count == 23)
 
         let pngSignature = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
         for template in ChannelTemplate.allCases {
@@ -66,5 +66,24 @@ struct ChannelTemplateTests {
         #expect(ChannelTemplate.tiktokShop.allowedHostSuffixes.contains("tiktok.com"))
         #expect(ChannelTemplate.tiktokShop.allowedHostSuffixes.contains("tiktokv.com"))
         #expect(WebViewScripts.unreadAndNotificationBridgeJS.contains("window.opener"))
+    }
+
+    @Test("SoundCloud and YouTube templates expose media metadata, hosts, and bundled icons")
+    func soundcloudAndYoutubeTemplates() {
+        #expect(ChannelTemplate.soundcloud.displayName == "SoundCloud")
+        #expect(ChannelTemplate.soundcloud.defaultURL.absoluteString == "https://soundcloud.com")
+        #expect(ChannelTemplate.soundcloud.category == .socialAndSeller)
+        #expect(ChannelTemplate.soundcloud.shortBadgeText == "SC")
+        #expect(ChannelTemplate.soundcloud.allowedHostSuffixes.contains("soundcloud.com"))
+        #expect(ChannelTemplate.soundcloud.allowedHostSuffixes.contains("sndcdn.com"))
+        #expect(ChannelTemplate.soundcloud.isMediaChannel)
+
+        #expect(ChannelTemplate.youtube.defaultURL.absoluteString == "https://www.youtube.com")
+        #expect(ChannelTemplate.youtube.allowedHostSuffixes.contains("youtube-nocookie.com"))
+        #expect(ChannelTemplate.youtube.isMediaChannel)
+
+        #expect(!ChannelTemplate.zalo.isMediaChannel)
+        #expect(!ChannelTemplate.messenger.isMediaChannel)
+        #expect(!ChannelTemplate.lark.isMediaChannel)
     }
 }

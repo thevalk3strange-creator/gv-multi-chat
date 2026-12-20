@@ -28,6 +28,8 @@ public enum NavigationPolicyRouter {
         "ogs.google.com",
         "signin.google.com",
         "appleid.apple.com",
+        "idmsa.apple.com",
+        "secure.soundcloud.com",
         "login.microsoftonline.com",
         "login.live.com",
         "id.zalo.me",
@@ -168,9 +170,18 @@ public enum NavigationPolicyRouter {
                 return true
             }
         }
-        // Facebook OAuth & login paths used by Messenger / Pancake
+        // Facebook OAuth & login paths used by Messenger / Pancake / SoundCloud
         if host == "www.facebook.com" || host == "facebook.com" {
             if pathHasSegmentPrefix(path, "/login") || path.contains("/dialog/oauth") {
+                return true
+            }
+        }
+        // SoundCloud native & OAuth sign-in endpoints
+        if hostMatches(host, suffix: "soundcloud.com") {
+            if pathHasSegmentPrefix(path, "/signin")
+                || pathHasSegmentPrefix(path, "/connect")
+                || pathHasSegmentPrefix(path, "/authorize")
+                || pathHasSegmentPrefix(path, "/login") {
                 return true
             }
         }

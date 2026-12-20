@@ -40,6 +40,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
     case threads
     case x
     case youtube
+    case soundcloud
     case metaBusiness
     case shopeeSeller
     case lazadaSeller
@@ -68,7 +69,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
              .telegram, .whatsapp, .discord, .slack, .teams, .gmail:
             return .messagingAndWork
         case .facebook, .instagram, .tiktok, .tiktokShop, .threads,
-             .x, .youtube, .metaBusiness, .shopeeSeller, .lazadaSeller:
+             .x, .youtube, .soundcloud, .metaBusiness, .shopeeSeller, .lazadaSeller:
             return .socialAndSeller
         case .custom:
             return .custom
@@ -95,6 +96,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .threads: return "Threads"
         case .x: return "X"
         case .youtube: return "YouTube"
+        case .soundcloud: return "SoundCloud"
         case .metaBusiness: return "Meta Business"
         case .shopeeSeller: return "Shopee Seller"
         case .lazadaSeller: return "Lazada Seller"
@@ -122,6 +124,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .threads: return URL(string: "https://www.threads.net")!
         case .x: return URL(string: "https://x.com")!
         case .youtube: return URL(string: "https://www.youtube.com")!
+        case .soundcloud: return URL(string: "https://soundcloud.com")!
         case .metaBusiness: return URL(string: "https://business.facebook.com")!
         case .shopeeSeller: return URL(string: "https://banhang.shopee.vn")!
         case .lazadaSeller: return URL(string: "https://sellercenter.lazada.vn")!
@@ -149,6 +152,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .threads: return "#101010"
         case .x: return "#0F1419"
         case .youtube: return "#FF0000"
+        case .soundcloud: return "#FF5500"
         case .metaBusiness: return "#0081FB"
         case .shopeeSeller: return "#EE4D2D"
         case .lazadaSeller: return "#0F146D"
@@ -176,6 +180,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .threads: return "TH"
         case .x: return "X"
         case .youtube: return "YT"
+        case .soundcloud: return "SC"
         case .metaBusiness: return "MB"
         case .shopeeSeller: return "SP"
         case .lazadaSeller: return "LZ"
@@ -192,8 +197,14 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .gmail: return "envelope.fill"
         case .facebook, .instagram, .threads, .x: return "at"
         case .tiktok, .youtube: return "play.rectangle.fill"
+        case .soundcloud: return "waveform"
         case .custom: return "globe"
         }
+    }
+
+    /// Dedicated audio/video streaming channels where chat DOM conversation scraping should be skipped.
+    public var isMediaChannel: Bool {
+        self == .youtube || self == .soundcloud
     }
 
     /// Bundled PNG filename (without extension) under `Resources/ChannelIcons/`.
@@ -239,7 +250,9 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .x:
             return ["x.com", "twitter.com", "t.co"]
         case .youtube:
-            return ["youtube.com", "youtu.be", "accounts.google.com"]
+            return ["youtube.com", "youtu.be", "youtube-nocookie.com", "accounts.google.com"]
+        case .soundcloud:
+            return ["soundcloud.com", "sndcdn.com", "accounts.google.com"]
         case .metaBusiness:
             return ["business.facebook.com", "facebook.com", "fb.com", "instagram.com"]
         case .shopeeSeller:

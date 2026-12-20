@@ -22,7 +22,14 @@ struct AccountEditorSheet: View {
     }
 
     let mode: Mode
-    let onSave: (_ name: String, _ template: ChannelTemplate, _ urlString: String, _ colorHex: String, _ isMuted: Bool) -> Void
+    let onSave: (
+        _ name: String,
+        _ template: ChannelTemplate,
+        _ urlString: String,
+        _ colorHex: String,
+        _ isMuted: Bool,
+        _ allowBackgroundAudio: Bool
+    ) -> Void
 
     @Environment(\.dismiss) private var dismiss
 
@@ -31,12 +38,20 @@ struct AccountEditorSheet: View {
     @State private var urlString: String
     @State private var colorHex: String
     @State private var isMuted: Bool
+    @State private var allowBackgroundAudio: Bool
     @State private var searchQuery: String = ""
     @State private var validationError: String?
 
     init(
         mode: Mode,
-        onSave: @escaping (_ name: String, _ template: ChannelTemplate, _ urlString: String, _ colorHex: String, _ isMuted: Bool) -> Void
+        onSave: @escaping (
+            _ name: String,
+            _ template: ChannelTemplate,
+            _ urlString: String,
+            _ colorHex: String,
+            _ isMuted: Bool,
+            _ allowBackgroundAudio: Bool
+        ) -> Void
     ) {
         self.mode = mode
         self.onSave = onSave
@@ -49,12 +64,14 @@ struct AccountEditorSheet: View {
             _urlString = State(initialValue: initial.defaultURL.absoluteString)
             _colorHex = State(initialValue: initial.defaultColorHex)
             _isMuted = State(initialValue: false)
+            _allowBackgroundAudio = State(initialValue: false)
         case .edit(let account):
             _template = State(initialValue: account.template)
             _name = State(initialValue: account.name)
             _urlString = State(initialValue: account.urlString)
             _colorHex = State(initialValue: account.colorHex)
             _isMuted = State(initialValue: account.isMuted)
+            _allowBackgroundAudio = State(initialValue: account.allowBackgroundAudio)
         }
     }
 
@@ -181,6 +198,9 @@ struct AccountEditorSheet: View {
                 }
 
                 Toggle("Mute desktop notifications", isOn: $isMuted)
+
+                Toggle("Allow background audio when switching tabs", isOn: $allowBackgroundAudio)
+                    .help("Keep music or audio playing when leaving this tab (e.g. SoundCloud), even when Auto-Pause Inactive Media is enabled.")
             }
             .formStyle(.grouped)
             .scrollDisabled(true)
@@ -249,7 +269,8 @@ struct AccountEditorSheet: View {
             template,
             validURL.absoluteString,
             colorHex,
-            isMuted
+            isMuted,
+            allowBackgroundAudio
         )
         dismiss()
     }

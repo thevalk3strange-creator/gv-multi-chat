@@ -60,8 +60,21 @@ public struct ChatAccount: Identifiable, Codable, Equatable, Sendable {
     public var urlString: String
     public var colorHex: String
     public var isMuted: Bool
+    public var allowBackgroundAudio: Bool
     public var sortOrder: Int
     public let createdAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case template
+        case urlString
+        case colorHex
+        case isMuted
+        case allowBackgroundAudio
+        case sortOrder
+        case createdAt
+    }
 
     public init(
         id: UUID = UUID(),
@@ -70,6 +83,7 @@ public struct ChatAccount: Identifiable, Codable, Equatable, Sendable {
         urlString: String? = nil,
         colorHex: String? = nil,
         isMuted: Bool = false,
+        allowBackgroundAudio: Bool = false,
         sortOrder: Int = 0,
         createdAt: Date = Date()
     ) {
@@ -81,8 +95,22 @@ public struct ChatAccount: Identifiable, Codable, Equatable, Sendable {
         self.urlString = urlString ?? template.defaultURL.absoluteString
         self.colorHex = colorHex ?? template.defaultColorHex
         self.isMuted = isMuted
+        self.allowBackgroundAudio = allowBackgroundAudio
         self.sortOrder = sortOrder
         self.createdAt = createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        template = try container.decode(ChannelTemplate.self, forKey: .template)
+        urlString = try container.decode(String.self, forKey: .urlString)
+        colorHex = try container.decode(String.self, forKey: .colorHex)
+        isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        allowBackgroundAudio = try container.decodeIfPresent(Bool.self, forKey: .allowBackgroundAudio) ?? false
+        sortOrder = try container.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
+        createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
     }
 
     public var url: URL? {

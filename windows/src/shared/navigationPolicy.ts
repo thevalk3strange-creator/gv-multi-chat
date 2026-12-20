@@ -20,7 +20,16 @@ const SAFE_EMBEDDED_SCHEMES = new Set(['blob:', 'data:']);
 
 const GENERAL_AUTH_HOSTS = new Set([
   'accounts.google.com',
+  'accounts.youtube.com',
+  'consent.google.com',
+  'consent.youtube.com',
+  'gds.google.com',
+  'myaccount.google.com',
+  'ogs.google.com',
+  'signin.google.com',
   'appleid.apple.com',
+  'idmsa.apple.com',
+  'secure.soundcloud.com',
   'login.microsoftonline.com',
   'login.live.com',
   'id.zalo.me',
@@ -35,6 +44,10 @@ const GENERAL_AUTH_HOSTS = new Set([
   'oauth.telegram.org',
   'auth.tiktok.com',
   'passport.tiktok.com',
+  'login.tiktok.com',
+  'accounts.tiktok.com',
+  'passport.tiktokv.com',
+  'passport-va.tiktokv.com',
   'accounts.shopee.vn',
   'id.shopee.vn',
   'auth.lazada.vn'
@@ -69,6 +82,18 @@ export function isAuthEndpoint(url: URL): boolean {
   // Lark / Feishu passport endpoints
   if (host.endsWith('.larksuite.com') || host === 'larksuite.com') {
     if (path.startsWith('/accounts') || path.includes('/passport')) {
+      return true;
+    }
+  }
+
+  // SoundCloud native & OAuth sign-in endpoints
+  if (hostMatches(host, 'soundcloud.com')) {
+    if (
+      path.startsWith('/signin') ||
+      path.startsWith('/connect') ||
+      path.startsWith('/authorize') ||
+      path.startsWith('/login')
+    ) {
       return true;
     }
   }

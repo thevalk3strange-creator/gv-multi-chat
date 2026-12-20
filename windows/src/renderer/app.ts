@@ -22,6 +22,7 @@ interface EditorState {
   urlString: string;
   colorHex: string;
   isMuted: boolean;
+  allowBackgroundAudio: boolean;
   searchQuery: string;
 }
 
@@ -147,7 +148,8 @@ function renderSidebar(): void {
     row.setAttribute('aria-selected', isSelected ? 'true' : 'false');
     const shortcutText = index < 9 ? ` (Ctrl+${index + 1})` : '';
     const unreadTooltip = unread > 0 ? ` • ${unread} unread` : '';
-    row.title = `${account.name} — ${template.displayName}${shortcutText}${unreadTooltip}`;
+    const bgAudioTooltip = account.allowBackgroundAudio ? ' • [Background Audio]' : '';
+    row.title = `${account.name} — ${template.displayName}${shortcutText}${unreadTooltip}${bgAudioTooltip}`;
 
     const logo = buildLogoNode(template, account.urlString, account.colorHex);
     row.appendChild(logo);
@@ -175,6 +177,14 @@ function renderSidebar(): void {
       muted.textContent = '🔕';
       muted.title = 'Notifications muted';
       nameLine.appendChild(muted);
+    }
+
+    if (account.allowBackgroundAudio) {
+      const bgAudio = document.createElement('span');
+      bgAudio.className = 'bg-audio-glyph';
+      bgAudio.textContent = '♫';
+      bgAudio.title = 'Background audio allowed when switching tabs';
+      nameLine.appendChild(bgAudio);
     }
 
     const channelLabel = document.createElement('div');
@@ -262,9 +272,16 @@ function renderToolbarAndOverlays(): void {
   const backBtn = el<HTMLButtonElement>('btn-back');
   const forwardBtn = el<HTMLButtonElement>('btn-forward');
   const reloadBtn = el<HTMLButtonElement>('btn-reload');
+  const autoPauseBtn = el<HTMLButtonElement>('btn-auto-pause');
   const muteBtn = el<HTMLButtonElement>('btn-mute');
   const editBtn = el<HTMLButtonElement>('btn-edit');
   const browserBtn = el<HTMLButtonElement>('btn-open-browser');
+
+  autoPauseBtn.classList.toggle('active', snapshot.autoPauseInactiveMedia);
+  autoPauseBtn.setAttribute('aria-pressed', snapshot.autoPauseInactiveMedia ? 'true' : 'false');
+  autoPauseBtn.title = snapshot.autoPauseInactiveMedia
+    ? 'Auto-Pause Inactive Media: ON (Ctrl+Shift+P) — Click to allow background playback'
+    : 'Auto-Pause Inactive Media: OFF (Ctrl+Shift+P) — Click to auto-pause audio/video when switching tabs';
 
   backBtn.disabled = !navState?.canGoBack;
   forwardBtn.disabled = !navState?.canGoForward;
@@ -499,6 +516,7 @@ function openAddModal(): void {
     urlString: initial.defaultUrl,
     colorHex: initial.defaultColorHex,
     isMuted: false,
+    allowBackgroundAudio: false,
     searchQuery: ''
   };
   populateEditorInputs();
@@ -516,6 +534,7 @@ function openEditModal(account: ChatAccount): void {
     urlString: account.urlString,
     colorHex: account.colorHex,
     isMuted: account.isMuted,
+    allowBackgroundAudio: Boolean(account.allowBackgroundAudio),
     searchQuery: ''
   };
   populateEditorInputs();
@@ -530,6 +549,7 @@ function populateEditorInputs(): void {
   el<HTMLInputElement>('account-name').value = editorState.name;
   el<HTMLInputElement>('account-url').value = editorState.urlString;
   el<HTMLInputElement>('account-muted').checked = editorState.isMuted;
+  el<HTMLInputElement>('account-allow-bg-audio').checked = editorState.allowBackgroundAudio;
   el<HTMLElement>('editor-error').classList.add('hidden');
 }
 
@@ -601,6 +621,9 @@ function wireEvents(): void {
       void window.gvmc.reloadAccount(snapshot.selectedAccountId, true);
     }
   });
+  el<HTMLButtonElement>('btn-auto-pause').addEventListener('click', () => {
+    void window.gvmc.toggleAutoPauseInactiveMedia();
+  });
   el<HTMLButtonElement>('btn-mute').addEventListener('click', () => {
     if (snapshot?.selectedAccountId) {
       void window.gvmc.toggleMute(snapshot.selectedAccountId);
@@ -646,6 +669,11 @@ function wireEvents(): void {
     editorState.isMuted = (e.target as HTMLInputElement).checked;
   });
 
+  el<HTMLInputElement>('account-allow-bg-audio').addEventListener('change', (e) => {
+    if (!editorState) return;
+    editorState.allowBackgroundAudio = (e.target as HTMLInputElement).checked;
+  });
+
   el<HTMLButtonElement>('editor-cancel-btn').addEventListener('click', closeEditorModal);
   el<HTMLElement>('editor-backdrop').addEventListener('click', (e) => {
     if (e.target === e.currentTarget) {
@@ -665,7 +693,8 @@ function wireEvents(): void {
           template: editorState.templateId,
           urlString: editorState.urlString,
           colorHex: editorState.colorHex,
-          isMuted: editorState.isMuted
+          isMuted: editorState.isMuted,
+          allowBackgroundAudio: editorState.allowBackgroundAudio
         });
       } else if (editorState.editingAccountId) {
         await window.gvmc.updateAccount({
@@ -674,7 +703,8 @@ function wireEvents(): void {
           template: editorState.templateId,
           urlString: editorState.urlString,
           colorHex: editorState.colorHex,
-          isMuted: editorState.isMuted
+          isMuted: editorState.isMuted,
+          allowBackgroundAudio: editorState.allowBackgroundAudio
         });
       }
       closeEditorModal();

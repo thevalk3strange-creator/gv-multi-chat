@@ -5,6 +5,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var viewModel: AppViewModel?
     private var appNapActivity: NSObjectProtocol?
+    private var windowVisibilityObservers: [NSObjectProtocol] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -14,6 +15,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             reason: "Keep GV MultiChat web channels connected for real-time desktop notifications"
         )
         viewModel?.notificationBridge.configure()
+        registerWindowVisibilityObservers()
+    }
+
+    private func registerWindowVisibilityObservers() {
+        guard windowVisibilityObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSApplication.didHideNotification,
+            NSApplication.didUnhideNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification
+        ]
+        for name in names {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.viewModel?.updateWindowVisibilityForMedia()
+                }
+            }
+            windowVisibilityObservers.append(token)
+        }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -38,6 +59,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        for token in windowVisibilityObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        windowVisibilityObservers.removeAll()
         if let appNapActivity {
             ProcessInfo.processInfo.endActivity(appNapActivity)
             self.appNapActivity = nil
@@ -118,6 +143,26 @@ struct GVMultiChatApp: App {
                     }
                 }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
+                .disabled(viewModel.selectedAccount == nil)
+
+                Toggle(
+                    "Auto-Pause Inactive Media",
+                    isOn: Binding(
+                        get: { viewModel.autoPauseInactiveMedia },
+                        set: { viewModel.setAutoPauseInactiveMedia($0) }
+                    )
+                )
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+
+                Button(
+                    viewModel.selectedAccount?.allowBackgroundAudio == true
+                        ? "Pause Active Channel Media When Inactive"
+                        : "Allow Background Audio for Active Channel"
+                ) {
+                    if let id = viewModel.selectedAccountID {
+                        viewModel.toggleAllowBackgroundAudio(accountID: id)
+                    }
+                }
                 .disabled(viewModel.selectedAccount == nil)
 
                 Button("Send Test Notification") {

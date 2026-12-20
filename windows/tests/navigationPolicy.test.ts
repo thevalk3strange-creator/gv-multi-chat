@@ -15,6 +15,7 @@ function makeAccount(overrides: Partial<ChatAccount> = {}): ChatAccount {
     urlString: 'https://www.tiktok.com',
     colorHex: '#0F0F0F',
     isMuted: false,
+    allowBackgroundAudio: false,
     sortOrder: 0,
     createdAt: '2026-01-01T00:00:00.000Z',
     ...overrides
@@ -85,5 +86,33 @@ describe('NavigationPolicyRouter', () => {
     expect(isSafeExternalUrl('mailto:user@example.com')).toBe(true);
     expect(isSafeExternalUrl('file:///etc/passwd')).toBe(false);
     expect(isSafeExternalUrl('javascript:alert(1)')).toBe(false);
+  });
+
+  it('routes SoundCloud native, Google, Apple, and Facebook OAuth popups in-app while escaping external links', () => {
+    const soundcloud = makeAccount({
+      template: 'soundcloud',
+      urlString: 'https://soundcloud.com',
+      colorHex: '#FF5500'
+    });
+    const oauthUrls = [
+      'https://secure.soundcloud.com/connect',
+      'https://soundcloud.com/signin',
+      'https://accounts.google.com/o/oauth2/v2/auth',
+      'https://appleid.apple.com/auth/authorize',
+      'https://idmsa.apple.com/appleauth/auth/signin',
+      'https://www.facebook.com/v18.0/dialog/oauth'
+    ];
+
+    for (const url of oauthUrls) {
+      expect(routeNavigation(url, soundcloud, { isNewWindow: true })).toBe('openPopup');
+      expect(routeInPopup(url, soundcloud, true)).toBe('allowInApp');
+    }
+
+    expect(
+      routeNavigation('https://bandcamp.example.com/merch', soundcloud, { isNewWindow: true })
+    ).toBe('openExternalBrowser');
+    expect(routeInPopup('https://bandcamp.example.com/merch', soundcloud, true)).toBe(
+      'openExternalBrowser'
+    );
   });
 });

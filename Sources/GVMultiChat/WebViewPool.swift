@@ -30,7 +30,8 @@ final class WebViewPool {
         onDomIncomingMessage: @escaping (UUID, IncomingDomMessageSignal) -> Void,
         onOpenPopup: @escaping (UUID, WKWebView, CGSize) -> Void,
         onStatusMessage: @escaping (String, Bool) -> Void,
-        onNavigationStateChange: @escaping (UUID, WebNavigationState) -> Void
+        onNavigationStateChange: @escaping (UUID, WebNavigationState) -> Void,
+        onPageNavigationReady: @escaping (UUID) -> Void = { _ in }
     ) -> WKWebView {
         if let existing = entries[account.id] {
             return existing.webView
@@ -45,7 +46,8 @@ final class WebViewPool {
             onDomIncomingMessage: onDomIncomingMessage,
             onOpenPopup: onOpenPopup,
             onStatusMessage: onStatusMessage,
-            onNavigationStateChange: onNavigationStateChange
+            onNavigationStateChange: onNavigationStateChange,
+            onPageNavigationReady: onPageNavigationReady
         )
 
         let configuration = WKWebViewConfiguration()
@@ -54,6 +56,7 @@ final class WebViewPool {
         configuration.defaultWebpagePreferences.preferredContentMode = .desktop
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        configuration.preferences.isElementFullscreenEnabled = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
 
         let userContentController = WKUserContentController()
@@ -93,6 +96,15 @@ final class WebViewPool {
             webView.reloadFromOrigin()
         } else {
             webView.reload()
+        }
+    }
+
+    func applyBackgroundMediaState(for accountID: UUID, paused: Bool) {
+        guard let webView = entries[accountID]?.webView else { return }
+        let script = BackgroundMediaPolicy.setPausedScript(paused: paused)
+        webView.evaluateJavaScript(script) { _, _ in }
+        if paused {
+            webView.pauseAllMediaPlayback()
         }
     }
 

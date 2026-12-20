@@ -71,14 +71,85 @@ describe('AccountStore persistence & recovery', () => {
     expect(recovered.accounts).toHaveLength(5);
   });
 
-  it('persists compact sidebar state and selected account in config.json', () => {
+  it('persists compact sidebar state, selected account, and autoPauseInactiveMedia in config.json', () => {
     const store = new AccountStore(tempDir);
-    expect(store.loadConfig()).toEqual({ sidebarCompact: false, selectedAccountId: null });
+    expect(store.loadConfig()).toEqual({
+      sidebarCompact: false,
+      selectedAccountId: null,
+      autoPauseInactiveMedia: true
+    });
 
-    store.saveConfig({ sidebarCompact: true, selectedAccountId: 'acc-123' });
-    expect(store.loadConfig()).toEqual({ sidebarCompact: true, selectedAccountId: 'acc-123' });
+    store.saveConfig({
+      sidebarCompact: true,
+      selectedAccountId: 'acc-123',
+      autoPauseInactiveMedia: false
+    });
+    expect(store.loadConfig()).toEqual({
+      sidebarCompact: true,
+      selectedAccountId: 'acc-123',
+      autoPauseInactiveMedia: false
+    });
+
+    // Legacy config.json without autoPauseInactiveMedia defaults to true
+    fs.writeFileSync(
+      store.configPath,
+      JSON.stringify({ sidebarCompact: true, selectedAccountId: 'acc-legacy' }),
+      'utf8'
+    );
+    expect(store.loadConfig()).toEqual({
+      sidebarCompact: true,
+      selectedAccountId: 'acc-legacy',
+      autoPauseInactiveMedia: true
+    });
 
     fs.writeFileSync(store.configPath, 'not-json', 'utf8');
-    expect(store.loadConfig()).toEqual({ sidebarCompact: false, selectedAccountId: null });
+    expect(store.loadConfig()).toEqual({
+      sidebarCompact: false,
+      selectedAccountId: null,
+      autoPauseInactiveMedia: true
+    });
+  });
+
+  it('loads legacy accounts.json without allowBackgroundAudio and persists per-account setting', () => {
+    const store = new AccountStore(tempDir);
+    fs.writeFileSync(
+      store.accountsPath,
+      JSON.stringify([
+        {
+          id: 'legacy-1',
+          name: 'Legacy Zalo',
+          template: 'zalo',
+          urlString: 'https://chat.zalo.me',
+          colorHex: '#0068FF',
+          isMuted: false,
+          sortOrder: 0,
+          createdAt: '2026-01-01T00:00:00.000Z'
+        }
+      ]),
+      'utf8'
+    );
+
+    const loaded = store.loadAccountsWithRecovery();
+    expect(loaded.recoveryError).toBeNull();
+    expect(loaded.accounts).toHaveLength(1);
+    expect(loaded.accounts[0].allowBackgroundAudio).toBe(false);
+
+    loaded.accounts.push({
+      id: 'sc-1',
+      name: 'SoundCloud',
+      template: 'soundcloud',
+      urlString: 'https://soundcloud.com',
+      colorHex: '#FF5500',
+      isMuted: false,
+      allowBackgroundAudio: true,
+      sortOrder: 1,
+      createdAt: '2026-01-02T00:00:00.000Z'
+    });
+    store.saveAccounts(loaded.accounts);
+
+    const reloaded = store.loadAccounts();
+    expect(reloaded).toHaveLength(2);
+    expect(reloaded[1].template).toBe('soundcloud');
+    expect(reloaded[1].allowBackgroundAudio).toBe(true);
   });
 });

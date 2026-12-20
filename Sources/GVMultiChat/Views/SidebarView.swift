@@ -141,6 +141,9 @@ struct SidebarView: View {
         Button(account.isMuted ? "Unmute Notifications" : "Mute Notifications") {
             viewModel.toggleMute(accountID: account.id)
         }
+        Button(account.allowBackgroundAudio ? "Pause Media When Inactive" : "Allow Background Audio") {
+            viewModel.toggleAllowBackgroundAudio(accountID: account.id)
+        }
         Button("Send Test Notification") {
             viewModel.sendTestNotification(for: account)
         }
@@ -188,6 +191,13 @@ private struct AccountRowView: View {
                         Image(systemName: "bell.slash.fill")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
+                    }
+
+                    if account.allowBackgroundAudio {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tint)
+                            .help("Background audio allowed when switching tabs")
                     }
                 }
 

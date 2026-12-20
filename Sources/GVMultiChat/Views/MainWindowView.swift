@@ -62,6 +62,23 @@ struct MainWindowView: View {
                     .help("\(issue.statusMessage) Click to open macOS Notification Settings.")
                 }
 
+                Button {
+                    viewModel.toggleAutoPauseInactiveMedia()
+                } label: {
+                    Image(systemName: viewModel.autoPauseInactiveMedia ? "pause.circle.fill" : "play.circle")
+                        .foregroundStyle(viewModel.autoPauseInactiveMedia ? Color.accentColor : Color.secondary)
+                }
+                .help(
+                    viewModel.autoPauseInactiveMedia
+                        ? "Auto-Pause Inactive Media: ON (Cmd+Shift+P) — Click to allow background playback"
+                        : "Auto-Pause Inactive Media: OFF (Cmd+Shift+P) — Click to auto-pause audio/video when switching tabs"
+                )
+                .accessibilityLabel(
+                    viewModel.autoPauseInactiveMedia
+                        ? "Auto-Pause Inactive Media On"
+                        : "Auto-Pause Inactive Media Off"
+                )
+
                 if let account = viewModel.selectedAccount {
                     Button {
                         viewModel.toggleMute(accountID: account.id)
@@ -94,25 +111,27 @@ struct MainWindowView: View {
             }
         }
         .sheet(isPresented: $viewModel.isAddingAccount) {
-            AccountEditorSheet(mode: .add) { name, template, urlString, colorHex, isMuted in
+            AccountEditorSheet(mode: .add) { name, template, urlString, colorHex, isMuted, allowBackgroundAudio in
                 viewModel.addAccount(
                     name: name,
                     template: template,
                     urlString: urlString,
                     colorHex: colorHex,
-                    isMuted: isMuted
+                    isMuted: isMuted,
+                    allowBackgroundAudio: allowBackgroundAudio
                 )
             }
         }
         .sheet(item: $viewModel.editingAccount) { account in
-            AccountEditorSheet(mode: .edit(account)) { name, template, urlString, colorHex, isMuted in
+            AccountEditorSheet(mode: .edit(account)) { name, template, urlString, colorHex, isMuted, allowBackgroundAudio in
                 viewModel.updateAccount(
                     id: account.id,
                     name: name,
                     template: template,
                     urlString: urlString,
                     colorHex: colorHex,
-                    isMuted: isMuted
+                    isMuted: isMuted,
+                    allowBackgroundAudio: allowBackgroundAudio
                 )
             }
         }

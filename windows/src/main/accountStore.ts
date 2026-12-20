@@ -18,7 +18,8 @@ export interface AccountLoadResult {
 
 const DEFAULT_CONFIG: AppConfig = {
   sidebarCompact: false,
-  selectedAccountId: null
+  selectedAccountId: null,
+  autoPauseInactiveMedia: true
 };
 
 /**
@@ -46,6 +47,7 @@ export class AccountStore {
         urlString: template.defaultUrl,
         colorHex: template.defaultColorHex,
         isMuted: false,
+        allowBackgroundAudio: false,
         sortOrder: index,
         createdAt: now
       };
@@ -132,7 +134,11 @@ export class AccountStore {
         selectedAccountId:
           typeof parsed.selectedAccountId === 'string' && parsed.selectedAccountId.trim()
             ? parsed.selectedAccountId
-            : null
+            : null,
+        autoPauseInactiveMedia:
+          typeof parsed.autoPauseInactiveMedia === 'boolean'
+            ? parsed.autoPauseInactiveMedia
+            : true
       };
     } catch {
       return { ...DEFAULT_CONFIG };
@@ -142,7 +148,8 @@ export class AccountStore {
   public saveConfig(config: AppConfig): void {
     this.writeJsonAtomic(this.configPath, {
       sidebarCompact: Boolean(config.sidebarCompact),
-      selectedAccountId: config.selectedAccountId ?? null
+      selectedAccountId: config.selectedAccountId ?? null,
+      autoPauseInactiveMedia: config.autoPauseInactiveMedia !== false
     });
   }
 
@@ -176,6 +183,7 @@ export class AccountStore {
       template.defaultColorHex
     );
     const isMuted = Boolean(obj.isMuted);
+    const allowBackgroundAudio = Boolean(obj.allowBackgroundAudio);
     const sortOrder =
       typeof obj.sortOrder === 'number' && Number.isFinite(obj.sortOrder)
         ? Math.floor(obj.sortOrder)
@@ -192,6 +200,7 @@ export class AccountStore {
       urlString: validUrl.toString(),
       colorHex,
       isMuted,
+      allowBackgroundAudio,
       sortOrder,
       createdAt
     };

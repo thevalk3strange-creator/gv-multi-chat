@@ -134,4 +134,64 @@ struct AccountStoreTests {
         let url = AccountStore.defaultStorageURL()
         #expect(url.path.hasSuffix("/Library/Application Support/GVMultiChat/accounts.json"))
     }
+
+    @Test("Legacy accounts.json without allowBackgroundAudio decodes cleanly without triggering recovery")
+    func legacyAccountsDecodeBackwardCompatibly() throws {
+        let url = makeTempStoreURL()
+        let dir = url.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let legacyJSON = """
+        [
+          {
+            "colorHex": "#0068FF",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "id": "11111111-1111-1111-1111-111111111111",
+            "isMuted": false,
+            "name": "Zalo Legacy",
+            "sortOrder": 0,
+            "template": "zalo",
+            "urlString": "https://chat.zalo.me"
+          }
+        ]
+        """
+        try Data(legacyJSON.utf8).write(to: url)
+
+        let store = AccountStore(storageURL: url)
+        let result = store.loadWithRecovery()
+        #expect(result.recoveryErrorDescription == nil)
+        #expect(result.backupURL == nil)
+        #expect(result.accounts.count == 1)
+        #expect(result.accounts[0].name == "Zalo Legacy")
+        #expect(result.accounts[0].allowBackgroundAudio == false)
+    }
+
+    @Test("allowBackgroundAudio persists across save and reload")
+    func allowBackgroundAudioRoundTrip() throws {
+        let url = makeTempStoreURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let store = AccountStore(storageURL: url)
+        let sc = ChatAccount(
+            name: "SoundCloud Work Music",
+            template: .soundcloud,
+            allowBackgroundAudio: true,
+            sortOrder: 0
+        )
+        let yt = ChatAccount(
+            name: "YouTube",
+            template: .youtube,
+            allowBackgroundAudio: false,
+            sortOrder: 1
+        )
+        try store.save([sc, yt])
+
+        let reloaded = try store.load()
+        #expect(reloaded.count == 2)
+        #expect(reloaded[0].template == .soundcloud)
+        #expect(reloaded[0].allowBackgroundAudio == true)
+        #expect(reloaded[1].template == .youtube)
+        #expect(reloaded[1].allowBackgroundAudio == false)
+    }
 }
