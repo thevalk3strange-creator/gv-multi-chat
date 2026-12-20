@@ -40,6 +40,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
     case threads
     case x
     case youtube
+    case youtubeMusic
     case soundcloud
     case metaBusiness
     case shopeeSeller
@@ -69,7 +70,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
              .telegram, .whatsapp, .discord, .slack, .teams, .gmail:
             return .messagingAndWork
         case .facebook, .instagram, .tiktok, .tiktokShop, .threads,
-             .x, .youtube, .soundcloud, .metaBusiness, .shopeeSeller, .lazadaSeller:
+             .x, .youtube, .youtubeMusic, .soundcloud, .metaBusiness, .shopeeSeller, .lazadaSeller:
             return .socialAndSeller
         case .custom:
             return .custom
@@ -96,6 +97,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .threads: return "Threads"
         case .x: return "X"
         case .youtube: return "YouTube"
+        case .youtubeMusic: return "YouTube Music"
         case .soundcloud: return "SoundCloud"
         case .metaBusiness: return "Meta Business"
         case .shopeeSeller: return "Shopee Seller"
@@ -124,6 +126,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .threads: return URL(string: "https://www.threads.net")!
         case .x: return URL(string: "https://x.com")!
         case .youtube: return URL(string: "https://www.youtube.com")!
+        case .youtubeMusic: return URL(string: "https://music.youtube.com")!
         case .soundcloud: return URL(string: "https://soundcloud.com")!
         case .metaBusiness: return URL(string: "https://business.facebook.com")!
         case .shopeeSeller: return URL(string: "https://banhang.shopee.vn")!
@@ -152,6 +155,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .threads: return "#101010"
         case .x: return "#0F1419"
         case .youtube: return "#FF0000"
+        case .youtubeMusic: return "#FF0000"
         case .soundcloud: return "#FF5500"
         case .metaBusiness: return "#0081FB"
         case .shopeeSeller: return "#EE4D2D"
@@ -180,6 +184,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .threads: return "TH"
         case .x: return "X"
         case .youtube: return "YT"
+        case .youtubeMusic: return "YM"
         case .soundcloud: return "SC"
         case .metaBusiness: return "MB"
         case .shopeeSeller: return "SP"
@@ -197,6 +202,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .gmail: return "envelope.fill"
         case .facebook, .instagram, .threads, .x: return "at"
         case .tiktok, .youtube: return "play.rectangle.fill"
+        case .youtubeMusic: return "music.note"
         case .soundcloud: return "waveform"
         case .custom: return "globe"
         }
@@ -204,12 +210,29 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
 
     /// Dedicated audio/video streaming channels where chat DOM conversation scraping should be skipped.
     public var isMediaChannel: Bool {
-        self == .youtube || self == .soundcloud
+        self == .youtube || self == .youtubeMusic || self == .soundcloud
+    }
+
+    /// Music-streaming channels that default to keeping audio playing when switching to chat tabs.
+    public var defaultAllowBackgroundAudio: Bool {
+        self == .youtubeMusic || self == .soundcloud
+    }
+
+    /// Channels that support built-in YouTube ad-blocking and automatic ad skipping (enabled by default).
+    public var supportsYouTubeAdBlock: Bool {
+        self == .youtube || self == .youtubeMusic
     }
 
     /// Bundled PNG filename (without extension) under `Resources/ChannelIcons/`.
     public var iconResourceName: String? {
-        self == .custom ? nil : rawValue
+        switch self {
+        case .custom:
+            return nil
+        case .youtubeMusic:
+            return "youtubemusic"
+        default:
+            return rawValue
+        }
     }
 
     /// Host suffixes considered part of this channel's native web application family.
@@ -250,7 +273,9 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .x:
             return ["x.com", "twitter.com", "t.co"]
         case .youtube:
-            return ["youtube.com", "youtu.be", "youtube-nocookie.com", "accounts.google.com"]
+            return ["youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com", "accounts.google.com"]
+        case .youtubeMusic:
+            return ["music.youtube.com", "youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com", "accounts.google.com"]
         case .soundcloud:
             return ["soundcloud.com", "sndcdn.com", "accounts.google.com"]
         case .metaBusiness:

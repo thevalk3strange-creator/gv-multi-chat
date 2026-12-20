@@ -26,12 +26,12 @@ struct ChannelTemplateTests {
         }
     }
 
-    @Test("All 22 built-in channels bundle valid PNG brand logos and categories cover all cases")
+    @Test("All 23 built-in channels bundle valid PNG brand logos and categories cover all cases")
     func bundledChannelIconsAndCategories() throws {
         let categorized = ChannelCategory.allCases.flatMap { ChannelTemplate.templates(in: $0) }
         #expect(categorized.count == ChannelTemplate.allCases.count)
         #expect(Set(categorized) == Set(ChannelTemplate.allCases))
-        #expect(ChannelTemplate.allCases.count == 23)
+        #expect(ChannelTemplate.allCases.count == 24)
 
         let pngSignature = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
         for template in ChannelTemplate.allCases {
@@ -39,7 +39,8 @@ struct ChannelTemplateTests {
                 #expect(template.iconResourceName == nil)
                 #expect(ChannelIconCatalog.iconURL(for: template) == nil)
             } else {
-                #expect(template.iconResourceName == template.rawValue)
+                let expectedIconName = template == .youtubeMusic ? "youtubemusic" : template.rawValue
+                #expect(template.iconResourceName == expectedIconName)
                 let iconURL = try #require(ChannelIconCatalog.iconURL(for: template))
                 #expect(FileManager.default.fileExists(atPath: iconURL.path))
                 let data = try Data(contentsOf: iconURL)
@@ -68,7 +69,7 @@ struct ChannelTemplateTests {
         #expect(WebViewScripts.unreadAndNotificationBridgeJS.contains("window.opener"))
     }
 
-    @Test("SoundCloud and YouTube templates expose media metadata, hosts, and bundled icons")
+    @Test("SoundCloud, YouTube, and YouTube Music templates expose media metadata, defaults, hosts, and bundled icons")
     func soundcloudAndYoutubeTemplates() {
         #expect(ChannelTemplate.soundcloud.displayName == "SoundCloud")
         #expect(ChannelTemplate.soundcloud.defaultURL.absoluteString == "https://soundcloud.com")
@@ -77,12 +78,36 @@ struct ChannelTemplateTests {
         #expect(ChannelTemplate.soundcloud.allowedHostSuffixes.contains("soundcloud.com"))
         #expect(ChannelTemplate.soundcloud.allowedHostSuffixes.contains("sndcdn.com"))
         #expect(ChannelTemplate.soundcloud.isMediaChannel)
+        #expect(ChannelTemplate.soundcloud.defaultAllowBackgroundAudio)
+        #expect(!ChannelTemplate.soundcloud.supportsYouTubeAdBlock)
 
         #expect(ChannelTemplate.youtube.defaultURL.absoluteString == "https://www.youtube.com")
         #expect(ChannelTemplate.youtube.allowedHostSuffixes.contains("youtube-nocookie.com"))
+        #expect(ChannelTemplate.youtube.allowedHostSuffixes.contains("googlevideo.com"))
         #expect(ChannelTemplate.youtube.isMediaChannel)
+        #expect(!ChannelTemplate.youtube.defaultAllowBackgroundAudio)
+        #expect(ChannelTemplate.youtube.supportsYouTubeAdBlock)
+
+        #expect(ChannelTemplate.youtubeMusic.displayName == "YouTube Music")
+        #expect(ChannelTemplate.youtubeMusic.defaultURL.absoluteString == "https://music.youtube.com")
+        #expect(ChannelTemplate.youtubeMusic.category == .socialAndSeller)
+        #expect(ChannelTemplate.youtubeMusic.shortBadgeText == "YM")
+        #expect(ChannelTemplate.youtubeMusic.iconResourceName == "youtubemusic")
+        #expect(ChannelTemplate.youtubeMusic.allowedHostSuffixes.contains("music.youtube.com"))
+        #expect(ChannelTemplate.youtubeMusic.allowedHostSuffixes.contains("youtube.com"))
+        #expect(ChannelTemplate.youtubeMusic.allowedHostSuffixes.contains("youtu.be"))
+        #expect(ChannelTemplate.youtubeMusic.allowedHostSuffixes.contains("googlevideo.com"))
+        #expect(ChannelTemplate.youtubeMusic.allowedHostSuffixes.contains("accounts.google.com"))
+        #expect(ChannelTemplate.youtubeMusic.isMediaChannel)
+        #expect(ChannelTemplate.youtubeMusic.defaultAllowBackgroundAudio)
+        #expect(ChannelTemplate.youtubeMusic.supportsYouTubeAdBlock)
 
         #expect(!ChannelTemplate.zalo.isMediaChannel)
+        #expect(!ChannelTemplate.zalo.defaultAllowBackgroundAudio)
+        #expect(!ChannelTemplate.zalo.supportsYouTubeAdBlock)
+        #expect(!ChannelTemplate.tiktok.defaultAllowBackgroundAudio)
+        #expect(!ChannelTemplate.facebook.defaultAllowBackgroundAudio)
+        #expect(!ChannelTemplate.instagram.defaultAllowBackgroundAudio)
         #expect(!ChannelTemplate.messenger.isMediaChannel)
         #expect(!ChannelTemplate.lark.isMediaChannel)
     }

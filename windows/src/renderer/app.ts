@@ -23,7 +23,18 @@ interface EditorState {
   colorHex: string;
   isMuted: boolean;
   allowBackgroundAudio: boolean;
+  adBlockEnabled: boolean;
+  didCustomizeBackgroundAudio: boolean;
+  didCustomizeAdBlock: boolean;
   searchQuery: string;
+}
+
+function isMusicDefaultBgTemplate(id: ChannelTemplateId): boolean {
+  return id === 'youtubeMusic' || id === 'soundcloud';
+}
+
+function isYouTubeAdBlockTemplate(id: ChannelTemplateId): boolean {
+  return id === 'youtube' || id === 'youtubeMusic';
 }
 
 let snapshot: RendererSnapshot | null = null;
@@ -149,7 +160,8 @@ function renderSidebar(): void {
     const shortcutText = index < 9 ? ` (Ctrl+${index + 1})` : '';
     const unreadTooltip = unread > 0 ? ` • ${unread} unread` : '';
     const bgAudioTooltip = account.allowBackgroundAudio ? ' • [Background Audio]' : '';
-    row.title = `${account.name} — ${template.displayName}${shortcutText}${unreadTooltip}${bgAudioTooltip}`;
+    const adBlockTooltip = isYouTubeAdBlockTemplate(account.template) && account.adBlockEnabled ? ' • [Ad-Free]' : '';
+    row.title = `${account.name} — ${template.displayName}${shortcutText}${unreadTooltip}${bgAudioTooltip}${adBlockTooltip}`;
 
     const logo = buildLogoNode(template, account.urlString, account.colorHex);
     row.appendChild(logo);
@@ -272,10 +284,22 @@ function renderToolbarAndOverlays(): void {
   const backBtn = el<HTMLButtonElement>('btn-back');
   const forwardBtn = el<HTMLButtonElement>('btn-forward');
   const reloadBtn = el<HTMLButtonElement>('btn-reload');
+  const adBlockBtn = el<HTMLButtonElement>('btn-adblock');
   const autoPauseBtn = el<HTMLButtonElement>('btn-auto-pause');
   const muteBtn = el<HTMLButtonElement>('btn-mute');
   const editBtn = el<HTMLButtonElement>('btn-edit');
   const browserBtn = el<HTMLButtonElement>('btn-open-browser');
+
+  if (selected && isYouTubeAdBlockTemplate(selected.template)) {
+    adBlockBtn.classList.remove('hidden');
+    adBlockBtn.classList.toggle('active', selected.adBlockEnabled);
+    adBlockBtn.setAttribute('aria-pressed', selected.adBlockEnabled ? 'true' : 'false');
+    adBlockBtn.title = selected.adBlockEnabled
+      ? `YouTube Ad-Block: ON — Click to disable for ${selected.name}`
+      : `YouTube Ad-Block: OFF — Click to enable for ${selected.name}`;
+  } else {
+    adBlockBtn.classList.add('hidden');
+  }
 
   autoPauseBtn.classList.toggle('active', snapshot.autoPauseInactiveMedia);
   autoPauseBtn.setAttribute('aria-pressed', snapshot.autoPauseInactiveMedia ? 'true' : 'false');
@@ -404,6 +428,14 @@ function renderEditorModal(): void {
   } else {
     colorRow.classList.add('hidden');
   }
+
+  const adBlockRow = el<HTMLElement>('account-adblock-row');
+  if (isYouTubeAdBlockTemplate(editorState.templateId)) {
+    adBlockRow.classList.remove('hidden');
+    el<HTMLInputElement>('account-adblock').checked = editorState.adBlockEnabled;
+  } else {
+    adBlockRow.classList.add('hidden');
+  }
 }
 
 function renderChannelCatalog(): void {
@@ -497,6 +529,20 @@ function selectTemplateInEditor(nextTemplate: ChannelTemplate): void {
     editorState.colorHex = nextTemplate.defaultColorHex;
   }
 
+  if (editorState.mode === 'add' && !editorState.didCustomizeBackgroundAudio) {
+    editorState.allowBackgroundAudio = isMusicDefaultBgTemplate(nextTemplate.id);
+    el<HTMLInputElement>('account-allow-bg-audio').checked = editorState.allowBackgroundAudio;
+  }
+
+  if (!editorState.didCustomizeAdBlock) {
+    if (editorState.mode === 'add') {
+      editorState.adBlockEnabled = isYouTubeAdBlockTemplate(nextTemplate.id);
+    } else if (!isYouTubeAdBlockTemplate(prevTemplate.id) && isYouTubeAdBlockTemplate(nextTemplate.id)) {
+      editorState.adBlockEnabled = true;
+    }
+    el<HTMLInputElement>('account-adblock').checked = editorState.adBlockEnabled;
+  }
+
   el<HTMLElement>('editor-error').classList.add('hidden');
   renderEditorModal();
 }
@@ -516,7 +562,10 @@ function openAddModal(): void {
     urlString: initial.defaultUrl,
     colorHex: initial.defaultColorHex,
     isMuted: false,
-    allowBackgroundAudio: false,
+    allowBackgroundAudio: isMusicDefaultBgTemplate(initial.id),
+    adBlockEnabled: isYouTubeAdBlockTemplate(initial.id),
+    didCustomizeBackgroundAudio: false,
+    didCustomizeAdBlock: false,
     searchQuery: ''
   };
   populateEditorInputs();
@@ -535,6 +584,9 @@ function openEditModal(account: ChatAccount): void {
     colorHex: account.colorHex,
     isMuted: account.isMuted,
     allowBackgroundAudio: Boolean(account.allowBackgroundAudio),
+    adBlockEnabled: Boolean(account.adBlockEnabled),
+    didCustomizeBackgroundAudio: false,
+    didCustomizeAdBlock: false,
     searchQuery: ''
   };
   populateEditorInputs();
@@ -550,6 +602,7 @@ function populateEditorInputs(): void {
   el<HTMLInputElement>('account-url').value = editorState.urlString;
   el<HTMLInputElement>('account-muted').checked = editorState.isMuted;
   el<HTMLInputElement>('account-allow-bg-audio').checked = editorState.allowBackgroundAudio;
+  el<HTMLInputElement>('account-adblock').checked = editorState.adBlockEnabled;
   el<HTMLElement>('editor-error').classList.add('hidden');
 }
 
@@ -621,6 +674,11 @@ function wireEvents(): void {
       void window.gvmc.reloadAccount(snapshot.selectedAccountId, true);
     }
   });
+  el<HTMLButtonElement>('btn-adblock').addEventListener('click', () => {
+    if (snapshot?.selectedAccountId) {
+      void window.gvmc.toggleYouTubeAdBlock(snapshot.selectedAccountId);
+    }
+  });
   el<HTMLButtonElement>('btn-auto-pause').addEventListener('click', () => {
     void window.gvmc.toggleAutoPauseInactiveMedia();
   });
@@ -672,6 +730,13 @@ function wireEvents(): void {
   el<HTMLInputElement>('account-allow-bg-audio').addEventListener('change', (e) => {
     if (!editorState) return;
     editorState.allowBackgroundAudio = (e.target as HTMLInputElement).checked;
+    editorState.didCustomizeBackgroundAudio = true;
+  });
+
+  el<HTMLInputElement>('account-adblock').addEventListener('change', (e) => {
+    if (!editorState) return;
+    editorState.adBlockEnabled = (e.target as HTMLInputElement).checked;
+    editorState.didCustomizeAdBlock = true;
   });
 
   el<HTMLButtonElement>('editor-cancel-btn').addEventListener('click', closeEditorModal);
@@ -694,7 +759,8 @@ function wireEvents(): void {
           urlString: editorState.urlString,
           colorHex: editorState.colorHex,
           isMuted: editorState.isMuted,
-          allowBackgroundAudio: editorState.allowBackgroundAudio
+          allowBackgroundAudio: editorState.allowBackgroundAudio,
+          adBlockEnabled: isYouTubeAdBlockTemplate(editorState.templateId) ? editorState.adBlockEnabled : false
         });
       } else if (editorState.editingAccountId) {
         await window.gvmc.updateAccount({
@@ -704,7 +770,8 @@ function wireEvents(): void {
           urlString: editorState.urlString,
           colorHex: editorState.colorHex,
           isMuted: editorState.isMuted,
-          allowBackgroundAudio: editorState.allowBackgroundAudio
+          allowBackgroundAudio: editorState.allowBackgroundAudio,
+          adBlockEnabled: isYouTubeAdBlockTemplate(editorState.templateId) ? editorState.adBlockEnabled : false
         });
       }
       closeEditorModal();

@@ -142,14 +142,69 @@ describe('AccountStore persistence & recovery', () => {
       colorHex: '#FF5500',
       isMuted: false,
       allowBackgroundAudio: true,
+      adBlockEnabled: false,
       sortOrder: 1,
       createdAt: '2026-01-02T00:00:00.000Z'
+    });
+    loaded.accounts.push({
+      id: 'ytm-1',
+      name: 'YouTube Music',
+      template: 'youtubeMusic',
+      urlString: 'https://music.youtube.com',
+      colorHex: '#FF0000',
+      isMuted: false,
+      allowBackgroundAudio: true,
+      adBlockEnabled: true,
+      sortOrder: 2,
+      createdAt: '2026-01-03T00:00:00.000Z'
     });
     store.saveAccounts(loaded.accounts);
 
     const reloaded = store.loadAccounts();
-    expect(reloaded).toHaveLength(2);
+    expect(reloaded).toHaveLength(3);
+    expect(reloaded[0].adBlockEnabled).toBe(false);
     expect(reloaded[1].template).toBe('soundcloud');
     expect(reloaded[1].allowBackgroundAudio).toBe(true);
+    expect(reloaded[2].template).toBe('youtubeMusic');
+    expect(reloaded[2].allowBackgroundAudio).toBe(true);
+    expect(reloaded[2].adBlockEnabled).toBe(true);
+  });
+
+  it('defaults adBlockEnabled to true for legacy YouTube accounts and respects explicit disable', () => {
+    const store = new AccountStore(tempDir);
+    fs.writeFileSync(
+      store.accountsPath,
+      JSON.stringify([
+        {
+          id: 'yt-legacy',
+          name: 'YouTube',
+          template: 'youtube',
+          urlString: 'https://www.youtube.com',
+          colorHex: '#FF0000',
+          isMuted: false,
+          sortOrder: 0,
+          createdAt: '2026-01-01T00:00:00.000Z'
+        },
+        {
+          id: 'ytm-disabled',
+          name: 'YouTube Music Off',
+          template: 'youtubeMusic',
+          urlString: 'https://music.youtube.com',
+          colorHex: '#FF0000',
+          isMuted: false,
+          allowBackgroundAudio: false,
+          adBlockEnabled: false,
+          sortOrder: 1,
+          createdAt: '2026-01-02T00:00:00.000Z'
+        }
+      ]),
+      'utf8'
+    );
+
+    const loaded = store.loadAccounts();
+    expect(loaded[0].adBlockEnabled).toBe(true);
+    expect(loaded[0].allowBackgroundAudio).toBe(false);
+    expect(loaded[1].adBlockEnabled).toBe(false);
+    expect(loaded[1].allowBackgroundAudio).toBe(false);
   });
 });

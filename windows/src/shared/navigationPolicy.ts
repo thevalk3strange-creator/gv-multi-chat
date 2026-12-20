@@ -65,6 +65,22 @@ export function isAuthEndpoint(url: URL): boolean {
 
   const path = url.pathname.toLowerCase();
 
+  // Google OAuth / reCAPTCHA / account verification paths
+  if (host === 'www.google.com' || host === 'google.com') {
+    if (
+      path === '/accounts' ||
+      path.startsWith('/accounts/') ||
+      path === '/signin' ||
+      path.startsWith('/signin/') ||
+      path === '/recaptcha' ||
+      path.startsWith('/recaptcha/') ||
+      path === '/o/oauth2' ||
+      path.startsWith('/o/oauth2/')
+    ) {
+      return true;
+    }
+  }
+
   // Facebook OAuth & login dialogs used by Messenger / Pancake / Instagram
   if (host === 'www.facebook.com' || host === 'facebook.com') {
     if (path.startsWith('/login') || path.includes('/dialog/oauth')) {

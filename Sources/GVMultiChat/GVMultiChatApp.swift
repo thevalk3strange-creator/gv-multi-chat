@@ -165,6 +165,16 @@ struct GVMultiChatApp: App {
                 }
                 .disabled(viewModel.selectedAccount == nil)
 
+                if let selected = viewModel.selectedAccount, selected.template.supportsYouTubeAdBlock {
+                    Button(
+                        selected.adBlockEnabled
+                            ? "Disable YouTube Ad-Block for Active Channel"
+                            : "Enable YouTube Ad-Block for Active Channel"
+                    ) {
+                        viewModel.toggleYouTubeAdBlock(accountID: selected.id)
+                    }
+                }
+
                 Button("Send Test Notification") {
                     viewModel.sendTestNotification()
                 }

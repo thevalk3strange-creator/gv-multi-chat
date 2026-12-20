@@ -1186,7 +1186,7 @@ public enum WebViewScripts {
 
       function isMediaOnlyChannel() {
         var tpl = resolveTemplate();
-        return tpl === 'youtube' || tpl === 'soundcloud';
+        return tpl === 'youtube' || tpl === 'youtubemusic' || tpl === 'soundcloud';
       }
 
       function reportUnread() {

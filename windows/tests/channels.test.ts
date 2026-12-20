@@ -5,17 +5,19 @@ import {
   CHANNEL_CATEGORIES,
   CHANNEL_TEMPLATES,
   DEFAULT_PRESET_IDS,
+  defaultAllowBackgroundAudioForTemplate,
   filterChannelTemplates,
   getChannelTemplate,
   normalizeAccountUrl,
+  supportsYouTubeAdBlock,
   templatesInCategory
 } from '../src/shared/channels';
 
 describe('Channel catalog parity & URL validation', () => {
-  it('includes exactly 22 non-AI built-in channels plus custom', () => {
+  it('includes exactly 23 non-AI built-in channels plus custom', () => {
     const nonCustom = CHANNEL_TEMPLATES.filter((t) => t.id !== 'custom');
-    expect(nonCustom).toHaveLength(22);
-    expect(CHANNEL_TEMPLATES).toHaveLength(23);
+    expect(nonCustom).toHaveLength(23);
+    expect(CHANNEL_TEMPLATES).toHaveLength(24);
 
     const ids = new Set(CHANNEL_TEMPLATES.map((t) => t.id));
     expect(ids.has('chatgpt' as never)).toBe(false);
@@ -29,18 +31,18 @@ describe('Channel catalog parity & URL validation', () => {
     expect(lark.defaultUrl).toBe('https://www.larksuite.com/messenger');
   });
 
-  it('groups channels into Messaging & Work (11), Popular Socials & Seller Hubs (11), and Custom (1)', () => {
+  it('groups channels into Messaging & Work (11), Popular Socials & Seller Hubs (12), and Custom (1)', () => {
     expect(CHANNEL_CATEGORIES.map((c) => c.id)).toEqual([
       'messagingAndWork',
       'socialAndSeller',
       'custom'
     ]);
     expect(templatesInCategory('messagingAndWork')).toHaveLength(11);
-    expect(templatesInCategory('socialAndSeller')).toHaveLength(11);
+    expect(templatesInCategory('socialAndSeller')).toHaveLength(12);
     expect(templatesInCategory('custom')).toHaveLength(1);
   });
 
-  it('bundles all 22 real PNG brand logos in windows/assets/icons', () => {
+  it('bundles all 23 real PNG brand logos in windows/assets/icons', () => {
     const iconsDir = path.resolve(__dirname, '..', 'assets', 'icons');
     for (const template of CHANNEL_TEMPLATES) {
       if (template.id === 'custom') {
@@ -59,18 +61,41 @@ describe('Channel catalog parity & URL validation', () => {
     expect(filterChannelTemplates('tiktok').map((t) => t.id)).toEqual(['tiktok', 'tiktokShop']);
     expect(filterChannelTemplates('larksuite.com').map((t) => t.id)).toEqual(['lark']);
     expect(filterChannelTemplates('sound').map((t) => t.id)).toEqual(['soundcloud']);
+    expect(filterChannelTemplates('youtube music').map((t) => t.id)).toEqual(['youtubeMusic']);
   });
 
-  it('includes SoundCloud and YouTube media channel metadata', () => {
+  it('includes SoundCloud, YouTube, and YouTube Music media metadata and defaults', () => {
     const sc = getChannelTemplate('soundcloud');
     expect(sc.displayName).toBe('SoundCloud');
     expect(sc.defaultUrl).toBe('https://soundcloud.com');
     expect(sc.allowedHostSuffixes).toContain('soundcloud.com');
     expect(sc.allowedHostSuffixes).toContain('sndcdn.com');
+    expect(defaultAllowBackgroundAudioForTemplate('soundcloud')).toBe(true);
+    expect(supportsYouTubeAdBlock('soundcloud')).toBe(false);
 
     const yt = getChannelTemplate('youtube');
     expect(yt.defaultUrl).toBe('https://www.youtube.com');
     expect(yt.allowedHostSuffixes).toContain('youtube-nocookie.com');
+    expect(yt.allowedHostSuffixes).toContain('googlevideo.com');
+    expect(defaultAllowBackgroundAudioForTemplate('youtube')).toBe(false);
+    expect(supportsYouTubeAdBlock('youtube')).toBe(true);
+
+    const ytm = getChannelTemplate('youtubeMusic');
+    expect(ytm.displayName).toBe('YouTube Music');
+    expect(ytm.defaultUrl).toBe('https://music.youtube.com');
+    expect(ytm.iconResourceName).toBe('youtubemusic');
+    expect(ytm.shortBadgeText).toBe('YM');
+    expect(ytm.allowedHostSuffixes).toContain('music.youtube.com');
+    expect(ytm.allowedHostSuffixes).toContain('youtube.com');
+    expect(ytm.allowedHostSuffixes).toContain('youtu.be');
+    expect(ytm.allowedHostSuffixes).toContain('googlevideo.com');
+    expect(ytm.allowedHostSuffixes).toContain('accounts.google.com');
+    expect(defaultAllowBackgroundAudioForTemplate('youtubeMusic')).toBe(true);
+    expect(supportsYouTubeAdBlock('youtubeMusic')).toBe(true);
+
+    expect(defaultAllowBackgroundAudioForTemplate('zalo')).toBe(false);
+    expect(defaultAllowBackgroundAudioForTemplate('tiktok')).toBe(false);
+    expect(supportsYouTubeAdBlock('zalo')).toBe(false);
   });
 
   it('normalizes valid URLs and rejects unsafe schemes', () => {

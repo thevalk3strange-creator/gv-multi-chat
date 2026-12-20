@@ -10,7 +10,7 @@ import {
   type Session,
   type WebContents
 } from 'electron';
-import { normalizeAccountUrl } from '../shared/channels';
+import { normalizeAccountUrl, supportsYouTubeAdBlock } from '../shared/channels';
 import { uniqueDownloadPath } from '../shared/downloadResolver';
 import {
   buildBackgroundMediaPauseScript,
@@ -26,6 +26,12 @@ import type { ConversationProbeResult } from '../shared/quickReplyGuard';
 import type { ChatAccount, WebNavigationState } from '../shared/types';
 import { effectiveUnreadCount } from '../shared/unreadParser';
 import { buildDesktopChromeUserAgent } from '../shared/userAgent';
+import {
+  buildSetYouTubeAdBlockEnabledScript,
+  buildYouTubeEnhancementScript,
+  shouldApplyYouTubeAdBlock,
+  shouldBlockYouTubeAdRequest
+} from '../shared/youtubeAdBlocker';
 
 export interface ChannelManagerCallbacks {
   getMainWindow: () => BrowserWindow | null;
@@ -203,6 +209,23 @@ export class ChannelManager {
       }
     } catch {
       void wc.executeJavaScript(script, true).catch(() => {});
+    }
+  }
+
+  public syncYouTubeAdBlockStateForAccount(accountId: string): void {
+    const view = this.views.get(accountId);
+    const account = this.callbacks.getAccount(accountId);
+    if (!view || view.webContents.isDestroyed() || !account) {
+      return;
+    }
+
+    const wc = view.webContents;
+    if (supportsYouTubeAdBlock(account.template)) {
+      const script = buildYouTubeEnhancementScript(account.adBlockEnabled, account.template);
+      void wc.executeJavaScript(script, true).catch(() => {});
+    } else {
+      const disableScript = buildSetYouTubeAdBlockEnabledScript(false);
+      void wc.executeJavaScript(disableScript, true).catch(() => {});
     }
   }
 
@@ -509,6 +532,31 @@ export class ChannelManager {
     this.configuredPartitions.add(partition);
     ses.setUserAgent(this.desktopUserAgent);
 
+    // Filter YouTube / YouTube Music ad & tracking requests cleanly on supported accounts
+    // without ever affecting googlevideo.com playback, Google OAuth popups, or non-YouTube channels.
+    ses.webRequest.onBeforeRequest((details, callback) => {
+      if (details.resourceType === 'mainFrame') {
+        callback({ cancel: false });
+        return;
+      }
+      const account = this.callbacks.getAccount(accountId);
+      if (!shouldApplyYouTubeAdBlock(account)) {
+        callback({ cancel: false });
+        return;
+      }
+      const activeFrameUrl =
+        details.webContents && !details.webContents.isDestroyed()
+          ? details.webContents.getURL() || null
+          : null;
+      const contextUrl =
+        activeFrameUrl || details.referrer || this.getCurrentUrl(accountId) || account?.urlString || null;
+      if (shouldBlockYouTubeAdRequest(details.url, contextUrl)) {
+        callback({ cancel: true });
+        return;
+      }
+      callback({ cancel: false });
+    });
+
     // Strip Electron/app tokens from User-Agent headers if any subresource overrides them.
     ses.webRequest.onBeforeSendHeaders((details, callback) => {
       const headers = { ...details.requestHeaders };
@@ -669,10 +717,12 @@ export class ChannelManager {
 
     wc.on('dom-ready', () => {
       this.syncBackgroundMediaStateForAccount(accountId);
+      this.syncYouTubeAdBlockStateForAccount(accountId);
     });
 
     wc.on('did-finish-load', () => {
       this.syncBackgroundMediaStateForAccount(accountId);
+      this.syncYouTubeAdBlockStateForAccount(accountId);
     });
 
     wc.on('enter-html-full-screen', () => {

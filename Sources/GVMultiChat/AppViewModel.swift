@@ -99,6 +99,9 @@ final class AppViewModel {
             }
         )
         loadAccounts()
+        Task { @MainActor [weak self] in
+            _ = await self?.webViewPool.ensureYouTubeRuleListCompiled()
+        }
         if ProcessInfo.processInfo.environment["GVMULTICHAT_SEED_UNREAD"] == "1" {
             let sampleCounts = [28, 9, 105, 4, 0]
             for (idx, account) in accounts.enumerated() where idx < sampleCounts.count {
@@ -242,7 +245,8 @@ final class AppViewModel {
         urlString: String,
         colorHex: String,
         isMuted: Bool,
-        allowBackgroundAudio: Bool = false
+        allowBackgroundAudio: Bool? = nil,
+        adBlockEnabled: Bool? = nil
     ) {
         let normalizedURL = AccountURLValidator.normalizedURL(from: urlString)?.absoluteString
             ?? template.defaultURL.absoluteString
@@ -252,7 +256,10 @@ final class AppViewModel {
             urlString: normalizedURL,
             colorHex: colorHex,
             isMuted: isMuted,
-            allowBackgroundAudio: allowBackgroundAudio,
+            allowBackgroundAudio: allowBackgroundAudio ?? template.defaultAllowBackgroundAudio,
+            adBlockEnabled: template.supportsYouTubeAdBlock
+                ? (adBlockEnabled ?? true)
+                : false,
             sortOrder: accounts.count
         )
         accounts.append(newAccount)
@@ -267,7 +274,8 @@ final class AppViewModel {
         urlString: String,
         colorHex: String,
         isMuted: Bool,
-        allowBackgroundAudio: Bool = false
+        allowBackgroundAudio: Bool? = nil,
+        adBlockEnabled: Bool? = nil
     ) {
         guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
         let normalizedURL = AccountURLValidator.normalizedURL(from: urlString)?.absoluteString
@@ -280,11 +288,17 @@ final class AppViewModel {
         accounts[index].urlString = normalizedURL
         accounts[index].colorHex = colorHex
         accounts[index].isMuted = isMuted
-        accounts[index].allowBackgroundAudio = allowBackgroundAudio
+        if let allowBackgroundAudio {
+            accounts[index].allowBackgroundAudio = allowBackgroundAudio
+        }
+        accounts[index].adBlockEnabled = template.supportsYouTubeAdBlock
+            ? (adBlockEnabled ?? accounts[index].adBlockEnabled)
+            : false
 
         persistAccounts()
         webViewPool.updateAccountURLIfNeeded(for: accounts[index])
         syncBackgroundMediaState(for: id)
+        syncYouTubeAdBlockState(for: id)
         notificationBridge.updateDockBadge(totalUnread: totalUnreadCount)
     }
 
@@ -348,6 +362,28 @@ final class AppViewModel {
                 : "Auto-pause restored for \(account.name).",
             isError: false
         )
+    }
+
+    func toggleYouTubeAdBlock(accountID: UUID) {
+        guard let index = accounts.firstIndex(where: { $0.id == accountID }),
+              accounts[index].template.supportsYouTubeAdBlock else {
+            return
+        }
+        accounts[index].adBlockEnabled.toggle()
+        persistAccounts()
+        syncYouTubeAdBlockState(for: accountID)
+        let account = accounts[index]
+        showStatus(
+            account.adBlockEnabled
+                ? "YouTube Ad-Block enabled for \(account.name)."
+                : "YouTube Ad-Block disabled for \(account.name).",
+            isError: false
+        )
+    }
+
+    func syncYouTubeAdBlockState(for accountID: UUID) {
+        guard let account = account(withID: accountID) else { return }
+        webViewPool.applyYouTubeAdBlockState(for: account)
     }
 
     func updateWindowVisibilityForMedia() {
@@ -1143,6 +1179,13 @@ final class AppViewModel {
     func runVerificationProbeIfRequested() {
         guard !didRunVerificationProbe else { return }
 
+        if let ytMusicPath = ProcessInfo.processInfo.environment["GVMULTICHAT_VERIFY_YTMUSIC_OUTPUT"],
+           !ytMusicPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            didRunVerificationProbe = true
+            runYouTubeMusicAndAdBlockVerificationProbe(outputPath: ytMusicPath)
+            return
+        }
+
         if let mediaPath = ProcessInfo.processInfo.environment["GVMULTICHAT_VERIFY_MEDIA_OUTPUT"],
            !mediaPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             didRunVerificationProbe = true
@@ -1921,6 +1964,211 @@ final class AppViewModel {
                 "scPausedWhenAllowBgAudioTurnedOff": (scAfterDisablingAllow["paused"] as? Bool) ?? false,
                 "ytStillPlayingWhenGlobalAutoPauseOff": !((ytWhenGlobalOff["paused"] as? Bool) ?? true),
                 "ytPausedWhenGlobalAutoPauseReenabled": (ytWhenGlobalReenabled["paused"] as? Bool) ?? false
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+            }
+        }
+    }
+
+    private func runYouTubeMusicAndAdBlockVerificationProbe(outputPath: String) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+
+            let compiledRuleList = await self.webViewPool.ensureYouTubeRuleListCompiled()
+
+            if !self.accounts.contains(where: { $0.template == .youtubeMusic }) {
+                self.addAccount(
+                    name: "YouTube Music",
+                    template: .youtubeMusic,
+                    urlString: ChannelTemplate.youtubeMusic.defaultURL.absoluteString,
+                    colorHex: ChannelTemplate.youtubeMusic.defaultColorHex,
+                    isMuted: false
+                )
+            }
+            if !self.accounts.contains(where: { $0.template == .youtube }) {
+                self.addAccount(
+                    name: "YouTube",
+                    template: .youtube,
+                    urlString: ChannelTemplate.youtube.defaultURL.absoluteString,
+                    colorHex: ChannelTemplate.youtube.defaultColorHex,
+                    isMuted: false
+                )
+            }
+
+            guard let ytmAccount = self.accounts.first(where: { $0.template == .youtubeMusic }),
+                  let ytAccount = self.accounts.first(where: { $0.template == .youtube }),
+                  let chatAccount = self.accounts.first(where: { $0.template == .zalo }) ?? self.accounts.first else {
+                return
+            }
+
+            self.setAutoPauseInactiveMedia(true)
+            self.selectAccount(id: ytmAccount.id)
+            let ytmWebView = self.webViewForAccount(ytmAccount)
+            let ytWebView = self.webViewForAccount(ytAccount)
+
+            // Wait up to 8 seconds for live https://music.youtube.com/ to load in WKWebView
+            var liveYtmHost = ""
+            var liveYtmTitle = ""
+            for _ in 0..<40 {
+                try? await Task.sleep(for: .milliseconds(200))
+                if let url = ytmWebView.url, let host = url.host, host.contains("youtube.com"), !ytmWebView.isLoading {
+                    liveYtmHost = host
+                    liveYtmTitle = ytmWebView.title ?? ""
+                    break
+                }
+            }
+            if liveYtmHost.isEmpty {
+                liveYtmHost = ytmWebView.url?.host ?? ""
+                liveYtmTitle = ytmWebView.title ?? ""
+            }
+
+            let liveYtmDebug = (try? await ytmWebView.evaluateJavaScript("window.__gvYouTubeAdBlockerDebugState && window.__gvYouTubeAdBlockerDebugState()") as? [String: Any]) ?? [:]
+            let liveYtDebug = (try? await ytWebView.evaluateJavaScript("window.__gvYouTubeAdBlockerDebugState && window.__gvYouTubeAdBlockerDebugState()") as? [String: Any]) ?? [:]
+
+            // Test ad-skipper, cosmetic filter, mute restoration, and keep-alive prompt on a realistic YouTube Music DOM harness
+            // inside an ephemeral hidden test harness on the YouTube WebView (leaving live YouTube Music tab untouched for screenshot!).
+            let adHarnessHTML = """
+            <!doctype html>
+            <html>
+            <head><title>YouTube Ad & Keep-Alive Harness</title></head>
+            <body>
+              <div class="html5-video-player ad-showing">
+                <video id="yt-video" class="html5-main-video" loop></video>
+                <button class="ytp-skip-ad-button" id="skip-btn" style="width:80px;height:32px;" onclick="window.__skipClicked = (window.__skipClicked || 0) + 1; document.querySelector('.html5-video-player').classList.remove('ad-showing');">Skip Ad</button>
+              </div>
+              <ytd-ad-slot-renderer id="feed-ad">Sponsored</ytd-ad-slot-renderer>
+              <ytmusic-mealbar-promo-renderer id="ytm-promo">Try Premium</ytmusic-mealbar-promo-renderer>
+              <ytmusic-you-there-renderer id="still-listening" style="display:block;width:200px;height:80px;">
+                <div>Video paused. Continue watching?</div>
+                <button id="confirm-button" style="display:inline-block;width:60px;height:28px;" onclick="window.__keepAliveConfirmed = (window.__keepAliveConfirmed || 0) + 1; this.parentElement.style.display='none';">Yes</button>
+              </ytmusic-you-there-renderer>
+              <yt-confirm-dialog-renderer id="destructive-dlg" style="display:block;width:200px;height:80px;">
+                <div>Delete playlist permanently?</div>
+                <button id="confirm-button" style="display:inline-block;width:60px;height:28px;" onclick="window.__destructiveClicked = (window.__destructiveClicked || 0) + 1;">Delete</button>
+              </yt-confirm-dialog-renderer>
+              <script>
+                (function() {
+                  var sampleRate = 8000, numSamples = sampleRate;
+                  var buf = new ArrayBuffer(44 + numSamples * 2);
+                  var view = new DataView(buf);
+                  function writeStr(off, s) { for (var i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); }
+                  writeStr(0, 'RIFF'); view.setUint32(4, 36 + numSamples * 2, true); writeStr(8, 'WAVE');
+                  writeStr(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+                  view.setUint16(22, 1, true); view.setUint32(24, sampleRate, true);
+                  view.setUint32(28, sampleRate * 2, true); view.setUint16(32, 2, true);
+                  view.setUint16(34, 16, true); writeStr(36, 'data'); view.setUint32(40, numSamples * 2, true);
+                  var v = document.getElementById('yt-video');
+                  v.src = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+                  v.muted = false;
+                  v.play().catch(function() {});
+                })();
+              </script>
+            </body>
+            </html>
+            """
+
+            self.selectAccount(id: ytAccount.id)
+            try? await Task.sleep(for: .milliseconds(250))
+            ytWebView.stopLoading()
+            ytWebView.loadHTMLString(adHarnessHTML, baseURL: URL(string: "https://music.youtube.com/")!)
+            for _ in 0..<25 {
+                try? await Task.sleep(for: .milliseconds(150))
+                let title = (try? await ytWebView.evaluateJavaScript("document.title") as? String) ?? ""
+                if title == "YouTube Ad & Keep-Alive Harness" {
+                    break
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(1100))
+
+            let harnessEval = (try? await ytWebView.evaluateJavaScript("""
+            (function() {
+              var feedAd = document.getElementById('feed-ad');
+              var ytmPromo = document.getElementById('ytm-promo');
+              var v = document.getElementById('yt-video');
+              var player = document.querySelector('.html5-video-player');
+              return {
+                docTitle: document.title,
+                docHref: String(window.location.href || ''),
+                skipClicked: window.__skipClicked || 0,
+                adShowingCleared: player ? !player.classList.contains('ad-showing') : false,
+                videoMutedRestoredToFalse: v ? (v.muted === false) : false,
+                videoPlayingAfterSkip: v ? !v.paused : false,
+                feedAdDisplay: feedAd ? getComputedStyle(feedAd).display : 'missing',
+                ytmPromoDisplay: ytmPromo ? getComputedStyle(ytmPromo).display : 'missing',
+                keepAliveConfirmed: window.__keepAliveConfirmed || 0,
+                destructiveClicked: window.__destructiveClicked || 0
+              };
+            })();
+            """) as? [String: Any]) ?? [:]
+
+            // Verify YouTube Music default Allow Background Audio keeps audio playing when switching to Zalo
+            self.selectAccount(id: ytmAccount.id)
+            try? await Task.sleep(for: .milliseconds(300))
+            // Start an in-memory silent audio element on live music.youtube.com tab to confirm Auto-Pause does NOT pause it on tab switch
+            _ = try? await ytmWebView.evaluateJavaScript("""
+            (function() {
+              var sampleRate = 8000, numSamples = sampleRate;
+              var buf = new ArrayBuffer(44 + numSamples * 2);
+              var view = new DataView(buf);
+              function writeStr(off, s) { for (var i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); }
+              writeStr(0, 'RIFF'); view.setUint32(4, 36 + numSamples * 2, true); writeStr(8, 'WAVE');
+              writeStr(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+              view.setUint16(22, 1, true); view.setUint32(24, sampleRate, true);
+              view.setUint32(28, sampleRate * 2, true); view.setUint16(32, 2, true);
+              view.setUint16(34, 16, true); writeStr(36, 'data'); view.setUint32(40, numSamples * 2, true);
+              var a = document.createElement('audio');
+              a.id = '__gv_bg_probe_audio';
+              a.loop = true;
+              a.src = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+              document.body.appendChild(a);
+              return a.play().then(function() { return 'playing'; }).catch(function(e) { return 'err:' + e.name; });
+            })();
+            """)
+            try? await Task.sleep(for: .milliseconds(300))
+
+            // Switch to Zalo -> YouTube Music must KEEP playing (allowBackgroundAudio == true by default)
+            self.selectAccount(id: chatAccount.id)
+            try? await Task.sleep(for: .milliseconds(450))
+            let ytmBgAudioWhileOnZalo = (try? await ytmWebView.evaluateJavaScript("""
+            (function() {
+              var a = document.getElementById('__gv_bg_probe_audio');
+              return { paused: a ? a.paused : true, bgFlag: Boolean(window.__gvMediaBackgroundPaused) };
+            })();
+            """) as? [String: Any]) ?? [:]
+
+            // Return to YouTube Music tab so the window displays live YouTube Music cleanly for screenshots
+            self.selectAccount(id: ytmAccount.id)
+            try? await Task.sleep(for: .milliseconds(300))
+            if ProcessInfo.processInfo.environment["GVMULTICHAT_OPEN_ADD_SHEET"] == "1" {
+                self.isAddingAccount = true
+            }
+
+            let report: [String: Any] = [
+                "ruleListCompiled": compiledRuleList != nil,
+                "ruleListCompileError": self.webViewPool.youtubeRuleListCompileError ?? "",
+                "youtubeMusicIconExists": ChannelIconCatalog.iconURL(for: .youtubeMusic) != nil,
+                "youtubeMusicDefaultAllowBackgroundAudio": ytmAccount.allowBackgroundAudio,
+                "youtubeMusicDefaultAdBlockEnabled": ytmAccount.adBlockEnabled,
+                "youtubeDefaultAllowBackgroundAudio": ytAccount.allowBackgroundAudio,
+                "youtubeDefaultAdBlockEnabled": ytAccount.adBlockEnabled,
+                "liveYtmHost": liveYtmHost,
+                "liveYtmTitle": liveYtmTitle,
+                "liveYtmStyleInstalled": (liveYtmDebug["styleInstalled"] as? Bool) ?? false,
+                "liveYtmAdBlockEnabled": (liveYtmDebug["enabled"] as? Bool) ?? false,
+                "liveYtAdBlockEnabled": (liveYtDebug["enabled"] as? Bool) ?? false,
+                "harnessDocTitle": (harnessEval["docTitle"] as? String) ?? "",
+                "harnessDocHref": (harnessEval["docHref"] as? String) ?? "",
+                "harnessSkipClicked": (harnessEval["skipClicked"] as? Int) ?? 0,
+                "harnessAdShowingCleared": (harnessEval["adShowingCleared"] as? Bool) ?? false,
+                "harnessVideoMutedRestoredToFalse": (harnessEval["videoMutedRestoredToFalse"] as? Bool) ?? false,
+                "harnessVideoPlayingAfterSkip": (harnessEval["videoPlayingAfterSkip"] as? Bool) ?? false,
+                "harnessFeedAdHidden": (harnessEval["feedAdDisplay"] as? String) == "none",
+                "harnessYtmPromoHidden": (harnessEval["ytmPromoDisplay"] as? String) == "none",
+                "harnessKeepAliveConfirmed": (harnessEval["keepAliveConfirmed"] as? Int) ?? 0,
+                "harnessDestructiveUntouched": ((harnessEval["destructiveClicked"] as? Int) ?? -1) == 0,
+                "ytmStillPlayingWhenSwitchedToZalo": !((ytmBgAudioWhileOnZalo["paused"] as? Bool) ?? true),
+                "ytmBgPauseFlagFalseWhileOnZalo": !((ytmBgAudioWhileOnZalo["bgFlag"] as? Bool) ?? true)
             ]
             if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
                 try? data.write(to: URL(fileURLWithPath: outputPath), options: .atomic)

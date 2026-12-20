@@ -63,6 +63,9 @@ public enum SidebarLayoutHelper {
         if account.allowBackgroundAudio {
             parts.append("[Background Audio]")
         }
+        if account.template.supportsYouTubeAdBlock && account.adBlockEnabled {
+            parts.append("[Ad-Free]")
+        }
         return parts.joined(separator: " ")
     }
 }
