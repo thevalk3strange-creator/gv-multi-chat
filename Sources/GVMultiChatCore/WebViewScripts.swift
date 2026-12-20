@@ -38,9 +38,583 @@ public enum WebViewScripts {
         return "window.__gvMultiChatTemplate = \(templateLiteral);\n" + unreadAndNotificationBridgeJS
     }
 
-    public static let unreadAndNotificationBridgeJS = #"""
-    (function () {
-      if (window.__gvMultiChatInjected || window.opener) return;
+    /// Lightweight `.page`-world shim that intercepts `window.Notification`,
+    /// `ServiceWorkerRegistration.prototype.showNotification`, and `navigator.permissions.query`
+    /// ONLY on non-auth, authenticated chat pages and relays payloads to the `.defaultClient` bridge
+    /// via DOM events so `window.webkit.messageHandlers` is never exposed to any webpage.
+    public static func pageNotificationShimScript(for template: ChannelTemplate) -> String {
+        let templateLiteral = QuickReplyScriptBuilder.jsStringLiteral(template.rawValue)
+        return "/* gvmc-page-shim:\(templateLiteral) */\n" + pageNotificationShimJS
+    }
+
+    /// Shared JS guard that detects popups, OAuth/OIDC/2FA/challenge/checkpoint flows, captcha frames,
+    /// and unauthenticated Instagram/Facebook login pages so injected shims never perturb Meta/Google
+    /// anti-bot/2FA signals.
+    private static let authContextGuardJS = #"""
+      function isAuthOrLoginContext() {
+        try {
+          if (window.opener) return true;
+          var loc = window.location;
+          if (!loc) return false;
+          var href = String(loc.href || '').toLowerCase();
+          var protocol = String(loc.protocol || '').toLowerCase();
+          var host = String(loc.hostname || '').toLowerCase();
+          var path = String(loc.pathname || '').toLowerCase();
+
+          if (href === 'about:blank' || href === 'about:srcdoc') {
+            return window !== window.top;
+          }
+          if (protocol && protocol !== 'http:' && protocol !== 'https:') {
+            return false;
+          }
+          if (!host) return false;
+
+          var authExactHosts = {
+            'auth.meta.com': true,
+            'accounts.meta.com': true,
+            'login.meta.com': true,
+            'accountscenter.meta.com': true,
+            'accountscenter.facebook.com': true,
+            'accountscenter.instagram.com': true,
+            'accounts.instagram.com': true,
+            'login.facebook.com': true,
+            'm.facebook.com': true,
+            'mbasic.facebook.com': true,
+            'fbsbx.com': true,
+            'www.fbsbx.com': true,
+            'connect.facebook.net': true,
+            'accounts.google.com': true,
+            'accounts.youtube.com': true,
+            'consent.google.com': true,
+            'consent.youtube.com': true,
+            'gds.google.com': true,
+            'myaccount.google.com': true,
+            'ogs.google.com': true,
+            'signin.google.com': true,
+            'appleid.apple.com': true,
+            'login.microsoftonline.com': true,
+            'login.live.com': true,
+            'id.zalo.me': true,
+            'oauth.zaloapp.com': true,
+            'passport.larksuite.com': true,
+            'accounts.larksuite.com': true,
+            'passport.feishu.cn': true,
+            'id.pancake.vn': true,
+            'auth.pancake.vn': true,
+            'oauth.telegram.org': true,
+            'auth.tiktok.com': true,
+            'passport.tiktok.com': true,
+            'login.tiktok.com': true,
+            'accounts.tiktok.com': true,
+            'passport.tiktokv.com': true,
+            'passport-va.tiktokv.com': true,
+            'accounts.shopee.vn': true,
+            'id.shopee.vn': true,
+            'auth.lazada.vn': true
+          };
+          if (authExactHosts[host] || host.slice(-10) === '.fbsbx.com') {
+            return true;
+          }
+
+          if ((host === 'www.google.com' || host === 'google.com') &&
+              /^\/(accounts|signin|recaptcha|o\/oauth2)(\/|$)/.test(path)) {
+            return true;
+          }
+
+          if (host === 'facebook.com' || host.slice(-13) === '.facebook.com') {
+            if (/^\/(login(\.php)?|oidc|oauth|checkpoint|two_step_verification|two_factor|auth_platform|privacy\/consent|fxcal|confirmemail\.php|recover)(\/|$)/.test(path) ||
+                path.indexOf('/dialog/oauth') !== -1) {
+              return true;
+            }
+            if (typeof document !== 'undefined' && typeof document.cookie === 'string' &&
+                !/(?:^|;\s*)c_user=\d+/.test(document.cookie) &&
+                !/^\/messages(\/|$)/.test(path)) {
+              return true;
+            }
+          }
+
+          if (host === 'instagram.com' || host.slice(-14) === '.instagram.com') {
+            if (/^\/(accounts\/(login|signupviafb|fbsignup|emailsignup|onetap|password|profile_selection|confirm_phone|confirm_email|send_two_factor_login_sms)|auth_platform|oidc|oauth|fxcal|challenge|checkpoint|two_factor|two_step_verification)(\/|$)/.test(path)) {
+              return true;
+            }
+            if (typeof document !== 'undefined' && typeof document.cookie === 'string' &&
+                !/(?:^|;\s*)ds_user_id=\d+/.test(document.cookie) &&
+                !/^\/direct(\/|$)/.test(path)) {
+              return true;
+            }
+          }
+
+          if ((host === 'threads.net' || host.slice(-12) === '.threads.net' ||
+               host === 'threads.com' || host.slice(-12) === '.threads.com') &&
+              /^\/(login|accounts\/login|oidc|oauth|fxcal|challenge|checkpoint|auth_platform)(\/|$)/.test(path)) {
+            return true;
+          }
+
+          if ((host === 'tiktok.com' || host.slice(-11) === '.tiktok.com' ||
+               host === 'tiktokv.com' || host.slice(-12) === '.tiktokv.com') &&
+              /^\/(passport|login|v2\/auth|auth|account\/login|account\/oauth)(\/|$)/.test(path)) {
+            return true;
+          }
+
+          return false;
+        } catch (_) {
+          return false;
+        }
+      }
+    """#
+
+    /// Shared Background Media Auto-Pause controller (runs in `.page` on non-auth pages so
+    /// page scripts' `HTMLMediaElement.prototype.play` and `AudioContext` are intercepted, and also
+    /// included in `unreadAndNotificationBridgeJS` for isolated JSContext tests).
+    private static let backgroundMediaControllerJS = #"""
+      // Background Media Auto-Pause Controller (pauses audio/video in inactive tabs without
+      // suspending WebViews, timers, or chat DOM observers).
+      if (!window.__gvBackgroundMediaInstalled) {
+        window.__gvBackgroundMediaInstalled = true;
+        window.__gvMediaBackgroundPaused = Boolean(window.__gvMediaBackgroundPaused);
+        var trackedAudioContexts = [];
+        var suspendedByGvContexts = [];
+        var trackedMediaElements = [];
+        var trackedMediaSeen = typeof WeakSet === 'function' ? new WeakSet() : null;
+        var resumeInteractionAttached = false;
+
+        function trackMediaElement(el) {
+          if (!el) return;
+          if (trackedMediaSeen) {
+            if (trackedMediaSeen.has(el)) return;
+            trackedMediaSeen.add(el);
+          }
+          if (typeof WeakRef === 'function') {
+            trackedMediaElements.push(new WeakRef(el));
+            if (trackedMediaElements.length > 64) {
+              trackedMediaElements = trackedMediaElements.filter(function (ref) {
+                return Boolean(ref.deref());
+              });
+            }
+          } else {
+            if (trackedMediaElements.indexOf(el) === -1) {
+              if (trackedMediaElements.length >= 32) trackedMediaElements.shift();
+              trackedMediaElements.push(el);
+            }
+          }
+        }
+
+        function pauseTrackedMediaElements(stats) {
+          var alive = [];
+          for (var i = 0; i < trackedMediaElements.length; i++) {
+            var item = trackedMediaElements[i];
+            var el = (typeof WeakRef === 'function' && item instanceof WeakRef) ? item.deref() : item;
+            if (!el) continue;
+            alive.push(item);
+            try {
+              if (!el.paused) {
+                el.pause();
+                stats.pausedCount += 1;
+              }
+            } catch (_) {}
+          }
+          trackedMediaElements = alive;
+        }
+
+        function pruneClosedAudioContexts() {
+          trackedAudioContexts = trackedAudioContexts.filter(function (ctx) {
+            try { return ctx && ctx.state !== 'closed'; } catch (_) { return false; }
+          });
+          suspendedByGvContexts = suspendedByGvContexts.filter(function (ctx) {
+            try { return ctx && ctx.state !== 'closed'; } catch (_) { return false; }
+          });
+        }
+
+        function trackAudioContext(ctx) {
+          if (!ctx) return;
+          pruneClosedAudioContexts();
+          if (trackedAudioContexts.indexOf(ctx) === -1) {
+            if (trackedAudioContexts.length >= 24) {
+              trackedAudioContexts.shift();
+            }
+            trackedAudioContexts.push(ctx);
+          }
+          if (window.__gvMediaBackgroundPaused && typeof ctx.suspend === 'function') {
+            try {
+              if (ctx.state === 'running') {
+                ctx.suspend().catch(function () {});
+                if (suspendedByGvContexts.indexOf(ctx) === -1) {
+                  suspendedByGvContexts.push(ctx);
+                }
+              }
+            } catch (_) {}
+          }
+        }
+
+        function patchAudioContextConstructor(propName) {
+          try {
+            var OrigCtor = window[propName];
+            if (typeof OrigCtor !== 'function' || OrigCtor.__gvPatched) return;
+            if (OrigCtor.prototype && typeof OrigCtor.prototype.resume === 'function' && !OrigCtor.prototype.resume.__gvPatched) {
+              var origResume = OrigCtor.prototype.resume;
+              var wrappedResume = function () {
+                if (window.__gvMediaBackgroundPaused) {
+                  return Promise.resolve();
+                }
+                return origResume.apply(this, arguments);
+              };
+              wrappedResume.__gvPatched = true;
+              OrigCtor.prototype.resume = wrappedResume;
+            }
+            if (typeof Proxy === 'function' && typeof Reflect === 'object') {
+              var Proxied = new Proxy(OrigCtor, {
+                construct: function (target, args, newTarget) {
+                  var instance = Reflect.construct(target, args, newTarget);
+                  trackAudioContext(instance);
+                  return instance;
+                }
+              });
+              Proxied.__gvPatched = true;
+              window[propName] = Proxied;
+            }
+          } catch (_) {}
+        }
+
+        patchAudioContextConstructor('AudioContext');
+        if (typeof window.webkitAudioContext === 'function' && window.webkitAudioContext !== window.AudioContext) {
+          patchAudioContextConstructor('webkitAudioContext');
+        }
+
+        function resumeSuspendedAudioContexts() {
+          if (window.__gvMediaBackgroundPaused) return;
+          pruneClosedAudioContexts();
+          var toResume = suspendedByGvContexts.slice();
+          suspendedByGvContexts = [];
+          for (var i = 0; i < toResume.length; i++) {
+            var ctx = toResume[i];
+            try {
+              if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+                ctx.resume().catch(function () {});
+              }
+            } catch (_) {}
+          }
+        }
+
+        function attachResumeOnInteraction() {
+          if (resumeInteractionAttached || suspendedByGvContexts.length === 0) return;
+          resumeInteractionAttached = true;
+          function handleInteraction() {
+            resumeInteractionAttached = false;
+            try { window.removeEventListener('pointerdown', handleInteraction, true); } catch (_) {}
+            try { window.removeEventListener('keydown', handleInteraction, true); } catch (_) {}
+            resumeSuspendedAudioContexts();
+          }
+          try { window.addEventListener('pointerdown', handleInteraction, true); } catch (_) {}
+          try { window.addEventListener('keydown', handleInteraction, true); } catch (_) {}
+        }
+
+        if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype &&
+            typeof HTMLMediaElement.prototype.play === 'function' &&
+            !HTMLMediaElement.prototype.play.__gvPatched) {
+          try {
+            var origMediaPlay = HTMLMediaElement.prototype.play;
+            var origMediaPause = HTMLMediaElement.prototype.pause;
+            var wrappedPlay = function () {
+              if (window.__gvMediaBackgroundPaused) {
+                try {
+                  if (typeof origMediaPause === 'function') {
+                    origMediaPause.call(this);
+                  }
+                } catch (_) {}
+                var err = typeof DOMException === 'function'
+                  ? new DOMException('Background media playback paused by GV MultiChat', 'NotAllowedError')
+                  : new Error('Background media playback paused by GV MultiChat');
+                return Promise.reject(err);
+              }
+              trackMediaElement(this);
+              resumeSuspendedAudioContexts();
+              return origMediaPlay.apply(this, arguments);
+            };
+            wrappedPlay.__gvPatched = true;
+            HTMLMediaElement.prototype.play = wrappedPlay;
+          } catch (_) {}
+        }
+
+        function pauseMediaElementsInRoot(root, stats) {
+          if (!root || typeof root.querySelectorAll !== 'function') return;
+          var mediaNodes = root.querySelectorAll('video, audio');
+          for (var i = 0; i < mediaNodes.length; i++) {
+            var el = mediaNodes[i];
+            stats.mediaCount += 1;
+            try {
+              if (!el.paused) {
+                el.pause();
+                stats.pausedCount += 1;
+              }
+            } catch (_) {}
+          }
+          var allEls = root.querySelectorAll('*');
+          for (var j = 0; j < allEls.length; j++) {
+            if (allEls[j].shadowRoot) {
+              pauseMediaElementsInRoot(allEls[j].shadowRoot, stats);
+            }
+          }
+        }
+
+        window.__gvSetBackgroundMediaPaused = function (shouldPause) {
+          var paused = Boolean(shouldPause);
+          window.__gvMediaBackgroundPaused = paused;
+          var stats = { paused: paused, mediaCount: 0, pausedCount: 0, suspendedContextsCount: 0 };
+
+          if (paused) {
+            if (typeof document !== 'undefined') {
+              pauseMediaElementsInRoot(document, stats);
+            }
+            pauseTrackedMediaElements(stats);
+            pruneClosedAudioContexts();
+            for (var c = 0; c < trackedAudioContexts.length; c++) {
+              var ctx = trackedAudioContexts[c];
+              try {
+                if (ctx && ctx.state === 'running' && typeof ctx.suspend === 'function') {
+                  ctx.suspend().catch(function () {});
+                  if (suspendedByGvContexts.indexOf(ctx) === -1) {
+                    suspendedByGvContexts.push(ctx);
+                  }
+                  stats.suspendedContextsCount += 1;
+                }
+              } catch (_) {}
+            }
+          } else {
+            attachResumeOnInteraction();
+          }
+
+          try {
+            for (var f = 0; f < window.frames.length; f++) {
+              try {
+                var child = window.frames[f];
+                if (child && typeof child.__gvSetBackgroundMediaPaused === 'function') {
+                  var childStats = child.__gvSetBackgroundMediaPaused(paused);
+                  if (childStats && paused) {
+                    stats.mediaCount += childStats.mediaCount || 0;
+                    stats.pausedCount += childStats.pausedCount || 0;
+                    stats.suspendedContextsCount += childStats.suspendedContextsCount || 0;
+                  }
+                }
+              } catch (_) {}
+            }
+          } catch (_) {}
+
+          return stats;
+        };
+      }
+    """#
+
+    public static let pageNotificationShimJS: String = "(function () {\n" + authContextGuardJS + "\n" + #"""
+      if (window.__gvMultiChatPageShimInstalled || isAuthOrLoginContext()) return;
+      window.__gvMultiChatPageShimInstalled = true;
+
+      var notifSeq = 0;
+      var maxStoredNotifications = 50;
+      var notificationRegistry = [];
+
+      function registerNotification(entry) {
+        if (entry.tag) {
+          for (var i = notificationRegistry.length - 1; i >= 0; i--) {
+            if (notificationRegistry[i].tag === entry.tag) {
+              notificationRegistry.splice(i, 1);
+            }
+          }
+        }
+        notificationRegistry.push(entry);
+        if (notificationRegistry.length > maxStoredNotifications) {
+          notificationRegistry.splice(0, notificationRegistry.length - maxStoredNotifications);
+        }
+      }
+
+      function triggerLocalNotificationClick(notificationId, tag, title) {
+        var target = null;
+        if (notificationId) {
+          for (var i = notificationRegistry.length - 1; i >= 0; i--) {
+            if (notificationRegistry[i].id === notificationId) {
+              target = notificationRegistry[i];
+              break;
+            }
+          }
+        }
+        if (!target && tag) {
+          for (var j = notificationRegistry.length - 1; j >= 0; j--) {
+            if (notificationRegistry[j].tag === tag) {
+              target = notificationRegistry[j];
+              break;
+            }
+          }
+        }
+        if (!target && title) {
+          for (var k = notificationRegistry.length - 1; k >= 0; k--) {
+            if (notificationRegistry[k].title === title) {
+              target = notificationRegistry[k];
+              break;
+            }
+          }
+        }
+        if (!target || !target.instance) return false;
+
+        var inst = target.instance;
+        var invoked = false;
+        try {
+          if (typeof inst.onclick === 'function') {
+            inst.onclick(new Event('click'));
+            invoked = true;
+          }
+        } catch (_) {}
+        try {
+          if (inst.dispatchEvent(new Event('click'))) {
+            invoked = true;
+          } else if (inst._listeners && inst._listeners.click && inst._listeners.click.length > 0) {
+            invoked = true;
+          }
+        } catch (_) {}
+        return invoked;
+      }
+
+      window.addEventListener('__gvmc_trigger_notif_click__', function () {
+        try {
+          var root = document.documentElement;
+          if (!root) return;
+          var raw = root.getAttribute('data-gvmc-click-req');
+          if (!raw) return;
+          var req = JSON.parse(raw);
+          var ok = triggerLocalNotificationClick(req.notificationId || '', req.tag || '', req.title || '');
+          root.setAttribute('data-gvmc-click-res', ok ? '1' : '0');
+        } catch (_) {}
+      });
+
+      function extractRawNavMeta(options, cleanTag) {
+        var href = '';
+        var convId = '';
+        var data = options && options.data;
+        if (data && typeof data === 'object') {
+          href = data.url || data.href || data.link || data.conversationHref || data.threadUrl || '';
+          convId = data.threadId || data.conversationId || data.chatId || data.peerId || data.feedId || data.id || '';
+        }
+        if (!href && cleanTag && /^(\/|#)/.test(cleanTag)) {
+          href = cleanTag;
+        }
+        return {
+          conversationHref: href ? String(href).trim().slice(0, 500) : '',
+          conversationId: convId ? String(convId).trim().slice(0, 160) : ''
+        };
+      }
+
+      function relayNotificationToClient(payload) {
+        try {
+          var root = document.documentElement;
+          if (root) {
+            root.setAttribute('data-gvmc-notif-relay', JSON.stringify(payload));
+            window.dispatchEvent(new Event('__gvmc_web_notification__'));
+          }
+        } catch (_) {}
+      }
+
+      function emitWebNotification(title, options, instance) {
+        notifSeq += 1;
+        var cleanTitle = title ? String(title) : '';
+        var cleanBody = options && options.body ? String(options.body) : '';
+        var cleanTag = options && options.tag ? String(options.tag) : '';
+        var cleanIcon = options && options.icon ? String(options.icon) : '';
+        var id = 'gvmc-notif-' + notifSeq;
+        var navMeta = extractRawNavMeta(options, cleanTag);
+        if (instance) {
+          instance.title = cleanTitle;
+          instance.body = cleanBody;
+          instance.tag = cleanTag;
+          instance.icon = cleanIcon;
+          instance.data = options && options.data !== undefined ? options.data : null;
+          instance._gvNotificationId = id;
+          registerNotification({
+            id: id,
+            tag: cleanTag,
+            title: cleanTitle,
+            instance: instance
+          });
+        }
+        relayNotificationToClient({
+          type: 'notification',
+          title: cleanTitle,
+          body: cleanBody,
+          tag: cleanTag,
+          notificationId: id,
+          conversationHref: navMeta.conversationHref,
+          conversationId: navMeta.conversationId
+        });
+      }
+
+      var NativeNotification = function (title, options) {
+        this._listeners = {};
+        this.onclick = null;
+        this.onclose = null;
+        emitWebNotification(title, options, this);
+      };
+      NativeNotification.permission = 'granted';
+      NativeNotification.requestPermission = function (callback) {
+        if (typeof callback === 'function') {
+          try { callback('granted'); } catch (_) {}
+        }
+        return Promise.resolve('granted');
+      };
+      NativeNotification.prototype.close = function () {
+        if (typeof this.onclose === 'function') {
+          try { this.onclose(new Event('close')); } catch (_) {}
+        }
+      };
+      NativeNotification.prototype.addEventListener = function (type, listener) {
+        if (!type || typeof listener !== 'function') return;
+        if (!this._listeners[type]) this._listeners[type] = [];
+        if (this._listeners[type].indexOf(listener) === -1) {
+          this._listeners[type].push(listener);
+        }
+      };
+      NativeNotification.prototype.removeEventListener = function (type, listener) {
+        if (!type || !this._listeners[type]) return;
+        this._listeners[type] = this._listeners[type].filter(function (fn) { return fn !== listener; });
+      };
+      NativeNotification.prototype.dispatchEvent = function (event) {
+        if (!event || !event.type || !this._listeners[event.type]) return false;
+        var list = this._listeners[event.type].slice();
+        for (var i = 0; i < list.length; i++) {
+          try { list[i].call(this, event); } catch (_) {}
+        }
+        return list.length > 0;
+      };
+      window.Notification = NativeNotification;
+
+      if (typeof ServiceWorkerRegistration !== 'undefined' && ServiceWorkerRegistration.prototype) {
+        try {
+          ServiceWorkerRegistration.prototype.showNotification = function (title, options) {
+            emitWebNotification(title, options, null);
+            return Promise.resolve();
+          };
+        } catch (_) {}
+      }
+
+      if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+        try {
+          var originalPermissionsQuery = navigator.permissions.query.bind(navigator.permissions);
+          navigator.permissions.query = function (descriptor) {
+            if (descriptor && descriptor.name === 'notifications') {
+              return Promise.resolve({
+                name: 'notifications',
+                state: 'granted',
+                status: 'granted',
+                onchange: null,
+                addEventListener: function () {},
+                removeEventListener: function () {},
+                dispatchEvent: function () { return false; }
+              });
+            }
+            return originalPermissionsQuery(descriptor);
+          };
+        } catch (_) {}
+      }
+    """# + "\n" + backgroundMediaControllerJS + "\n})();"
+
+    public static let unreadAndNotificationBridgeJS: String = "(function () {\n" + authContextGuardJS + "\n" + #"""
+      if (window.__gvMultiChatInjected || isAuthOrLoginContext()) return;
       window.__gvMultiChatInjected = true;
 
       function post(payload) {
@@ -1065,8 +1639,8 @@ public enum WebViewScripts {
           candidates.push(fallbackNorm);
         }
 
-        // Strategy 1: Stored Web Notification onclick
-        if (opts.allowNotificationClick && triggerLocalNotificationClick(opts.notificationId, opts.notificationTag, opts.title)) {
+        // Strategy 1: Stored Web Notification onclick (local or relayed to .page notification shim)
+        if (opts.allowNotificationClick && triggerAnyNotificationClick(opts.notificationId, opts.notificationTag, opts.title)) {
           var afterURL = String(window.location ? window.location.href : '');
           var urlSwitched = afterURL !== beforeURL;
           return {
@@ -1327,8 +1901,63 @@ public enum WebViewScripts {
         return invoked;
       }
 
-      window.__gvTriggerNotificationClick = function (notificationId, tag, title) {
+      function triggerAnyNotificationClick(notificationId, tag, title) {
         if (triggerLocalNotificationClick(notificationId, tag, title)) {
+          return true;
+        }
+        try {
+          var root = document.documentElement;
+          if (root && typeof root.setAttribute === 'function' && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
+            root.removeAttribute('data-gvmc-click-res');
+            root.setAttribute('data-gvmc-click-req', JSON.stringify({
+              notificationId: notificationId || '',
+              tag: tag || '',
+              title: title || ''
+            }));
+            window.dispatchEvent(new Event('__gvmc_trigger_notif_click__'));
+            var res = root.getAttribute('data-gvmc-click-res');
+            root.removeAttribute('data-gvmc-click-req');
+            root.removeAttribute('data-gvmc-click-res');
+            if (res === '1') return true;
+          }
+        } catch (_) {}
+        return false;
+      }
+
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener('__gvmc_web_notification__', function () {
+          try {
+            var root = document.documentElement;
+            if (!root || typeof root.getAttribute !== 'function') return;
+            var raw = root.getAttribute('data-gvmc-notif-relay');
+            if (!raw) return;
+            root.removeAttribute('data-gvmc-notif-relay');
+            var payload = JSON.parse(raw);
+            if (!payload || payload.type !== 'notification') return;
+            var href = payload.conversationHref || '';
+            var convId = payload.conversationId || '';
+            if ((!href && !convId) && typeof window.__gvFindConversationForNotification === 'function') {
+              var matched = window.__gvFindConversationForNotification('', payload.title || '', payload.tag || '');
+              if (matched) {
+                if (!href && matched.conversationHref) href = matched.conversationHref;
+                if (!convId && matched.conversationId) convId = matched.conversationId;
+              }
+            }
+            post({
+              type: 'notification',
+              title: payload.title || '',
+              body: payload.body || '',
+              tag: payload.tag || '',
+              notificationId: payload.notificationId || '',
+              conversationHref: href,
+              conversationId: convId
+            });
+          } catch (_) {}
+        });
+      }
+
+      window.__gvTriggerNotificationClick = function (notificationId, tag, title) {
+        if (triggerAnyNotificationClick(notificationId, tag, title)) {
           return true;
         }
         try {
@@ -1452,240 +2081,7 @@ public enum WebViewScripts {
           };
         } catch (_) {}
       }
-
-      // Background Media Auto-Pause Controller (pauses audio/video in inactive tabs without
-      // suspending WebViews, timers, or chat DOM observers).
-      window.__gvMediaBackgroundPaused = Boolean(window.__gvMediaBackgroundPaused);
-      var trackedAudioContexts = [];
-      var suspendedByGvContexts = [];
-      var trackedMediaElements = [];
-      var trackedMediaSeen = typeof WeakSet === 'function' ? new WeakSet() : null;
-      var resumeInteractionAttached = false;
-
-      function trackMediaElement(el) {
-        if (!el) return;
-        if (trackedMediaSeen) {
-          if (trackedMediaSeen.has(el)) return;
-          trackedMediaSeen.add(el);
-        }
-        if (typeof WeakRef === 'function') {
-          trackedMediaElements.push(new WeakRef(el));
-          if (trackedMediaElements.length > 64) {
-            trackedMediaElements = trackedMediaElements.filter(function (ref) {
-              return Boolean(ref.deref());
-            });
-          }
-        } else {
-          if (trackedMediaElements.indexOf(el) === -1) {
-            if (trackedMediaElements.length >= 32) trackedMediaElements.shift();
-            trackedMediaElements.push(el);
-          }
-        }
-      }
-
-      function pauseTrackedMediaElements(stats) {
-        var alive = [];
-        for (var i = 0; i < trackedMediaElements.length; i++) {
-          var item = trackedMediaElements[i];
-          var el = (typeof WeakRef === 'function' && item instanceof WeakRef) ? item.deref() : item;
-          if (!el) continue;
-          alive.push(item);
-          try {
-            if (!el.paused) {
-              el.pause();
-              stats.pausedCount += 1;
-            }
-          } catch (_) {}
-        }
-        trackedMediaElements = alive;
-      }
-
-      function pruneClosedAudioContexts() {
-        trackedAudioContexts = trackedAudioContexts.filter(function (ctx) {
-          try { return ctx && ctx.state !== 'closed'; } catch (_) { return false; }
-        });
-        suspendedByGvContexts = suspendedByGvContexts.filter(function (ctx) {
-          try { return ctx && ctx.state !== 'closed'; } catch (_) { return false; }
-        });
-      }
-
-      function trackAudioContext(ctx) {
-        if (!ctx) return;
-        pruneClosedAudioContexts();
-        if (trackedAudioContexts.indexOf(ctx) === -1) {
-          if (trackedAudioContexts.length >= 24) {
-            trackedAudioContexts.shift();
-          }
-          trackedAudioContexts.push(ctx);
-        }
-        if (window.__gvMediaBackgroundPaused && typeof ctx.suspend === 'function') {
-          try {
-            if (ctx.state === 'running') {
-              ctx.suspend().catch(function () {});
-              if (suspendedByGvContexts.indexOf(ctx) === -1) {
-                suspendedByGvContexts.push(ctx);
-              }
-            }
-          } catch (_) {}
-        }
-      }
-
-      function patchAudioContextConstructor(propName) {
-        try {
-          var OrigCtor = window[propName];
-          if (typeof OrigCtor !== 'function' || OrigCtor.__gvPatched) return;
-          if (OrigCtor.prototype && typeof OrigCtor.prototype.resume === 'function' && !OrigCtor.prototype.resume.__gvPatched) {
-            var origResume = OrigCtor.prototype.resume;
-            var wrappedResume = function () {
-              if (window.__gvMediaBackgroundPaused) {
-                return Promise.resolve();
-              }
-              return origResume.apply(this, arguments);
-            };
-            wrappedResume.__gvPatched = true;
-            OrigCtor.prototype.resume = wrappedResume;
-          }
-          if (typeof Proxy === 'function' && typeof Reflect === 'object') {
-            var Proxied = new Proxy(OrigCtor, {
-              construct: function (target, args, newTarget) {
-                var instance = Reflect.construct(target, args, newTarget);
-                trackAudioContext(instance);
-                return instance;
-              }
-            });
-            Proxied.__gvPatched = true;
-            window[propName] = Proxied;
-          }
-        } catch (_) {}
-      }
-
-      patchAudioContextConstructor('AudioContext');
-      if (typeof window.webkitAudioContext === 'function' && window.webkitAudioContext !== window.AudioContext) {
-        patchAudioContextConstructor('webkitAudioContext');
-      }
-
-      function resumeSuspendedAudioContexts() {
-        if (window.__gvMediaBackgroundPaused) return;
-        pruneClosedAudioContexts();
-        var toResume = suspendedByGvContexts.slice();
-        suspendedByGvContexts = [];
-        for (var i = 0; i < toResume.length; i++) {
-          var ctx = toResume[i];
-          try {
-            if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-              ctx.resume().catch(function () {});
-            }
-          } catch (_) {}
-        }
-      }
-
-      function attachResumeOnInteraction() {
-        if (resumeInteractionAttached || suspendedByGvContexts.length === 0) return;
-        resumeInteractionAttached = true;
-        function handleInteraction() {
-          resumeInteractionAttached = false;
-          try { window.removeEventListener('pointerdown', handleInteraction, true); } catch (_) {}
-          try { window.removeEventListener('keydown', handleInteraction, true); } catch (_) {}
-          resumeSuspendedAudioContexts();
-        }
-        try { window.addEventListener('pointerdown', handleInteraction, true); } catch (_) {}
-        try { window.addEventListener('keydown', handleInteraction, true); } catch (_) {}
-      }
-
-      if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype &&
-          typeof HTMLMediaElement.prototype.play === 'function' &&
-          !HTMLMediaElement.prototype.play.__gvPatched) {
-        try {
-          var origMediaPlay = HTMLMediaElement.prototype.play;
-          var origMediaPause = HTMLMediaElement.prototype.pause;
-          var wrappedPlay = function () {
-            if (window.__gvMediaBackgroundPaused) {
-              try {
-                if (typeof origMediaPause === 'function') {
-                  origMediaPause.call(this);
-                }
-              } catch (_) {}
-              var err = typeof DOMException === 'function'
-                ? new DOMException('Background media playback paused by GV MultiChat', 'NotAllowedError')
-                : new Error('Background media playback paused by GV MultiChat');
-              return Promise.reject(err);
-            }
-            trackMediaElement(this);
-            resumeSuspendedAudioContexts();
-            return origMediaPlay.apply(this, arguments);
-          };
-          wrappedPlay.__gvPatched = true;
-          HTMLMediaElement.prototype.play = wrappedPlay;
-        } catch (_) {}
-      }
-
-      function pauseMediaElementsInRoot(root, stats) {
-        if (!root || typeof root.querySelectorAll !== 'function') return;
-        var mediaNodes = root.querySelectorAll('video, audio');
-        for (var i = 0; i < mediaNodes.length; i++) {
-          var el = mediaNodes[i];
-          stats.mediaCount += 1;
-          try {
-            if (!el.paused) {
-              el.pause();
-              stats.pausedCount += 1;
-            }
-          } catch (_) {}
-        }
-        var allEls = root.querySelectorAll('*');
-        for (var j = 0; j < allEls.length; j++) {
-          if (allEls[j].shadowRoot) {
-            pauseMediaElementsInRoot(allEls[j].shadowRoot, stats);
-          }
-        }
-      }
-
-      window.__gvSetBackgroundMediaPaused = function (shouldPause) {
-        var paused = Boolean(shouldPause);
-        window.__gvMediaBackgroundPaused = paused;
-        var stats = { paused: paused, mediaCount: 0, pausedCount: 0, suspendedContextsCount: 0 };
-
-        if (paused) {
-          if (typeof document !== 'undefined') {
-            pauseMediaElementsInRoot(document, stats);
-          }
-          pauseTrackedMediaElements(stats);
-          pruneClosedAudioContexts();
-          for (var c = 0; c < trackedAudioContexts.length; c++) {
-            var ctx = trackedAudioContexts[c];
-            try {
-              if (ctx && ctx.state === 'running' && typeof ctx.suspend === 'function') {
-                ctx.suspend().catch(function () {});
-                if (suspendedByGvContexts.indexOf(ctx) === -1) {
-                  suspendedByGvContexts.push(ctx);
-                }
-                stats.suspendedContextsCount += 1;
-              }
-            } catch (_) {}
-          }
-        } else {
-          attachResumeOnInteraction();
-        }
-
-        try {
-          for (var f = 0; f < window.frames.length; f++) {
-            try {
-              var child = window.frames[f];
-              if (child && typeof child.__gvSetBackgroundMediaPaused === 'function') {
-                var childStats = child.__gvSetBackgroundMediaPaused(paused);
-                if (childStats && paused) {
-                  stats.mediaCount += childStats.mediaCount || 0;
-                  stats.pausedCount += childStats.pausedCount || 0;
-                  stats.suspendedContextsCount += childStats.suspendedContextsCount || 0;
-                }
-              }
-            } catch (_) {}
-          }
-        } catch (_) {}
-
-        return stats;
-      };
-
+    """# + "\n" + backgroundMediaControllerJS + "\n" + #"""
       if (navigator.permissions && typeof navigator.permissions.query === 'function') {
         try {
           var originalPermissionsQuery = navigator.permissions.query.bind(navigator.permissions);
@@ -1705,6 +2101,5 @@ public enum WebViewScripts {
           };
         } catch (_) {}
       }
-    })();
-    """#
+    """# + "\n" + backgroundMediaControllerJS + "\n})();"
 }

@@ -36,6 +36,18 @@ const GENERAL_AUTH_HOSTS = new Set([
   'oauth.zaloapp.com',
   'login.facebook.com',
   'm.facebook.com',
+  'mbasic.facebook.com',
+  'web.facebook.com',
+  'accountscenter.facebook.com',
+  'accounts.instagram.com',
+  'accountscenter.instagram.com',
+  'auth.meta.com',
+  'accounts.meta.com',
+  'login.meta.com',
+  'accountscenter.meta.com',
+  'www.fbsbx.com',
+  'fbsbx.com',
+  'connect.facebook.net',
   'passport.larksuite.com',
   'accounts.larksuite.com',
   'passport.feishu.cn',
@@ -57,9 +69,13 @@ function hostMatches(host: string, suffix: string): boolean {
   return host === suffix || host.endsWith(`.${suffix}`);
 }
 
+function pathHasSegmentPrefix(path: string, prefix: string): boolean {
+  return path === prefix || path.startsWith(`${prefix}/`);
+}
+
 export function isAuthEndpoint(url: URL): boolean {
   const host = url.hostname.toLowerCase();
-  if (GENERAL_AUTH_HOSTS.has(host)) {
+  if (GENERAL_AUTH_HOSTS.has(host) || hostMatches(host, 'fbsbx.com')) {
     return true;
   }
 
@@ -68,36 +84,79 @@ export function isAuthEndpoint(url: URL): boolean {
   // Google OAuth / reCAPTCHA / account verification paths
   if (host === 'www.google.com' || host === 'google.com') {
     if (
-      path === '/accounts' ||
-      path.startsWith('/accounts/') ||
-      path === '/signin' ||
-      path.startsWith('/signin/') ||
-      path === '/recaptcha' ||
-      path.startsWith('/recaptcha/') ||
-      path === '/o/oauth2' ||
-      path.startsWith('/o/oauth2/')
+      pathHasSegmentPrefix(path, '/accounts') ||
+      pathHasSegmentPrefix(path, '/signin') ||
+      pathHasSegmentPrefix(path, '/recaptcha') ||
+      pathHasSegmentPrefix(path, '/o/oauth2')
     ) {
       return true;
     }
   }
 
-  // Facebook OAuth & login dialogs used by Messenger / Pancake / Instagram
-  if (host === 'www.facebook.com' || host === 'facebook.com') {
-    if (path.startsWith('/login') || path.includes('/dialog/oauth')) {
+  // Facebook OAuth, OIDC, login, 2FA, checkpoint, consent, and FXCAL paths
+  if (host === 'www.facebook.com' || host === 'facebook.com' || host === 'l.facebook.com') {
+    if (
+      pathHasSegmentPrefix(path, '/login') ||
+      path === '/login.php' ||
+      pathHasSegmentPrefix(path, '/oidc') ||
+      pathHasSegmentPrefix(path, '/oauth') ||
+      pathHasSegmentPrefix(path, '/checkpoint') ||
+      pathHasSegmentPrefix(path, '/two_step_verification') ||
+      pathHasSegmentPrefix(path, '/two_factor') ||
+      pathHasSegmentPrefix(path, '/auth_platform') ||
+      pathHasSegmentPrefix(path, '/privacy/consent') ||
+      pathHasSegmentPrefix(path, '/fxcal') ||
+      path === '/confirmemail.php' ||
+      pathHasSegmentPrefix(path, '/recover') ||
+      path.includes('/dialog/oauth')
+    ) {
       return true;
     }
   }
 
-  // TikTok passport / login endpoints
-  if (host === 'www.tiktok.com' || host === 'tiktok.com') {
-    if (path.startsWith('/passport') || path.startsWith('/login') || path.startsWith('/auth')) {
+  // Instagram login, Facebook OIDC callback (signupviafb), FXCAL, challenge, checkpoint, and 2FA/SMS paths
+  if (hostMatches(host, 'instagram.com')) {
+    if (
+      pathHasSegmentPrefix(path, '/accounts/login') ||
+      pathHasSegmentPrefix(path, '/accounts/signupviafb') ||
+      pathHasSegmentPrefix(path, '/accounts/fbsignup') ||
+      pathHasSegmentPrefix(path, '/accounts/emailsignup') ||
+      pathHasSegmentPrefix(path, '/accounts/onetap') ||
+      pathHasSegmentPrefix(path, '/accounts/profile_selection') ||
+      pathHasSegmentPrefix(path, '/accounts/password') ||
+      pathHasSegmentPrefix(path, '/accounts/confirm_phone') ||
+      pathHasSegmentPrefix(path, '/accounts/confirm_email') ||
+      pathHasSegmentPrefix(path, '/accounts/send_two_factor_login_sms') ||
+      pathHasSegmentPrefix(path, '/auth_platform') ||
+      pathHasSegmentPrefix(path, '/fxcal') ||
+      pathHasSegmentPrefix(path, '/challenge') ||
+      pathHasSegmentPrefix(path, '/checkpoint') ||
+      pathHasSegmentPrefix(path, '/two_factor') ||
+      pathHasSegmentPrefix(path, '/two_step_verification') ||
+      pathHasSegmentPrefix(path, '/oidc') ||
+      pathHasSegmentPrefix(path, '/oauth')
+    ) {
+      return true;
+    }
+  }
+
+  // TikTok passport / OAuth endpoints
+  if (hostMatches(host, 'tiktok.com') || hostMatches(host, 'tiktokv.com')) {
+    if (
+      pathHasSegmentPrefix(path, '/passport') ||
+      pathHasSegmentPrefix(path, '/login') ||
+      pathHasSegmentPrefix(path, '/v2/auth') ||
+      pathHasSegmentPrefix(path, '/auth') ||
+      pathHasSegmentPrefix(path, '/account/login') ||
+      pathHasSegmentPrefix(path, '/account/oauth')
+    ) {
       return true;
     }
   }
 
   // Lark / Feishu passport endpoints
   if (host.endsWith('.larksuite.com') || host === 'larksuite.com') {
-    if (path.startsWith('/accounts') || path.includes('/passport')) {
+    if (pathHasSegmentPrefix(path, '/accounts') || path.includes('/passport')) {
       return true;
     }
   }

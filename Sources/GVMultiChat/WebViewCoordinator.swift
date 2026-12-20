@@ -34,6 +34,8 @@ enum WebKitUIHelper {
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         configuration.preferences.isElementFullscreenEnabled = true
+        configuration.preferences.isSiteSpecificQuirksModeEnabled = true
+        configuration.websiteDataStore.httpCookieStore.setCookiePolicy(.allow)
     }
 
     static func preferredPopupSize(from features: WKWindowFeatures) -> CGSize {
@@ -60,8 +62,11 @@ enum WebKitUIHelper {
         case .openPopup, .allowInApp:
             guard canOpenPopup else { return nil }
             applyDesktopSafariDefaults(to: configuration)
+            // Use a fresh WKUserContentController so OAuth/auth popups never receive the unread/notification
+            // bridge or expose `window.webkit.messageHandlers`, while keeping WebKit's passed `configuration`
+            // intact so `websiteDataStore`, `window.opener`, and OAuth `postMessage` continue to work.
+            configuration.userContentController = WKUserContentController()
             let popupSize = preferredPopupSize(from: windowFeatures)
-            // Must initialize with WebKit's passed `configuration` so `window.opener` and OAuth `postMessage` work.
             let popupWebView = WKWebView(
                 frame: NSRect(origin: .zero, size: popupSize),
                 configuration: configuration
@@ -203,6 +208,7 @@ final class PopupSession: Identifiable {
     var title: String
     var currentURL: URL?
     var lastAttemptedURL: URL?
+    var didVisitAuthFlow: Bool = false
     var isLoading: Bool = false
     var estimatedProgress: Double = 0
     var canGoBack: Bool = false
@@ -257,7 +263,11 @@ final class PopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationDelegate {
             }
         })
         observations.append(WebKitUIHelper.observeMainActor(webView, keyPath: \.url) { [weak self] view in
-            self?.session?.currentURL = view.url
+            guard let self, let session = self.session else { return }
+            session.currentURL = view.url
+            if let url = view.url, NavigationPolicyRouter.isAuthURL(url) {
+                session.didVisitAuthFlow = true
+            }
         })
         observations.append(WebKitUIHelper.observeMainActor(webView, keyPath: \.isLoading) { [weak self] view in
             self?.session?.isLoading = view.isLoading
@@ -302,6 +312,9 @@ final class PopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationDelegate {
         case .allowInApp, .openPopup:
             if isMainFrame, url.absoluteString.lowercased() != "about:blank" {
                 session?.lastAttemptedURL = url
+                if NavigationPolicyRouter.isAuthURL(url) {
+                    session?.didVisitAuthFlow = true
+                }
             }
             decisionHandler(.allow)
         case .openExternalBrowser:
@@ -368,7 +381,7 @@ final class PopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationDelegate {
         _ webView: WKWebView,
         runOpenPanelWith parameters: WKOpenPanelParameters,
         initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor ([URL]?) -> Void
+        completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void
     ) {
         WebKitUIHelper.runOpenPanel(
             parameters: parameters,
@@ -640,7 +653,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void
     ) {
         if !navigationResponse.canShowMIMEType {
-            decisionHandler(.download)
+            decisionHandler(navigationResponse.isForMainFrame ? .download : .cancel)
             return
         }
         decisionHandler(.allow)
@@ -759,7 +772,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         _ webView: WKWebView,
         runOpenPanelWith parameters: WKOpenPanelParameters,
         initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor ([URL]?) -> Void
+        completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void
     ) {
         WebKitUIHelper.runOpenPanel(
             parameters: parameters,

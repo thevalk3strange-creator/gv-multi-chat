@@ -148,4 +148,44 @@ describe('NavigationPolicyRouter', () => {
       'openExternalBrowser'
     );
   });
+
+  it('keeps Instagram direct login and Facebook OIDC / Meta Accounts Center flows in-app and in popups while opening marketing links externally', () => {
+    const accounts = [
+      makeAccount({ template: 'instagram', urlString: 'https://www.instagram.com' }),
+      makeAccount({ template: 'threads', urlString: 'https://www.threads.net' }),
+      makeAccount({ template: 'metaBusiness', urlString: 'https://business.facebook.com' }),
+      makeAccount({ template: 'custom', urlString: 'https://www.instagram.com' })
+    ];
+    const metaAuthUrls = [
+      'https://www.instagram.com/accounts/login/',
+      'https://www.instagram.com/accounts/login/two_factor?next=%2F',
+      'https://www.instagram.com/accounts/login/two_step_verification?flow=two_factor_login',
+      'https://www.instagram.com/accounts/send_two_factor_login_sms/',
+      'https://www.instagram.com/accounts/confirm_phone/',
+      'https://www.instagram.com/accounts/signupviafb/?code=abc&state=xyz',
+      'https://www.instagram.com/fxcal/disclosure/?next=%2F',
+      'https://www.instagram.com/challenge/123/',
+      'https://www.instagram.com/checkpoint/123/',
+      'https://www.instagram.com/auth_platform/codeentry/',
+      'https://www.facebook.com/oidc/?app_id=124024574287414&redirect_uri=https%3A%2F%2Fwww.instagram.com%2Faccounts%2Fsignupviafb%2F',
+      'https://www.facebook.com/login.php?next=https%3A%2F%2Fwww.facebook.com%2Foidc%2F',
+      'https://www.facebook.com/two_step_verification/authentication/',
+      'https://www.facebook.com/checkpoint/?next',
+      'https://auth.meta.com/login/',
+      'https://accountscenter.meta.com/profiles/',
+      'https://www.fbsbx.com/captcha/recaptcha/iframe/'
+    ];
+
+    for (const account of accounts) {
+      for (const url of metaAuthUrls) {
+        expect(routeNavigation(url, account, { isNewWindow: false })).toBe('allowInApp');
+        expect(routeNavigation(url, account, { isNewWindow: true })).toBe('openPopup');
+        expect(routeInPopup(url, account, true)).toBe('allowInApp');
+      }
+      expect(routeNavigation('https://about.meta.com/', account, { isNewWindow: true })).toBe(
+        'openExternalBrowser'
+      );
+      expect(routeInPopup('https://about.meta.com/', account, true)).toBe('openExternalBrowser');
+    }
+  });
 });

@@ -1084,6 +1084,153 @@ struct RealtimeDomNotificationTests {
         #expect(scrapeKind == "none")
     }
 
+    @Test("Bridge JS stays completely dormant on Instagram/Facebook login, OIDC, Meta Auth, and captcha contexts, and activates once authenticated")
+    func bridgeSkipsAuthAndLoginContexts() throws {
+        struct AuthCase {
+            let url: String
+            let host: String
+            let path: String
+            let cookie: String
+            let isPopup: Bool
+            let shouldSkip: Bool
+        }
+
+        let cases: [AuthCase] = [
+            // Logged-out Instagram root `/` (no ds_user_id) must keep native Notification & permissions.query intact
+            AuthCase(url: "https://www.instagram.com/", host: "www.instagram.com", path: "/", cookie: "csrftoken=abc; mid=xyz", isPopup: false, shouldSkip: true),
+            // Explicit Instagram login / 2FA / SMS / checkpoint / OIDC callback paths
+            AuthCase(url: "https://www.instagram.com/accounts/login/", host: "www.instagram.com", path: "/accounts/login/", cookie: "csrftoken=abc", isPopup: false, shouldSkip: true),
+            AuthCase(url: "https://www.instagram.com/accounts/login/two_factor", host: "www.instagram.com", path: "/accounts/login/two_factor", cookie: "ds_user_id=999", isPopup: false, shouldSkip: true),
+            AuthCase(url: "https://www.instagram.com/accounts/login/two_step_verification", host: "www.instagram.com", path: "/accounts/login/two_step_verification", cookie: "ds_user_id=999", isPopup: false, shouldSkip: true),
+            AuthCase(url: "https://www.instagram.com/accounts/send_two_factor_login_sms/", host: "www.instagram.com", path: "/accounts/send_two_factor_login_sms/", cookie: "ds_user_id=999", isPopup: false, shouldSkip: true),
+            AuthCase(url: "https://www.instagram.com/auth_platform/codeentry/", host: "www.instagram.com", path: "/auth_platform/codeentry/", cookie: "ds_user_id=999", isPopup: false, shouldSkip: true),
+            AuthCase(url: "https://www.instagram.com/accounts/signupviafb/?code=123", host: "www.instagram.com", path: "/accounts/signupviafb/", cookie: "ds_user_id=999", isPopup: false, shouldSkip: true),
+            AuthCase(url: "https://www.instagram.com/fxcal/disclosure/", host: "www.instagram.com", path: "/fxcal/disclosure/", cookie: "ds_user_id=999", isPopup: false, shouldSkip: true),
+            AuthCase(url: "https://www.instagram.com/challenge/123/", host: "www.instagram.com", path: "/challenge/123/", cookie: "ds_user_id=999", isPopup: false, shouldSkip: true),
+            AuthCase(url: "https://www.instagram.com/checkpoint/123/", host: "www.instagram.com", path: "/checkpoint/123/", cookie: "ds_user_id=999", isPopup: false, shouldSkip: true),
+            // Facebook OIDC & login pages during "Log in with Facebook"
+            AuthCase(url: "https://www.facebook.com/oidc/?app_id=124024574287414", host: "www.facebook.com", path: "/oidc/", cookie: "c_user=12345", isPopup: false, shouldSkip: true),
+            AuthCase(url: "https://www.facebook.com/login.php?next=https%3A%2F%2Fwww.facebook.com%2Foidc%2F", host: "www.facebook.com", path: "/login.php", cookie: "datr=abc", isPopup: false, shouldSkip: true),
+            AuthCase(url: "https://www.facebook.com/", host: "www.facebook.com", path: "/", cookie: "datr=abc", isPopup: false, shouldSkip: true),
+            AuthCase(url: "https://www.facebook.com/two_step_verification/authentication/", host: "www.facebook.com", path: "/two_step_verification/authentication/", cookie: "c_user=12345", isPopup: false, shouldSkip: true),
+            // Meta Accounts Center & captcha origins
+            AuthCase(url: "https://auth.meta.com/login/", host: "auth.meta.com", path: "/login/", cookie: "", isPopup: false, shouldSkip: true),
+            AuthCase(url: "https://accountscenter.meta.com/", host: "accountscenter.meta.com", path: "/", cookie: "", isPopup: false, shouldSkip: true),
+            AuthCase(url: "https://www.fbsbx.com/captcha/", host: "www.fbsbx.com", path: "/captcha/", cookie: "", isPopup: false, shouldSkip: true),
+            AuthCase(url: "https://www.google.com/recaptcha/enterprise/anchor", host: "www.google.com", path: "/recaptcha/enterprise/anchor", cookie: "", isPopup: false, shouldSkip: true),
+            // Popup window
+            AuthCase(url: "https://www.instagram.com/direct/inbox/", host: "www.instagram.com", path: "/direct/inbox/", cookie: "ds_user_id=999", isPopup: true, shouldSkip: true),
+            // Authenticated Instagram & Direct Inbox -> bridge MUST activate
+            AuthCase(url: "https://www.instagram.com/", host: "www.instagram.com", path: "/", cookie: "csrftoken=abc; ds_user_id=123456789", isPopup: false, shouldSkip: false),
+            AuthCase(url: "https://www.instagram.com/direct/inbox/", host: "www.instagram.com", path: "/direct/inbox/", cookie: "csrftoken=abc", isPopup: false, shouldSkip: false),
+            // Authenticated Facebook -> bridge MUST activate
+            AuthCase(url: "https://www.facebook.com/", host: "www.facebook.com", path: "/", cookie: "datr=abc; c_user=987654321", isPopup: false, shouldSkip: false)
+        ]
+
+        for testCase in cases {
+            let context = try #require(JSContext())
+            let bootstrap = """
+            var window = this;
+            window.top = window;
+            window.opener = \(testCase.isPopup ? "{}" : "null");
+            window.location = {
+              href: \(QuickReplyScriptBuilder.jsStringLiteral(testCase.url)),
+              protocol: 'https:',
+              hostname: \(QuickReplyScriptBuilder.jsStringLiteral(testCase.host)),
+              pathname: \(QuickReplyScriptBuilder.jsStringLiteral(testCase.path))
+            };
+            function OriginalNotification() {}
+            OriginalNotification.permission = 'default';
+            window.Notification = OriginalNotification;
+            var originalPermQuery = function() { return Promise.resolve({ state: 'prompt' }); };
+            var navigator = { permissions: { query: originalPermQuery } };
+            var document = {
+              title: 'Instagram',
+              readyState: 'loading',
+              cookie: \(QuickReplyScriptBuilder.jsStringLiteral(testCase.cookie)),
+              addEventListener: function() {},
+              querySelector: function() { return null; },
+              querySelectorAll: function() { return []; }
+            };
+            function setInterval() { return 1; }
+            function setTimeout() { return 1; }
+            window.webkit = { messageHandlers: { gvMultiChatBridge: { postMessage: function() {} } } };
+            """
+            context.evaluateScript(bootstrap)
+            #expect(context.exception == nil)
+
+            context.evaluateScript(WebViewScripts.bridgeScript(for: .instagram))
+            #expect(context.exception == nil)
+
+            let injected = context.evaluateScript("Boolean(window.__gvMultiChatInjected)")?.toBool()
+            let notifUntouched = context.evaluateScript("window.Notification === OriginalNotification")?.toBool()
+            let permUntouched = context.evaluateScript("navigator.permissions.query === originalPermQuery")?.toBool()
+            let notifPermission = context.evaluateScript("window.Notification.permission")?.toString()
+
+            if testCase.shouldSkip {
+                #expect(injected == false, "Expected bridge to skip on \(testCase.url)")
+                #expect(notifUntouched == true, "Expected native Notification untouched on \(testCase.url)")
+                #expect(permUntouched == true, "Expected native permissions.query untouched on \(testCase.url)")
+                #expect(notifPermission == "default", "Expected Notification.permission == 'default' on \(testCase.url)")
+            } else {
+                #expect(injected == true, "Expected bridge to activate on \(testCase.url)")
+                #expect(notifUntouched == false, "Expected Notification shim active on \(testCase.url)")
+                #expect(notifPermission == "granted", "Expected Notification.permission == 'granted' on \(testCase.url)")
+            }
+
+            // Also verify the isolated `.page` notification shim obeys the exact same auth gating
+            // and never touches window.webkit.messageHandlers.
+            let pageContext = try #require(JSContext())
+            let pageBootstrap = """
+            var window = this;
+            window.top = window;
+            window.opener = \(testCase.isPopup ? "{}" : "null");
+            window.location = {
+              href: \(QuickReplyScriptBuilder.jsStringLiteral(testCase.url)),
+              protocol: 'https:',
+              hostname: \(QuickReplyScriptBuilder.jsStringLiteral(testCase.host)),
+              pathname: \(QuickReplyScriptBuilder.jsStringLiteral(testCase.path))
+            };
+            function OriginalNotification() {}
+            OriginalNotification.permission = 'default';
+            window.Notification = OriginalNotification;
+            var originalPermQuery = function() { return Promise.resolve({ state: 'prompt' }); };
+            var navigator = { permissions: { query: originalPermQuery } };
+            var attrs = {};
+            var document = {
+              cookie: \(QuickReplyScriptBuilder.jsStringLiteral(testCase.cookie)),
+              documentElement: {
+                setAttribute: function(k, v) { attrs[k] = v; },
+                getAttribute: function(k) { return attrs[k] || null; },
+                removeAttribute: function(k) { delete attrs[k]; }
+              }
+            };
+            var relayedEvents = 0;
+            window.addEventListener = function() {};
+            window.dispatchEvent = function(ev) { if (ev && ev.type === '__gvmc_web_notification__') relayedEvents += 1; return true; };
+            function Event(type) { this.type = type; }
+            """
+            pageContext.evaluateScript(pageBootstrap)
+            #expect(pageContext.exception == nil)
+            pageContext.evaluateScript(WebViewScripts.pageNotificationShimScript(for: .instagram))
+            #expect(pageContext.exception == nil)
+
+            let pageInstalled = pageContext.evaluateScript("Boolean(window.__gvMultiChatPageShimInstalled)")?.toBool()
+            let pageNotifUntouched = pageContext.evaluateScript("window.Notification === OriginalNotification")?.toBool()
+            let pagePermUntouched = pageContext.evaluateScript("navigator.permissions.query === originalPermQuery")?.toBool()
+            if testCase.shouldSkip {
+                #expect(pageInstalled == false, "Expected page shim to skip on \(testCase.url)")
+                #expect(pageNotifUntouched == true, "Expected native Notification untouched in .page on \(testCase.url)")
+                #expect(pagePermUntouched == true, "Expected native permissions.query untouched in .page on \(testCase.url)")
+            } else {
+                #expect(pageInstalled == true, "Expected page shim to activate on \(testCase.url)")
+                #expect(pageNotifUntouched == false, "Expected page Notification shim active on \(testCase.url)")
+                pageContext.evaluateScript("new Notification('Phúc Vinh', { body: 'Alo' });")
+                #expect(pageContext.evaluateScript("relayedEvents")?.toInt32() == 1)
+            }
+        }
+    }
+
     private static let miniDomBootstrapJS = #"""
     var postedMessages = [];
     var intervalCallbacks = [];

@@ -19,8 +19,10 @@ struct SessionIsolationTests {
         #expect(idA != idB)
 
         let storeA = SessionIdentity.websiteDataStore(for: accountA)
+        let storeA2 = SessionIdentity.websiteDataStore(for: accountA)
         let storeB = SessionIdentity.websiteDataStore(for: accountB)
 
+        #expect(storeA === storeA2)
         #expect(storeA.isPersistent)
         #expect(storeB.isPersistent)
         #expect(storeA.identifier == accountA.id)

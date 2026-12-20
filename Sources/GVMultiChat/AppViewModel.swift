@@ -514,16 +514,66 @@ final class AppViewModel {
     }
 
     func dismissPopup(id: UUID? = nil) {
+        let dismissedPopups: [PopupSession]
         if let id {
             guard let index = popupStack.lastIndex(where: { $0.id == id }) else { return }
-            let popup = popupStack.remove(at: index)
-            teardownPopupSession(popup)
+            dismissedPopups = [popupStack.remove(at: index)]
         } else {
-            let popups = popupStack
+            dismissedPopups = Array(popupStack.reversed())
             popupStack.removeAll()
-            for popup in popups.reversed() {
-                teardownPopupSession(popup)
-            }
+        }
+
+        for popup in dismissedPopups {
+            teardownPopupSession(popup)
+        }
+
+        let visitedAuth = dismissedPopups.contains(where: \.didVisitAuthFlow)
+        if visitedAuth, let remainingTop = popupStack.last {
+            remainingTop.didVisitAuthFlow = true
+        }
+
+        // If the final OAuth/auth popup for an account just closed while the parent tab is still
+        // sitting on a login/auth page (e.g., COOP severed `window.opener`), sync the parent tab
+        // so the shared `WKWebsiteDataStore` session takes effect immediately.
+        if popupStack.isEmpty,
+           let lastDismissed = dismissedPopups.first {
+            let lastPopupURL = lastDismissed.currentURL ?? lastDismissed.lastAttemptedURL
+            syncParentAfterAuthPopupIfNeeded(
+                accountID: lastDismissed.accountID,
+                popupVisitedAuthFlow: visitedAuth,
+                popupLastURL: lastPopupURL
+            )
+        }
+    }
+
+    private func syncParentAfterAuthPopupIfNeeded(
+        accountID: UUID,
+        popupVisitedAuthFlow: Bool,
+        popupLastURL: URL?
+    ) {
+        guard let account = account(withID: accountID),
+              let webView = webViewPool.existingWebView(for: accountID) else {
+            return
+        }
+        let parentURL = webView.url ?? navigationStates[accountID]?.currentURL
+        guard NavigationPolicyRouter.shouldReloadParentAfterPopupDismiss(
+            parentURL: parentURL,
+            popupVisitedAuthFlow: popupVisitedAuthFlow,
+            popupLastURL: popupLastURL,
+            for: account
+        ) else {
+            return
+        }
+        // If parent was sitting on a third-party auth URL (e.g. facebook.com/oidc) while the popup
+        // already returned to the channel's origin, navigate parent directly to the channel URL.
+        if let parentURL,
+           NavigationPolicyRouter.isAuthURL(parentURL),
+           let accountURL = account.url,
+           let popupHost = popupLastURL?.host,
+           NavigationPolicyRouter.isTrustedChannelOrigin(host: popupHost, for: account) {
+            webView.load(URLRequest(url: accountURL))
+        } else {
+            webView.reload()
         }
     }
 
@@ -783,7 +833,7 @@ final class AppViewModel {
             validatedThreadURL: validatedThreadURL,
             allowNotificationClick: allowNotificationClick
         )
-        guard let raw = try? await webView.evaluateJavaScript(js) as? [String: Any] else {
+        guard let raw = try? await webView.evaluateJavaScript(js, in: nil, contentWorld: .defaultClient) as? [String: Any] else {
             return OpenConversationScriptResult(ok: false, strategy: "evalFailed", needsConfirm: false)
         }
         let ok = (raw["ok"] as? Bool) ?? (raw["ok"] as? NSNumber)?.boolValue ?? false
@@ -797,7 +847,7 @@ final class AppViewModel {
         template: ChannelTemplate
     ) async -> LatestUnreadScrapeOutcome {
         let js = QuickReplyScriptBuilder.scrapeLatestUnreadJS(for: template)
-        guard let dict = try? await webView.evaluateJavaScript(js) as? [String: Any],
+        guard let dict = try? await webView.evaluateJavaScript(js, in: nil, contentWorld: .defaultClient) as? [String: Any],
               let kind = dict["kind"] as? String else {
             return .none
         }
@@ -838,7 +888,7 @@ final class AppViewModel {
             title: title,
             tag: tag
         )
-        guard let dict = try? await webView.evaluateJavaScript(js) as? [String: Any] else {
+        guard let dict = try? await webView.evaluateJavaScript(js, in: nil, contentWorld: .defaultClient) as? [String: Any] else {
             return nil
         }
         let sender = (dict["sender"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -863,7 +913,7 @@ final class AppViewModel {
         account: ChatAccount
     ) async -> ConversationMatchResult {
         let js = QuickReplyScriptBuilder.inspectActiveConversationJS(for: account.template)
-        guard let raw = try? await webView.evaluateJavaScript(js) as? [String: Any],
+        guard let raw = try? await webView.evaluateJavaScript(js, in: nil, contentWorld: .defaultClient) as? [String: Any],
               let snapshot = ActiveConversationSnapshot(dictionary: raw) else {
             return .uncertain(reason: .missingConversationHeader)
         }
