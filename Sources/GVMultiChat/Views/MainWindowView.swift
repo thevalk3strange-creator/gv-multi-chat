@@ -63,6 +63,84 @@ struct MainWindowView: View {
                 }
 
                 Button {
+                    Task {
+                        _ = await viewModel.sleepAllIdleTabs()
+                    }
+                } label: {
+                    Image(systemName: "zzz")
+                        .foregroundStyle(viewModel.sleepingTabCount > 0 ? Color.accentColor : Color.secondary)
+                }
+                .disabled(viewModel.accounts.isEmpty)
+                .help("Sleep All Idle Tabs (Cmd+Shift+Z) · Awake: \(viewModel.activeLoadedTabCount), Sleeping: \(viewModel.sleepingTabCount)")
+                .accessibilityLabel("Sleep All Idle Tabs")
+
+                Menu {
+                    Text("Awake: \(viewModel.activeLoadedTabCount) · Sleeping: \(viewModel.sleepingTabCount)")
+
+                    Divider()
+
+                    Button {
+                        Task {
+                            _ = await viewModel.sleepAllIdleTabs()
+                        }
+                    } label: {
+                        Label("Sleep All Idle Tabs", systemImage: "moon.zzz.fill")
+                    }
+                    .disabled(viewModel.accounts.isEmpty)
+
+                    if let account = viewModel.selectedAccount {
+                        if viewModel.isSleeping(accountID: account.id) {
+                            Button {
+                                viewModel.wakeAccount(id: account.id, select: true)
+                            } label: {
+                                Label("Wake \(account.name)", systemImage: "bolt.fill")
+                            }
+                        } else {
+                            Button {
+                                viewModel.sleepAccount(id: account.id, manual: true)
+                            } label: {
+                                Label("Sleep \(account.name) (Free RAM)", systemImage: "moon.zzz")
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    Toggle(
+                        "Idle Auto-Sleep",
+                        isOn: Binding(
+                            get: { viewModel.idleAutoSleepEnabled },
+                            set: { viewModel.setIdleAutoSleepEnabled($0) }
+                        )
+                    )
+
+                    Menu("Sleep After (\(viewModel.idleSleepTimeout.shortLabel))") {
+                        ForEach(IdleSleepTimeout.allCases) { option in
+                            Button {
+                                viewModel.setIdleSleepTimeout(option)
+                            } label: {
+                                if viewModel.idleSleepTimeout == option {
+                                    Label(option.displayLabel, systemImage: "checkmark")
+                                } else {
+                                    Text(option.displayLabel)
+                                }
+                            }
+                        }
+                    }
+                    .disabled(!viewModel.idleAutoSleepEnabled)
+                } label: {
+                    Image(systemName: viewModel.idleAutoSleepEnabled ? "moon.zzz.fill" : "moon.zzz")
+                        .foregroundStyle(viewModel.idleAutoSleepEnabled ? Color.accentColor : Color.secondary)
+                }
+                .menuIndicator(.hidden)
+                .help(
+                    viewModel.idleAutoSleepEnabled
+                        ? "RAM Saver · Idle Auto-Sleep: ON (\(viewModel.idleSleepTimeout.shortLabel)) — \(viewModel.sleepingTabCount) sleeping"
+                        : "RAM Saver · Idle Auto-Sleep: OFF — Click to sleep idle tabs or configure"
+                )
+                .accessibilityLabel("Tab Sleep and RAM Saver")
+
+                Button {
                     viewModel.toggleAutoPauseInactiveMedia()
                 } label: {
                     Image(systemName: viewModel.autoPauseInactiveMedia ? "pause.circle.fill" : "play.circle")
@@ -130,7 +208,7 @@ struct MainWindowView: View {
             }
         }
         .sheet(isPresented: $viewModel.isAddingAccount) {
-            AccountEditorSheet(mode: .add) { name, template, urlString, colorHex, isMuted, allowBackgroundAudio, adBlockEnabled in
+            AccountEditorSheet(mode: .add) { name, template, urlString, colorHex, isMuted, allowBackgroundAudio, adBlockEnabled, keepAliveInBackground in
                 viewModel.addAccount(
                     name: name,
                     template: template,
@@ -138,12 +216,13 @@ struct MainWindowView: View {
                     colorHex: colorHex,
                     isMuted: isMuted,
                     allowBackgroundAudio: allowBackgroundAudio,
-                    adBlockEnabled: adBlockEnabled
+                    adBlockEnabled: adBlockEnabled,
+                    keepAliveInBackground: keepAliveInBackground
                 )
             }
         }
         .sheet(item: $viewModel.editingAccount) { account in
-            AccountEditorSheet(mode: .edit(account)) { name, template, urlString, colorHex, isMuted, allowBackgroundAudio, adBlockEnabled in
+            AccountEditorSheet(mode: .edit(account)) { name, template, urlString, colorHex, isMuted, allowBackgroundAudio, adBlockEnabled, keepAliveInBackground in
                 viewModel.updateAccount(
                     id: account.id,
                     name: name,
@@ -152,7 +231,8 @@ struct MainWindowView: View {
                     colorHex: colorHex,
                     isMuted: isMuted,
                     allowBackgroundAudio: allowBackgroundAudio,
-                    adBlockEnabled: adBlockEnabled
+                    adBlockEnabled: adBlockEnabled,
+                    keepAliveInBackground: keepAliveInBackground
                 )
             }
         }
@@ -205,8 +285,15 @@ struct MainWindowView: View {
                     WebViewContainerView(account: account, viewModel: viewModel)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .overlay {
-                            if let errorMessage = viewModel.selectedNavigationState.lastError,
-                               !viewModel.selectedNavigationState.isLoading {
+                            if viewModel.isSelectedAccountManuallySlept {
+                                SleepingTabPlaceholderView(
+                                    account: account,
+                                    lastURL: viewModel.lastKnownURLs[account.id]
+                                ) {
+                                    viewModel.wakeAccount(id: account.id, select: true)
+                                }
+                            } else if let errorMessage = viewModel.selectedNavigationState.lastError,
+                                      !viewModel.selectedNavigationState.isLoading {
                                 ContentUnavailableView {
                                     Label("Unable to Load \(account.name)", systemImage: "wifi.exclamationmark")
                                 } description: {

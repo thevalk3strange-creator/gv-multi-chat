@@ -24,6 +24,7 @@ interface EditorState {
   isMuted: boolean;
   allowBackgroundAudio: boolean;
   adBlockEnabled: boolean;
+  keepAliveInBackground: boolean;
   didCustomizeBackgroundAudio: boolean;
   didCustomizeAdBlock: boolean;
   searchQuery: string;
@@ -146,14 +147,17 @@ function renderSidebar(): void {
   const listEl = el<HTMLElement>('account-list');
   listEl.innerHTML = '';
 
+  const loadedSet = new Set(currentSnapshot.loadedAccountIds ?? []);
+
   currentSnapshot.accounts.forEach((account, index) => {
     const template = getTemplate(account.template);
     const unread = currentSnapshot.unreadCounts[account.id] ?? 0;
     const isSelected = currentSnapshot.selectedAccountId === account.id;
+    const isSleeping = !loadedSet.has(account.id);
 
     const row = document.createElement('button');
     row.type = 'button';
-    row.className = `account-row${isSelected ? ' selected' : ''}`;
+    row.className = `account-row${isSelected ? ' selected' : ''}${isSleeping ? ' sleeping' : ''}`;
     row.draggable = true;
     row.setAttribute('role', 'option');
     row.setAttribute('aria-selected', isSelected ? 'true' : 'false');
@@ -161,7 +165,8 @@ function renderSidebar(): void {
     const unreadTooltip = unread > 0 ? ` • ${unread} unread` : '';
     const bgAudioTooltip = account.allowBackgroundAudio ? ' • [Background Audio]' : '';
     const adBlockTooltip = isYouTubeAdBlockTemplate(account.template) && account.adBlockEnabled ? ' • [Ad-Free]' : '';
-    row.title = `${account.name} — ${template.displayName}${shortcutText}${unreadTooltip}${bgAudioTooltip}${adBlockTooltip}`;
+    const sleepTooltip = isSleeping ? ' • [Sleeping]' : '';
+    row.title = `${account.name} — ${template.displayName}${shortcutText}${unreadTooltip}${bgAudioTooltip}${adBlockTooltip}${sleepTooltip}`;
 
     const logo = buildLogoNode(template, account.urlString, account.colorHex);
     row.appendChild(logo);
@@ -173,6 +178,14 @@ function renderSidebar(): void {
       row.appendChild(compactBadge);
     }
 
+    if (isSleeping) {
+      const compactSleep = document.createElement('span');
+      compactSleep.className = 'compact-sleep-badge';
+      compactSleep.textContent = 'zZ';
+      compactSleep.title = 'Sleeping to save RAM';
+      row.appendChild(compactSleep);
+    }
+
     const meta = document.createElement('div');
     meta.className = 'account-meta';
 
@@ -182,6 +195,14 @@ function renderSidebar(): void {
     nameSpan.className = 'account-name';
     nameSpan.textContent = account.name;
     nameLine.appendChild(nameSpan);
+
+    if (isSleeping) {
+      const sleepGlyph = document.createElement('span');
+      sleepGlyph.className = 'sleep-glyph';
+      sleepGlyph.textContent = 'zZ';
+      sleepGlyph.title = 'Tab is sleeping to save RAM — click to wake';
+      nameLine.appendChild(sleepGlyph);
+    }
 
     if (account.isMuted) {
       const muted = document.createElement('span');
@@ -285,6 +306,9 @@ function renderToolbarAndOverlays(): void {
   const forwardBtn = el<HTMLButtonElement>('btn-forward');
   const reloadBtn = el<HTMLButtonElement>('btn-reload');
   const adBlockBtn = el<HTMLButtonElement>('btn-adblock');
+  const sleepIdleBtn = el<HTMLButtonElement>('btn-sleep-idle');
+  const autoSleepBtn = el<HTMLButtonElement>('btn-auto-sleep');
+  const autoSleepLabel = el<HTMLElement>('auto-sleep-label');
   const autoPauseBtn = el<HTMLButtonElement>('btn-auto-pause');
   const muteBtn = el<HTMLButtonElement>('btn-mute');
   const editBtn = el<HTMLButtonElement>('btn-edit');
@@ -300,6 +324,20 @@ function renderToolbarAndOverlays(): void {
   } else {
     adBlockBtn.classList.add('hidden');
   }
+
+  const loadedCount = snapshot.loadedAccountIds?.length ?? 0;
+  const sleepingCount = Math.max(0, snapshot.accounts.length - loadedCount);
+  sleepIdleBtn.disabled = snapshot.accounts.length === 0;
+  sleepIdleBtn.title = `Sleep All Idle Tabs (Ctrl+Shift+Z) · Awake: ${loadedCount}, Sleeping: ${sleepingCount}`;
+
+  autoSleepBtn.classList.toggle('active', snapshot.idleAutoSleepEnabled);
+  autoSleepBtn.setAttribute('aria-pressed', snapshot.idleAutoSleepEnabled ? 'true' : 'false');
+  autoSleepLabel.textContent = snapshot.idleAutoSleepEnabled
+    ? `${snapshot.idleSleepTimeoutMinutes}m`
+    : 'Off';
+  autoSleepBtn.title = snapshot.idleAutoSleepEnabled
+    ? `Idle Auto-Sleep: ON (${snapshot.idleSleepTimeoutMinutes}m) — Click to disable (change timeout in Channels menu)`
+    : 'Idle Auto-Sleep: OFF — Click to enable automatic tab sleep';
 
   autoPauseBtn.classList.toggle('active', snapshot.autoPauseInactiveMedia);
   autoPauseBtn.setAttribute('aria-pressed', snapshot.autoPauseInactiveMedia ? 'true' : 'false');
@@ -345,18 +383,41 @@ function renderToolbarAndOverlays(): void {
 
   const emptyState = el<HTMLElement>('empty-state');
   const errorState = el<HTMLElement>('error-state');
+  const sleepingState = el<HTMLElement>('sleeping-state');
+
+  const isSelectedManuallySlept = Boolean(
+    selected &&
+      (snapshot.manuallySleptAccountIds ?? []).includes(selected.id) &&
+      !(snapshot.loadedAccountIds ?? []).includes(selected.id)
+  );
 
   if (!selected) {
     emptyState.classList.remove('hidden');
     errorState.classList.add('hidden');
+    sleepingState.classList.add('hidden');
+  } else if (isSelectedManuallySlept) {
+    emptyState.classList.add('hidden');
+    errorState.classList.add('hidden');
+    sleepingState.classList.remove('hidden');
+    el<HTMLElement>('sleeping-title').textContent = `${selected.name} is Sleeping`;
+    const restoreUrl = snapshot.lastKnownUrls?.[selected.id] || selected.urlString;
+    let restoreHost = '';
+    try {
+      restoreHost = new URL(restoreUrl).hostname;
+    } catch {
+      restoreHost = '';
+    }
+    el<HTMLElement>('sleeping-host').textContent = restoreHost;
   } else if (navState?.lastError && !navState.isLoading) {
     emptyState.classList.add('hidden');
     errorState.classList.remove('hidden');
+    sleepingState.classList.add('hidden');
     el<HTMLElement>('error-title').textContent = `Unable to Load ${selected.name}`;
     el<HTMLElement>('error-description').textContent = navState.lastError;
   } else {
     emptyState.classList.add('hidden');
     errorState.classList.add('hidden');
+    sleepingState.classList.add('hidden');
   }
 
   renderQuickReplyBar();
@@ -543,6 +604,13 @@ function selectTemplateInEditor(nextTemplate: ChannelTemplate): void {
     el<HTMLInputElement>('account-adblock').checked = editorState.adBlockEnabled;
   }
 
+  const prevDefaultKeepAlive = prevTemplate.category === 'messagingAndWork';
+  const nextDefaultKeepAlive = nextTemplate.category === 'messagingAndWork';
+  if (editorState.keepAliveInBackground === prevDefaultKeepAlive) {
+    editorState.keepAliveInBackground = !editorState.isMuted && nextDefaultKeepAlive;
+    el<HTMLInputElement>('account-keep-alive').checked = editorState.keepAliveInBackground;
+  }
+
   el<HTMLElement>('editor-error').classList.add('hidden');
   renderEditorModal();
 }
@@ -564,6 +632,7 @@ function openAddModal(): void {
     isMuted: false,
     allowBackgroundAudio: isMusicDefaultBgTemplate(initial.id),
     adBlockEnabled: isYouTubeAdBlockTemplate(initial.id),
+    keepAliveInBackground: initial.category === 'messagingAndWork',
     didCustomizeBackgroundAudio: false,
     didCustomizeAdBlock: false,
     searchQuery: ''
@@ -585,6 +654,7 @@ function openEditModal(account: ChatAccount): void {
     isMuted: account.isMuted,
     allowBackgroundAudio: Boolean(account.allowBackgroundAudio),
     adBlockEnabled: Boolean(account.adBlockEnabled),
+    keepAliveInBackground: Boolean(account.keepAliveInBackground),
     didCustomizeBackgroundAudio: false,
     didCustomizeAdBlock: false,
     searchQuery: ''
@@ -603,6 +673,7 @@ function populateEditorInputs(): void {
   el<HTMLInputElement>('account-muted').checked = editorState.isMuted;
   el<HTMLInputElement>('account-allow-bg-audio').checked = editorState.allowBackgroundAudio;
   el<HTMLInputElement>('account-adblock').checked = editorState.adBlockEnabled;
+  el<HTMLInputElement>('account-keep-alive').checked = editorState.keepAliveInBackground;
   el<HTMLElement>('editor-error').classList.add('hidden');
 }
 
@@ -679,6 +750,19 @@ function wireEvents(): void {
       void window.gvmc.toggleYouTubeAdBlock(snapshot.selectedAccountId);
     }
   });
+  el<HTMLButtonElement>('sleeping-wake-btn').addEventListener('click', () => {
+    if (snapshot?.selectedAccountId) {
+      void window.gvmc.wakeAccount(snapshot.selectedAccountId);
+    }
+  });
+  el<HTMLButtonElement>('btn-sleep-idle').addEventListener('click', () => {
+    void window.gvmc.sleepAllIdleTabs();
+  });
+  el<HTMLButtonElement>('btn-auto-sleep').addEventListener('click', () => {
+    if (snapshot) {
+      void window.gvmc.setIdleAutoSleepEnabled(!snapshot.idleAutoSleepEnabled);
+    }
+  });
   el<HTMLButtonElement>('btn-auto-pause').addEventListener('click', () => {
     void window.gvmc.toggleAutoPauseInactiveMedia();
   });
@@ -739,6 +823,11 @@ function wireEvents(): void {
     editorState.didCustomizeAdBlock = true;
   });
 
+  el<HTMLInputElement>('account-keep-alive').addEventListener('change', (e) => {
+    if (!editorState) return;
+    editorState.keepAliveInBackground = (e.target as HTMLInputElement).checked;
+  });
+
   el<HTMLButtonElement>('editor-cancel-btn').addEventListener('click', closeEditorModal);
   el<HTMLElement>('editor-backdrop').addEventListener('click', (e) => {
     if (e.target === e.currentTarget) {
@@ -760,7 +849,8 @@ function wireEvents(): void {
           colorHex: editorState.colorHex,
           isMuted: editorState.isMuted,
           allowBackgroundAudio: editorState.allowBackgroundAudio,
-          adBlockEnabled: isYouTubeAdBlockTemplate(editorState.templateId) ? editorState.adBlockEnabled : false
+          adBlockEnabled: isYouTubeAdBlockTemplate(editorState.templateId) ? editorState.adBlockEnabled : false,
+          keepAliveInBackground: editorState.keepAliveInBackground
         });
       } else if (editorState.editingAccountId) {
         await window.gvmc.updateAccount({
@@ -771,7 +861,8 @@ function wireEvents(): void {
           colorHex: editorState.colorHex,
           isMuted: editorState.isMuted,
           allowBackgroundAudio: editorState.allowBackgroundAudio,
-          adBlockEnabled: isYouTubeAdBlockTemplate(editorState.templateId) ? editorState.adBlockEnabled : false
+          adBlockEnabled: isYouTubeAdBlockTemplate(editorState.templateId) ? editorState.adBlockEnabled : false,
+          keepAliveInBackground: editorState.keepAliveInBackground
         });
       }
       closeEditorModal();

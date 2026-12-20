@@ -1,4 +1,5 @@
 import AppKit
+import GVMultiChatCore
 import SwiftUI
 
 @MainActor
@@ -67,6 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ProcessInfo.processInfo.endActivity(appNapActivity)
             self.appNapActivity = nil
         }
+        viewModel?.stopBackgroundTasks()
         viewModel?.webViewPool.teardownAll()
     }
 }
@@ -175,6 +177,63 @@ struct GVMultiChatApp: App {
                     }
                 }
 
+                Divider()
+
+                Button("Sleep All Idle Tabs") {
+                    Task {
+                        _ = await viewModel.sleepAllIdleTabs()
+                    }
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(viewModel.accounts.isEmpty)
+
+                if let selectedID = viewModel.selectedAccountID {
+                    if viewModel.isSleeping(accountID: selectedID) {
+                        Button("Wake Active Tab") {
+                            viewModel.wakeAccount(id: selectedID, select: true)
+                        }
+                    } else {
+                        Button("Sleep Active Tab (Free RAM)") {
+                            viewModel.sleepAccount(id: selectedID, manual: true)
+                        }
+                    }
+                }
+
+                Toggle(
+                    "Idle Auto-Sleep",
+                    isOn: Binding(
+                        get: { viewModel.idleAutoSleepEnabled },
+                        set: { viewModel.setIdleAutoSleepEnabled($0) }
+                    )
+                )
+
+                Menu("Idle Sleep Timeout (\(viewModel.idleSleepTimeout.shortLabel))") {
+                    ForEach(IdleSleepTimeout.allCases) { option in
+                        Button {
+                            viewModel.setIdleSleepTimeout(option)
+                        } label: {
+                            if viewModel.idleSleepTimeout == option {
+                                Label(option.displayLabel, systemImage: "checkmark")
+                            } else {
+                                Text(option.displayLabel)
+                            }
+                        }
+                    }
+                }
+                .disabled(!viewModel.idleAutoSleepEnabled)
+
+                Button(
+                    viewModel.selectedAccount?.keepAliveInBackground == true
+                        ? "Allow Idle Auto-Sleep for Active Channel"
+                        : "Keep Active Channel Alive (Prevent Auto-Sleep)"
+                ) {
+                    if let id = viewModel.selectedAccountID {
+                        viewModel.toggleKeepAliveInBackground(accountID: id)
+                    }
+                }
+                .disabled(viewModel.selectedAccount == nil)
+
+                Divider()
                 Button("Send Test Notification") {
                     viewModel.sendTestNotification()
                 }

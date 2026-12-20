@@ -23,12 +23,19 @@ import {
   normalizeHexColor,
   supportsYouTubeAdBlock
 } from '../shared/channels';
+import {
+  DEFAULT_IDLE_SLEEP_TIMEOUT_MINUTES,
+  defaultKeepAliveForTemplate,
+  isEffectiveKeepAlive,
+  sanitizeIdleSleepTimeoutMinutes
+} from '../shared/idleSleepPolicy';
 import { isSafeExternalUrl } from '../shared/navigationPolicy';
 import type {
   AccountInputPayload,
   AccountUpdatePayload,
   AppConfig,
   ChatAccount,
+  IdleSleepTimeoutMinutes,
   PendingQuickReply,
   RendererSnapshot
 } from '../shared/types';
@@ -65,9 +72,13 @@ let accounts: ChatAccount[] = [];
 let appConfig: AppConfig = {
   sidebarCompact: false,
   selectedAccountId: null,
-  autoPauseInactiveMedia: true
+  autoPauseInactiveMedia: true,
+  idleAutoSleepEnabled: true,
+  idleSleepTimeoutMinutes: DEFAULT_IDLE_SLEEP_TIMEOUT_MINUTES
 };
 let iconUrlMap: Record<string, string> = {};
+let idleSweepTimer: ReturnType<typeof setInterval> | null = null;
+let isIdleSweepRunning = false;
 
 function resolveAssetsDir(): string {
   const packagedAssets = path.join(process.resourcesPath, 'assets');
@@ -126,6 +137,11 @@ function buildSnapshot(): RendererSnapshot {
     selectedAccountId: appConfig.selectedAccountId,
     sidebarCompact: appConfig.sidebarCompact,
     autoPauseInactiveMedia: appConfig.autoPauseInactiveMedia,
+    idleAutoSleepEnabled: appConfig.idleAutoSleepEnabled,
+    idleSleepTimeoutMinutes: appConfig.idleSleepTimeoutMinutes,
+    loadedAccountIds: channelManager.getLoadedAccountIds(),
+    manuallySleptAccountIds: channelManager.getManuallySleptAccountIds(),
+    lastKnownUrls: channelManager.getLastKnownUrls(),
     unreadCounts: channelManager.getUnreadCounts(),
     totalUnread: computeTotalUnread(),
     navigationStates: channelManager.getNavigationStates(),
@@ -136,6 +152,16 @@ function buildSnapshot(): RendererSnapshot {
     platform: process.platform,
     pendingQuickReply: notificationBridge.getActivePendingQuickReply()
   };
+}
+
+function refreshApplicationMenu(): void {
+  Menu.setApplicationMenu(
+    buildApplicationMenu(handleShortcutCommand, {
+      autoPauseInactiveMedia: appConfig.autoPauseInactiveMedia,
+      idleAutoSleepEnabled: appConfig.idleAutoSleepEnabled,
+      idleSleepTimeoutMinutes: appConfig.idleSleepTimeoutMinutes
+    })
+  );
 }
 
 function updateChannelLayout(): void {
@@ -239,6 +265,18 @@ function handleShortcutCommand(action: ShortcutAction): void {
       toggleAutoPauseInactiveMedia();
       break;
     }
+    case 'sleepAllIdleTabs': {
+      void sleepAllIdleTabsAction();
+      break;
+    }
+    case 'toggleIdleAutoSleep': {
+      setIdleAutoSleepEnabled(!appConfig.idleAutoSleepEnabled);
+      break;
+    }
+    case 'setIdleSleepTimeoutMinutes': {
+      setIdleSleepTimeoutMinutes(action.minutes);
+      break;
+    }
   }
 }
 
@@ -246,11 +284,7 @@ function toggleAutoPauseInactiveMedia(): boolean {
   appConfig.autoPauseInactiveMedia = !appConfig.autoPauseInactiveMedia;
   accountStore.saveConfig(appConfig);
   channelManager.setAutoPauseInactiveMedia(appConfig.autoPauseInactiveMedia);
-  Menu.setApplicationMenu(
-    buildApplicationMenu(handleShortcutCommand, {
-      autoPauseInactiveMedia: appConfig.autoPauseInactiveMedia
-    })
-  );
+  refreshApplicationMenu();
   broadcastState();
   sendStatusBanner(
     appConfig.autoPauseInactiveMedia
@@ -259,6 +293,126 @@ function toggleAutoPauseInactiveMedia(): boolean {
     false
   );
   return appConfig.autoPauseInactiveMedia;
+}
+
+function setIdleAutoSleepEnabled(enabled: boolean): boolean {
+  appConfig.idleAutoSleepEnabled = Boolean(enabled);
+  accountStore.saveConfig(appConfig);
+  if (appConfig.idleAutoSleepEnabled) {
+    for (const id of channelManager.getLoadedAccountIds()) {
+      channelManager.markAccountBecameSleepEligible(id);
+    }
+  }
+  refreshApplicationMenu();
+  broadcastState();
+  sendStatusBanner(
+    appConfig.idleAutoSleepEnabled
+      ? `Idle Auto-Sleep enabled (${appConfig.idleSleepTimeoutMinutes} minutes).`
+      : 'Idle Auto-Sleep disabled.',
+    false
+  );
+  return appConfig.idleAutoSleepEnabled;
+}
+
+function setIdleSleepTimeoutMinutes(minutes: IdleSleepTimeoutMinutes): IdleSleepTimeoutMinutes {
+  const sanitized = sanitizeIdleSleepTimeoutMinutes(minutes);
+  appConfig.idleSleepTimeoutMinutes = sanitized;
+  accountStore.saveConfig(appConfig);
+  refreshApplicationMenu();
+  broadcastState();
+  sendStatusBanner(`Idle Auto-Sleep timeout set to ${sanitized} minutes.`, false);
+  return sanitized;
+}
+
+function sleepAccountById(accountId: string): void {
+  const target = accounts.find((acc) => acc.id === accountId);
+  if (!target) {
+    return;
+  }
+  channelManager.sleepAccount(accountId, true);
+  broadcastState();
+  sendStatusBanner(`Slept ${target.name} to free RAM.`, false);
+}
+
+function wakeAccountById(accountId: string, select = true): void {
+  const target = accounts.find((acc) => acc.id === accountId);
+  if (!target) {
+    return;
+  }
+  if (select) {
+    appConfig.selectedAccountId = target.id;
+    accountStore.saveConfig(appConfig);
+  }
+  channelManager.wakeAccount(target, select);
+  broadcastState();
+}
+
+async function sleepAllIdleTabsAction(): Promise<number> {
+  const sleptCount = await channelManager.sleepAllIdleTabs(accounts);
+  broadcastState();
+  if (sleptCount > 0) {
+    const suffix = sleptCount === 1 ? 'tab' : 'tabs';
+    sendStatusBanner(`Slept ${sleptCount} idle ${suffix} to free RAM.`, false);
+  } else {
+    sendStatusBanner('No sleep-eligible idle tabs right now.', false);
+  }
+  return sleptCount;
+}
+
+function toggleKeepAliveInBackgroundById(accountId: string): void {
+  const target = accounts.find((acc) => acc.id === accountId);
+  if (!target) {
+    return;
+  }
+  target.keepAliveInBackground = !target.keepAliveInBackground;
+  accountStore.saveAccounts(accounts);
+  if (isEffectiveKeepAlive(target)) {
+    if (!channelManager.isAccountLoaded(accountId)) {
+      channelManager.wakeAccount(target, false);
+    }
+    sendStatusBanner(`Keep Alive enabled for ${target.name}.`, false);
+  } else {
+    channelManager.markAccountBecameSleepEligible(accountId);
+    sendStatusBanner(
+      target.isMuted
+        ? `${target.name} is muted and will auto-sleep when idle.`
+        : `Idle auto-sleep enabled for ${target.name}.`,
+      false
+    );
+  }
+  broadcastState();
+}
+
+function startIdleSleepSweepTimer(): void {
+  if (idleSweepTimer) {
+    clearInterval(idleSweepTimer);
+  }
+  idleSweepTimer = setInterval(() => {
+    if (isIdleSweepRunning || !appConfig.idleAutoSleepEnabled) {
+      return;
+    }
+    isIdleSweepRunning = true;
+    void channelManager
+      .runIdleSleepSweep(accounts, {
+        idleAutoSleepEnabled: appConfig.idleAutoSleepEnabled,
+        timeoutMs: appConfig.idleSleepTimeoutMinutes * 60_000
+      })
+      .then((sleptCount) => {
+        if (sleptCount > 0) {
+          broadcastState();
+        }
+      })
+      .finally(() => {
+        isIdleSweepRunning = false;
+      });
+  }, 30_000);
+}
+
+function stopIdleSleepSweepTimer(): void {
+  if (idleSweepTimer) {
+    clearInterval(idleSweepTimer);
+    idleSweepTimer = null;
+  }
 }
 
 function toggleAllowBackgroundAudioById(accountId: string): void {
@@ -302,6 +456,16 @@ function toggleMuteById(accountId: string): void {
   }
   target.isMuted = !target.isMuted;
   accountStore.saveAccounts(accounts);
+  channelManager.syncDomObserverStateForAccount(accountId);
+  if (target.isMuted) {
+    channelManager.markAccountBecameSleepEligible(accountId);
+  } else if (
+    isEffectiveKeepAlive(target) &&
+    !channelManager.isAccountLoaded(accountId) &&
+    !channelManager.getManuallySleptAccountIds().includes(accountId)
+  ) {
+    channelManager.wakeAccount(target, false);
+  }
   broadcastState();
 }
 
@@ -394,6 +558,10 @@ function validateAccountInput(raw: unknown): AccountInputPayload {
       ? obj.adBlockEnabled
       : true
     : false;
+  const keepAliveInBackground =
+    typeof obj.keepAliveInBackground === 'boolean'
+      ? obj.keepAliveInBackground
+      : !isMuted && defaultKeepAliveForTemplate(template.id);
 
   return {
     name,
@@ -402,7 +570,8 @@ function validateAccountInput(raw: unknown): AccountInputPayload {
     colorHex,
     isMuted,
     allowBackgroundAudio,
-    adBlockEnabled
+    adBlockEnabled,
+    keepAliveInBackground
   };
 }
 
@@ -415,7 +584,17 @@ function showAccountContextMenu(accountId: string): void {
     return;
   }
   const account = accounts[index];
+  const isLoaded = channelManager.isAccountLoaded(account.id);
   const menu = Menu.buildFromTemplate([
+    isLoaded
+      ? {
+          label: 'Sleep Tab (Free RAM)',
+          click: () => sleepAccountById(account.id)
+        }
+      : {
+          label: 'Wake Tab',
+          click: () => wakeAccountById(account.id, true)
+        },
     {
       label: 'Reload',
       click: () => {
@@ -430,6 +609,7 @@ function showAccountContextMenu(accountId: string): void {
         channelManager.reloadAccount(account.id, true);
       }
     },
+    { type: 'separator' },
     {
       label: account.isMuted ? 'Unmute Notifications' : 'Mute Notifications',
       click: () => toggleMuteById(account.id)
@@ -446,6 +626,12 @@ function showAccountContextMenu(accountId: string): void {
           }
         ]
       : []),
+    {
+      label: account.keepAliveInBackground
+        ? 'Allow Auto-Sleep When Idle'
+        : 'Keep Alive (Prevent Auto-Sleep)',
+      click: () => toggleKeepAliveInBackgroundById(account.id)
+    },
     {
       label: 'Edit Account...',
       click: () => {
@@ -573,6 +759,8 @@ function registerIpcHandlers(): void {
       isMuted: input.isMuted,
       allowBackgroundAudio: input.allowBackgroundAudio,
       adBlockEnabled: Boolean(input.adBlockEnabled),
+      keepAliveInBackground:
+        input.keepAliveInBackground ?? (!input.isMuted && defaultKeepAliveForTemplate(input.template)),
       sortOrder: accounts.length,
       createdAt: new Date().toISOString()
     };
@@ -601,6 +789,7 @@ function registerIpcHandlers(): void {
 
     const input = validateAccountInput(rawPayload);
     const previousUrl = existing.urlString;
+    const wasEffectiveKeepAlive = isEffectiveKeepAlive(existing);
     existing.name = input.name;
     existing.template = input.template;
     existing.urlString = input.urlString;
@@ -608,11 +797,21 @@ function registerIpcHandlers(): void {
     existing.isMuted = input.isMuted;
     existing.allowBackgroundAudio = input.allowBackgroundAudio;
     existing.adBlockEnabled = Boolean(input.adBlockEnabled);
+    if (typeof input.keepAliveInBackground === 'boolean') {
+      existing.keepAliveInBackground = input.keepAliveInBackground;
+    }
 
+    const isNowEffectiveKeepAlive = isEffectiveKeepAlive(existing);
     accountStore.saveAccounts(accounts);
     channelManager.updateAccountUrlIfChanged(existing, previousUrl);
     channelManager.syncBackgroundMediaStateForAccount(existing.id);
     channelManager.syncYouTubeAdBlockStateForAccount(existing.id);
+    channelManager.syncDomObserverStateForAccount(existing.id);
+    if (wasEffectiveKeepAlive && !isNowEffectiveKeepAlive) {
+      channelManager.markAccountBecameSleepEligible(existing.id);
+    } else if (!wasEffectiveKeepAlive && isNowEffectiveKeepAlive && !channelManager.isAccountLoaded(existing.id)) {
+      channelManager.wakeAccount(existing, false);
+    }
     broadcastState();
     return { ...existing };
   });
@@ -649,9 +848,48 @@ function registerIpcHandlers(): void {
     toggleYouTubeAdBlockById(rawAccountId);
   });
 
+  ipcMain.handle('accounts:toggleKeepAliveInBackground', (event, rawAccountId: unknown) => {
+    assertShellSender(event);
+    if (typeof rawAccountId !== 'string') {
+      throw new Error('Invalid accountId');
+    }
+    toggleKeepAliveInBackgroundById(rawAccountId);
+  });
+
   ipcMain.handle('app:toggleAutoPauseInactiveMedia', (event) => {
     assertShellSender(event);
     return toggleAutoPauseInactiveMedia();
+  });
+
+  ipcMain.handle('accounts:sleep', (event, rawAccountId: unknown) => {
+    assertShellSender(event);
+    if (typeof rawAccountId !== 'string') {
+      throw new Error('Invalid accountId');
+    }
+    sleepAccountById(rawAccountId);
+  });
+
+  ipcMain.handle('accounts:wake', (event, rawAccountId: unknown) => {
+    assertShellSender(event);
+    if (typeof rawAccountId !== 'string') {
+      throw new Error('Invalid accountId');
+    }
+    wakeAccountById(rawAccountId, true);
+  });
+
+  ipcMain.handle('app:sleepAllIdleTabs', async (event) => {
+    assertShellSender(event);
+    return sleepAllIdleTabsAction();
+  });
+
+  ipcMain.handle('app:setIdleAutoSleepEnabled', (event, rawEnabled: unknown) => {
+    assertShellSender(event);
+    return setIdleAutoSleepEnabled(Boolean(rawEnabled));
+  });
+
+  ipcMain.handle('app:setIdleSleepTimeoutMinutes', (event, rawMinutes: unknown) => {
+    assertShellSender(event);
+    return setIdleSleepTimeoutMinutes(sanitizeIdleSleepTimeoutMinutes(rawMinutes));
   });
 
   ipcMain.handle('accounts:move', (event, rawAccountId: unknown, rawOffset: unknown) => {
@@ -683,7 +921,11 @@ function registerIpcHandlers(): void {
     if (typeof rawAccountId !== 'string') {
       throw new Error('Invalid accountId');
     }
+    const wasLoaded = channelManager.isAccountLoaded(rawAccountId);
     channelManager.reloadAccount(rawAccountId, Boolean(rawBypassCache));
+    if (!wasLoaded) {
+      broadcastState();
+    }
   });
 
   ipcMain.handle('channel:goBack', (event) => {
@@ -830,6 +1072,8 @@ function createMainWindow(): void {
   void mainWindow.loadFile(rendererHtmlPath).then(() => {
     const selected = getSelectedAccount();
     channelManager.selectAccount(selected);
+    channelManager.preloadEligibleAccounts(accounts);
+    startIdleSleepSweepTimer();
     broadcastState();
   });
 }
@@ -916,11 +1160,7 @@ if (gotSingleInstanceLock) {
       }
     });
 
-    Menu.setApplicationMenu(
-      buildApplicationMenu(handleShortcutCommand, {
-        autoPauseInactiveMedia: appConfig.autoPauseInactiveMedia
-      })
-    );
+    refreshApplicationMenu();
     registerIpcHandlers();
     createMainWindow();
 
@@ -936,11 +1176,13 @@ if (gotSingleInstanceLock) {
   });
 
   app.on('window-all-closed', () => {
+    stopIdleSleepSweepTimer();
     channelManager?.disposeAll();
     app.quit();
   });
 
   app.on('before-quit', () => {
+    stopIdleSleepSweepTimer();
     channelManager?.disposeAll();
   });
 }

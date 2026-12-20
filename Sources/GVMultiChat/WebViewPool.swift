@@ -56,12 +56,17 @@ final class WebViewPool {
         entries.values.map(\.webView)
     }
 
+    var loadedAccountIDs: Set<UUID> {
+        Set(entries.keys)
+    }
+
     func existingWebView(for accountID: UUID) -> WKWebView? {
         entries[accountID]?.webView
     }
 
     func webView(
         for account: ChatAccount,
+        initialURL: URL? = nil,
         accountProvider: @escaping (UUID) -> ChatAccount?,
         canOpenPopup: @escaping (UUID) -> Bool,
         onUnreadSignal: @escaping (UUID, String?, Int) -> Void,
@@ -99,7 +104,7 @@ final class WebViewPool {
         // WebKit's isolated `.defaultClient` content world so webpages NEVER see `window.webkit.messageHandlers`
         // or `window.__gv*` globals (matching native desktop Safari and preventing Meta/Instagram anti-bot blocks).
         let clientBridgeScript = WKUserScript(
-            source: WebViewScripts.bridgeScript(for: account.template),
+            source: WebViewScripts.bridgeScript(for: account),
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false,
             in: .defaultClient
@@ -155,11 +160,12 @@ final class WebViewPool {
             desiredYouTubeAdBlockEnabled: shouldAttachRuleList
         )
 
-        if let url = account.url {
+        if let url = initialURL ?? account.url {
             if shouldAttachRuleList && !hasYouTubeRuleList {
                 // Compile WKContentRuleList before the initial YouTube / YouTube Music load
                 // so the very first navigation is already ad-filtered.
                 let accountID = account.id
+                let preferredURL = initialURL
                 Task { @MainActor [weak self, weak webView] in
                     guard let self, let webView else { return }
                     let compiled = await self.ensureYouTubeRuleListCompiled()
@@ -173,7 +179,7 @@ final class WebViewPool {
                         entry.hasYouTubeRuleList = true
                         self.entries[accountID] = entry
                     }
-                    if webView.url == nil && !webView.isLoading, let targetURL = currentAccount.url {
+                    if webView.url == nil && !webView.isLoading, let targetURL = preferredURL ?? currentAccount.url {
                         webView.load(URLRequest(url: targetURL))
                     }
                 }
@@ -215,9 +221,18 @@ final class WebViewPool {
         controller.removeAllUserScripts()
         controller.addUserScript(
             WKUserScript(
-                source: WebViewScripts.bridgeScript(for: account.template),
+                source: WebViewScripts.bridgeScript(for: account),
                 injectionTime: .atDocumentStart,
-                forMainFrameOnly: false
+                forMainFrameOnly: false,
+                in: .defaultClient
+            )
+        )
+        controller.addUserScript(
+            WKUserScript(
+                source: WebViewScripts.pageNotificationShimScript(for: account.template),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false,
+                in: .page
             )
         )
 
@@ -282,6 +297,77 @@ final class WebViewPool {
         }
     }
 
+    func applyDomObserverState(for accountID: UUID, enabled: Bool) {
+        guard let webView = entries[accountID]?.webView else { return }
+        let script = IdleSleepPolicy.setDomObserverEnabledScript(enabled: enabled)
+        webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in }
+    }
+
+    func isPlayingAudio(for accountID: UUID) async -> Bool {
+        guard let webView = entries[accountID]?.webView else { return false }
+
+        if await evaluateBoolScript(IdleSleepPolicy.isPlayingMediaScript, in: webView, timeoutSeconds: 1.5) {
+            return true
+        }
+        guard entries[accountID]?.webView === webView else { return false }
+
+        return await requestNativePlaybackIsPlaying(in: webView, timeoutSeconds: 1.5)
+    }
+
+    private func evaluateBoolScript(
+        _ script: String,
+        in webView: WKWebView,
+        timeoutSeconds: TimeInterval
+    ) async -> Bool {
+        await withCheckedContinuation { continuation in
+            var resumed = false
+            let finish: @MainActor (Bool) -> Void = { value in
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: value)
+            }
+
+            let timeoutTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                finish(false)
+            }
+
+            webView.evaluateJavaScript(script) { raw, _ in
+                Task { @MainActor in
+                    timeoutTask.cancel()
+                    let isTrue = (raw as? Bool) ?? (raw as? NSNumber)?.boolValue ?? false
+                    finish(isTrue)
+                }
+            }
+        }
+    }
+
+    private func requestNativePlaybackIsPlaying(
+        in webView: WKWebView,
+        timeoutSeconds: TimeInterval
+    ) async -> Bool {
+        await withCheckedContinuation { continuation in
+            var resumed = false
+            let finish: @MainActor (Bool) -> Void = { value in
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: value)
+            }
+
+            let timeoutTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                finish(false)
+            }
+
+            webView.requestMediaPlaybackState { state in
+                Task { @MainActor in
+                    timeoutTask.cancel()
+                    finish(state == .playing)
+                }
+            }
+        }
+    }
+
     func updateAccountURLIfNeeded(for account: ChatAccount) {
         guard var entry = entries[account.id],
               entry.loadedURLString != account.urlString,
@@ -293,18 +379,22 @@ final class WebViewPool {
         entry.webView.load(URLRequest(url: newURL))
     }
 
+    /// Cleanly tears down a loaded `WKWebView` to release its WebContent process RAM while
+    /// preserving the account's persistent `WKWebsiteDataStore` (cookies/login session).
+    /// Returns the last validated HTTP(S) URL so waking the tab resumes where the user left off.
+    @discardableResult
+    func sleepWebView(for accountID: UUID) -> URL? {
+        guard let entry = entries.removeValue(forKey: accountID) else {
+            return nil
+        }
+        let lastURL = IdleSleepPolicy.validatedRestoreURL(from: entry.webView.url)
+        teardownEntry(entry)
+        return lastURL
+    }
+
     func removeWebView(for accountID: UUID, clearSessionData: Bool) {
         if let entry = entries.removeValue(forKey: accountID) {
-            entry.webView.stopLoading()
-            entry.webView.navigationDelegate = nil
-            entry.webView.uiDelegate = nil
-            entry.webView.configuration.userContentController.removeAllContentRuleLists()
-            entry.webView.configuration.userContentController.removeScriptMessageHandler(
-                forName: WebViewScripts.bridgeHandlerName,
-                contentWorld: .defaultClient
-            )
-            entry.coordinator.teardown()
-            entry.webView.removeFromSuperview()
+            teardownEntry(entry)
         }
 
         if clearSessionData {
@@ -312,6 +402,24 @@ final class WebViewPool {
                 try? await SessionIdentity.removeWebsiteDataStore(for: accountID)
             }
         }
+    }
+
+    private func teardownEntry(_ entry: Entry) {
+        entry.webView.pauseAllMediaPlayback()
+        entry.webView.closeAllMediaPresentations(completionHandler: nil)
+        entry.webView.stopLoading()
+        entry.webView.navigationDelegate = nil
+        entry.webView.uiDelegate = nil
+        let controller = entry.webView.configuration.userContentController
+        controller.removeAllContentRuleLists()
+        controller.removeScriptMessageHandler(
+            forName: WebViewScripts.bridgeHandlerName,
+            contentWorld: .defaultClient
+        )
+        controller.removeAllScriptMessageHandlers()
+        controller.removeAllUserScripts()
+        entry.coordinator.teardown()
+        entry.webView.removeFromSuperview()
     }
 
     func teardownAll() {

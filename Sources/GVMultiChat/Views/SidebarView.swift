@@ -23,18 +23,21 @@ struct SidebarView: View {
             List(selection: $viewModel.selectedAccountID) {
                 Section("Channels") {
                     ForEach(Array(viewModel.accounts.enumerated()), id: \.element.id) { index, account in
+                        let sleeping = viewModel.isSleeping(accountID: account.id)
                         AccountRowView(
                             account: account,
                             shortcutIndex: index < 9 ? index + 1 : nil,
                             unreadCount: viewModel.unreadCount(for: account.id),
-                            isSelected: viewModel.selectedAccountID == account.id
+                            isSelected: viewModel.selectedAccountID == account.id,
+                            isSleeping: sleeping
                         )
                         .tag(account.id)
                         .help(
                             SidebarLayoutHelper.tooltip(
                                 for: account,
                                 oneBasedShortcutIndex: index < 9 ? index + 1 : nil,
-                                unreadCount: viewModel.unreadCount(for: account.id)
+                                unreadCount: viewModel.unreadCount(for: account.id),
+                                isSleeping: sleeping
                             )
                         )
                         .contextMenu {
@@ -86,6 +89,7 @@ struct SidebarView: View {
                             shortcutIndex: index < 9 ? index + 1 : nil,
                             unreadCount: viewModel.unreadCount(for: account.id),
                             isSelected: viewModel.selectedAccountID == account.id,
+                            isSleeping: viewModel.isSleeping(accountID: account.id),
                             onSelect: {
                                 viewModel.selectAccount(id: account.id)
                             }
@@ -134,10 +138,21 @@ struct SidebarView: View {
 
     @ViewBuilder
     private func accountContextMenu(for account: ChatAccount, at index: Int) -> some View {
+        let sleeping = viewModel.isSleeping(accountID: account.id)
+        if sleeping {
+            Button("Wake Tab") {
+                viewModel.wakeAccount(id: account.id, select: true)
+            }
+        } else {
+            Button("Sleep Tab (Free RAM)") {
+                viewModel.sleepAccount(id: account.id, manual: true)
+            }
+        }
         Button("Reload") {
             viewModel.selectAccount(id: account.id)
             viewModel.reloadSelectedAccount()
         }
+        Divider()
         Button(account.isMuted ? "Unmute Notifications" : "Mute Notifications") {
             viewModel.toggleMute(accountID: account.id)
         }
@@ -148,6 +163,9 @@ struct SidebarView: View {
             Button(account.adBlockEnabled ? "Disable YouTube Ad-Block" : "Enable YouTube Ad-Block") {
                 viewModel.toggleYouTubeAdBlock(accountID: account.id)
             }
+        }
+        Button(account.keepAliveInBackground ? "Allow Auto-Sleep When Idle" : "Keep Alive (Prevent Auto-Sleep)") {
+            viewModel.toggleKeepAliveInBackground(accountID: account.id)
         }
         Button("Send Test Notification") {
             viewModel.sendTestNotification(for: account)
@@ -176,6 +194,7 @@ private struct AccountRowView: View {
     let shortcutIndex: Int?
     let unreadCount: Int
     let isSelected: Bool
+    let isSleeping: Bool
 
     var body: some View {
         HStack(spacing: 10) {
@@ -185,12 +204,21 @@ private struct AccountRowView: View {
                 colorHex: account.colorHex,
                 size: 28
             )
+            .opacity(isSleeping && !isSelected ? 0.68 : 1.0)
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
                     Text(account.name)
                         .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSleeping && !isSelected ? .secondary : .primary)
                         .lineLimit(1)
+
+                    if isSleeping {
+                        Image(systemName: "moon.zzz.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .help("Tab is sleeping to save RAM — click to wake")
+                    }
 
                     if account.isMuted {
                         Image(systemName: "bell.slash.fill")
@@ -236,6 +264,7 @@ private struct CompactAccountItemView: View {
     let shortcutIndex: Int?
     let unreadCount: Int
     let isSelected: Bool
+    let isSleeping: Bool
     let onSelect: () -> Void
 
     @State private var isHovered = false
@@ -257,6 +286,7 @@ private struct CompactAccountItemView: View {
                         colorHex: account.colorHex,
                         size: 34
                     )
+                    .opacity(isSleeping && !isSelected ? 0.68 : 1.0)
                     .padding(5)
                     .background(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -266,6 +296,20 @@ private struct CompactAccountItemView: View {
                         if isSelected {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1.5)
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if isSleeping {
+                            Image(systemName: "moon.zzz.fill")
+                                .font(.system(size: 7.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(2.5)
+                                .background(Circle().fill(Color.secondary.opacity(0.92)))
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1)
+                                )
+                                .offset(x: 3, y: 2)
                         }
                     }
 
@@ -310,14 +354,16 @@ private struct CompactAccountItemView: View {
             SidebarLayoutHelper.tooltip(
                 for: account,
                 oneBasedShortcutIndex: shortcutIndex,
-                unreadCount: unreadCount
+                unreadCount: unreadCount,
+                isSleeping: isSleeping
             )
         )
         .accessibilityLabel(
             SidebarLayoutHelper.tooltip(
                 for: account,
                 oneBasedShortcutIndex: shortcutIndex,
-                unreadCount: unreadCount
+                unreadCount: unreadCount,
+                isSleeping: isSleeping
             )
         )
     }

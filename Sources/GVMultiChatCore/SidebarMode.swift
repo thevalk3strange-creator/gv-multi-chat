@@ -45,7 +45,8 @@ public enum SidebarLayoutHelper {
     public static func tooltip(
         for account: ChatAccount,
         oneBasedShortcutIndex: Int?,
-        unreadCount: Int
+        unreadCount: Int,
+        isSleeping: Bool = false
     ) -> String {
         var parts: [String] = [account.name]
         if account.name.caseInsensitiveCompare(account.template.displayName) != .orderedSame {
@@ -65,6 +66,9 @@ public enum SidebarLayoutHelper {
         }
         if account.template.supportsYouTubeAdBlock && account.adBlockEnabled {
             parts.append("[Ad-Free]")
+        }
+        if isSleeping {
+            parts.append("[Sleeping]")
         }
         return parts.joined(separator: " ")
     }

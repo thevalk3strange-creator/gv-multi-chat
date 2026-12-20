@@ -4,6 +4,7 @@ import type {
   AccountUpdatePayload,
   ChatAccount,
   GVMultiChatAPI,
+  IdleSleepTimeoutMinutes,
   QuickReplyDraftPrompt,
   RendererSnapshot,
   StatusBannerPayload
@@ -32,7 +33,15 @@ const api: GVMultiChatAPI = {
     ipcRenderer.invoke('accounts:toggleAllowBackgroundAudio', accountId),
   toggleYouTubeAdBlock: (accountId: string) =>
     ipcRenderer.invoke('accounts:toggleYouTubeAdBlock', accountId),
+  toggleKeepAliveInBackground: (accountId: string) =>
+    ipcRenderer.invoke('accounts:toggleKeepAliveInBackground', accountId),
   toggleAutoPauseInactiveMedia: () => ipcRenderer.invoke('app:toggleAutoPauseInactiveMedia'),
+  sleepAccount: (accountId: string) => ipcRenderer.invoke('accounts:sleep', accountId),
+  wakeAccount: (accountId: string) => ipcRenderer.invoke('accounts:wake', accountId),
+  sleepAllIdleTabs: () => ipcRenderer.invoke('app:sleepAllIdleTabs'),
+  setIdleAutoSleepEnabled: (enabled: boolean) => ipcRenderer.invoke('app:setIdleAutoSleepEnabled', enabled),
+  setIdleSleepTimeoutMinutes: (minutes: IdleSleepTimeoutMinutes) =>
+    ipcRenderer.invoke('app:setIdleSleepTimeoutMinutes', minutes),
   moveAccount: (accountId: string, offset: -1 | 1) => ipcRenderer.invoke('accounts:move', accountId, offset),
   reorderAccount: (sourceId: string, targetId: string) =>
     ipcRenderer.invoke('accounts:reorder', sourceId, targetId),

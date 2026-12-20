@@ -1,11 +1,21 @@
 import { Menu, type MenuItemConstructorOptions, app } from 'electron';
+import { IDLE_SLEEP_TIMEOUT_OPTIONS } from '../shared/idleSleepPolicy';
+import type { IdleSleepTimeoutMinutes } from '../shared/types';
 import type { ShortcutAction } from './channelManager';
+
+export interface AppMenuOptions {
+  autoPauseInactiveMedia?: boolean;
+  idleAutoSleepEnabled?: boolean;
+  idleSleepTimeoutMinutes?: IdleSleepTimeoutMinutes;
+}
 
 export function buildApplicationMenu(
   onAction: (action: ShortcutAction) => void,
-  options: { autoPauseInactiveMedia?: boolean } = {}
+  options: AppMenuOptions = {}
 ): Menu {
   const isMac = process.platform === 'darwin';
+  const idleAutoSleepEnabled = options.idleAutoSleepEnabled !== false;
+  const idleSleepTimeoutMinutes = options.idleSleepTimeoutMinutes ?? 10;
 
   const accountSwitchItems: MenuItemConstructorOptions[] = Array.from({ length: 9 }, (_, idx) => {
     const num = idx + 1;
@@ -15,6 +25,14 @@ export function buildApplicationMenu(
       click: () => onAction({ type: 'selectIndex', index: num })
     };
   });
+
+  const timeoutMenuItems: MenuItemConstructorOptions[] = IDLE_SLEEP_TIMEOUT_OPTIONS.map((minutes) => ({
+    label: `${minutes} minutes`,
+    type: 'radio',
+    checked: idleSleepTimeoutMinutes === minutes,
+    enabled: idleAutoSleepEnabled,
+    click: () => onAction({ type: 'setIdleSleepTimeoutMinutes', minutes })
+  }));
 
   const template: MenuItemConstructorOptions[] = [
     ...(isMac
@@ -105,6 +123,22 @@ export function buildApplicationMenu(
           checked: options.autoPauseInactiveMedia !== false,
           accelerator: 'CommandOrControl+Shift+P',
           click: () => onAction({ type: 'toggleAutoPauseInactiveMedia' })
+        },
+        { type: 'separator' },
+        {
+          label: 'Sleep All Idle Tabs',
+          accelerator: 'CommandOrControl+Shift+Z',
+          click: () => onAction({ type: 'sleepAllIdleTabs' })
+        },
+        {
+          label: 'Idle Auto-Sleep',
+          type: 'checkbox',
+          checked: idleAutoSleepEnabled,
+          click: () => onAction({ type: 'toggleIdleAutoSleep' })
+        },
+        {
+          label: `Idle Sleep Timeout (${idleSleepTimeoutMinutes}m)`,
+          submenu: timeoutMenuItems
         },
         { type: 'separator' },
         ...accountSwitchItems

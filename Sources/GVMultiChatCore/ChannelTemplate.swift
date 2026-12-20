@@ -223,6 +223,28 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         self == .youtube || self == .youtubeMusic
     }
 
+    /// Whether new/legacy accounts of this channel default to staying alive in the background
+    /// (preloaded on launch and exempt from idle auto-sleep when not muted).
+    /// Messaging & Work channels default to `true`; Social, Media, Seller, and Custom default to `false`.
+    public var defaultKeepAliveInBackground: Bool {
+        category == .messagingAndWork
+    }
+
+    /// Whether a live, unmuted WebView for this channel should run the DOM conversation-list
+    /// MutationObserver + periodic unread polling loop.
+    /// Heavy social feeds, media players, webmail (title-based), and arbitrary custom sites skip it to save CPU/RAM.
+    public var needsDomUnreadObserver: Bool {
+        switch self {
+        case .zalo, .zaloOA, .messenger, .lark, .pancake,
+             .telegram, .whatsapp, .discord, .slack, .teams,
+             .tiktokShop, .metaBusiness, .shopeeSeller, .lazadaSeller:
+            return true
+        case .gmail, .facebook, .instagram, .tiktok, .threads,
+             .x, .youtube, .youtubeMusic, .soundcloud, .custom:
+            return false
+        }
+    }
+
     /// Bundled PNG filename (without extension) under `Resources/ChannelIcons/`.
     public var iconResourceName: String? {
         switch self {

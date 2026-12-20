@@ -290,6 +290,60 @@ body {
   flex-shrink: 0;
 }
 
+.sleep-glyph {
+  color: var(--text-tertiary);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.14);
+  flex-shrink: 0;
+}
+
+.account-row.sleeping:not(.selected) .channel-logo {
+  opacity: 0.68;
+}
+
+.account-row.sleeping:not(.selected) .account-name {
+  color: var(--text-secondary);
+}
+
+.compact-sleep-badge {
+  display: none;
+}
+
+.sidebar.compact .compact-sleep-badge {
+  display: inline-flex;
+  position: absolute;
+  bottom: 1px;
+  right: 1px;
+  padding: 0 3px;
+  height: 13px;
+  border-radius: 999px;
+  background: var(--text-tertiary);
+  color: #ffffff;
+  font-size: 8px;
+  font-weight: 700;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid var(--bg-sidebar);
+  line-height: 1;
+}
+
+.toolbar-mini-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.sleeping-host {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  margin-top: 4px;
+}
+
 .account-channel-label {
   font-size: 11px;
   color: var(--text-secondary);

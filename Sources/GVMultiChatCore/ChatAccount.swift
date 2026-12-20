@@ -62,6 +62,7 @@ public struct ChatAccount: Identifiable, Codable, Equatable, Sendable {
     public var isMuted: Bool
     public var allowBackgroundAudio: Bool
     public var adBlockEnabled: Bool
+    public var keepAliveInBackground: Bool
     public var sortOrder: Int
     public let createdAt: Date
 
@@ -74,6 +75,7 @@ public struct ChatAccount: Identifiable, Codable, Equatable, Sendable {
         case isMuted
         case allowBackgroundAudio
         case adBlockEnabled
+        case keepAliveInBackground
         case sortOrder
         case createdAt
     }
@@ -87,6 +89,7 @@ public struct ChatAccount: Identifiable, Codable, Equatable, Sendable {
         isMuted: Bool = false,
         allowBackgroundAudio: Bool? = nil,
         adBlockEnabled: Bool? = nil,
+        keepAliveInBackground: Bool? = nil,
         sortOrder: Int = 0,
         createdAt: Date = Date()
     ) {
@@ -100,6 +103,7 @@ public struct ChatAccount: Identifiable, Codable, Equatable, Sendable {
         self.isMuted = isMuted
         self.allowBackgroundAudio = allowBackgroundAudio ?? template.defaultAllowBackgroundAudio
         self.adBlockEnabled = adBlockEnabled ?? template.supportsYouTubeAdBlock
+        self.keepAliveInBackground = keepAliveInBackground ?? (!isMuted && template.defaultKeepAliveInBackground)
         self.sortOrder = sortOrder
         self.createdAt = createdAt
     }
@@ -116,6 +120,8 @@ public struct ChatAccount: Identifiable, Codable, Equatable, Sendable {
             ?? template.defaultAllowBackgroundAudio
         adBlockEnabled = try container.decodeIfPresent(Bool.self, forKey: .adBlockEnabled)
             ?? template.supportsYouTubeAdBlock
+        keepAliveInBackground = try container.decodeIfPresent(Bool.self, forKey: .keepAliveInBackground)
+            ?? (!isMuted && template.defaultKeepAliveInBackground)
         sortOrder = try container.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
     }
