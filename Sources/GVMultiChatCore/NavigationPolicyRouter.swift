@@ -36,6 +36,18 @@ public enum NavigationPolicyRouter {
         "oauth.zaloapp.com",
         "login.facebook.com",
         "m.facebook.com",
+        "mbasic.facebook.com",
+        "web.facebook.com",
+        "accountscenter.facebook.com",
+        "accounts.instagram.com",
+        "accountscenter.instagram.com",
+        "auth.meta.com",
+        "accounts.meta.com",
+        "login.meta.com",
+        "accountscenter.meta.com",
+        "www.fbsbx.com",
+        "fbsbx.com",
+        "connect.facebook.net",
         "passport.larksuite.com",
         "accounts.larksuite.com",
         "passport.feishu.cn",
@@ -145,8 +157,50 @@ public enum NavigationPolicyRouter {
         return isInChannelFamily(host: host, account: account)
     }
 
+    public static func isAuthURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              safeWebSchemes.contains(scheme),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        return isAuthEndpoint(url: url, host: host)
+    }
+
+    /// Determines whether the parent WebView should reload/return to its channel URL after an OAuth popup closes
+    /// (e.g., when COOP severed `window.opener` or Meta OIDC finished inside the popup sheet).
+    public static func shouldReloadParentAfterPopupDismiss(
+        parentURL: URL?,
+        popupVisitedAuthFlow: Bool,
+        popupLastURL: URL?,
+        for account: ChatAccount
+    ) -> Bool {
+        guard popupVisitedAuthFlow, let parentURL else { return false }
+        if isAuthURL(parentURL) {
+            return true
+        }
+        guard let parentHost = parentURL.host?.lowercased(), !parentHost.isEmpty else {
+            return false
+        }
+        let parentPath = parentURL.path.lowercased()
+        let isRootEntryPath = parentPath.isEmpty || parentPath == "/"
+        let isMetaOrSocialRootEntry = isRootEntryPath && (
+            hostMatches(parentHost, suffix: "instagram.com")
+                || hostMatches(parentHost, suffix: "facebook.com")
+                || hostMatches(parentHost, suffix: "threads.net")
+                || hostMatches(parentHost, suffix: "threads.com")
+                || hostMatches(parentHost, suffix: "tiktok.com")
+        )
+        guard isMetaOrSocialRootEntry else { return false }
+        if let popupHost = popupLastURL?.host?.lowercased(),
+           isInChannelFamily(host: popupHost, account: account) {
+            return true
+        }
+        return false
+    }
+
     private static func isAuthEndpoint(url: URL, host: String) -> Bool {
-        if generalAuthHosts.contains(host) {
+        if generalAuthHosts.contains(host) || hostMatches(host, suffix: "fbsbx.com") {
             return true
         }
         let path = url.path.lowercased()
@@ -170,9 +224,45 @@ public enum NavigationPolicyRouter {
                 return true
             }
         }
-        // Facebook OAuth & login paths used by Messenger / Pancake / SoundCloud
-        if host == "www.facebook.com" || host == "facebook.com" {
-            if pathHasSegmentPrefix(path, "/login") || path.contains("/dialog/oauth") {
+        // Facebook OAuth, OIDC, login, 2FA, checkpoint, consent, and FXCAL paths
+        // used by Instagram ("Log in with Facebook"), Messenger, Threads, Pancake, SoundCloud, and Meta Business.
+        if host == "www.facebook.com" || host == "facebook.com" || host == "l.facebook.com" {
+            if pathHasSegmentPrefix(path, "/login")
+                || path == "/login.php"
+                || pathHasSegmentPrefix(path, "/oidc")
+                || pathHasSegmentPrefix(path, "/oauth")
+                || pathHasSegmentPrefix(path, "/checkpoint")
+                || pathHasSegmentPrefix(path, "/two_step_verification")
+                || pathHasSegmentPrefix(path, "/two_factor")
+                || pathHasSegmentPrefix(path, "/auth_platform")
+                || pathHasSegmentPrefix(path, "/privacy/consent")
+                || pathHasSegmentPrefix(path, "/fxcal")
+                || path == "/confirmemail.php"
+                || pathHasSegmentPrefix(path, "/recover")
+                || path.contains("/dialog/oauth") {
+                return true
+            }
+        }
+        // Instagram login, Facebook OIDC callback (signupviafb), FXCAL, challenge, checkpoint, and 2FA/SMS paths.
+        if hostMatches(host, suffix: "instagram.com") {
+            if pathHasSegmentPrefix(path, "/accounts/login")
+                || pathHasSegmentPrefix(path, "/accounts/signupviafb")
+                || pathHasSegmentPrefix(path, "/accounts/fbsignup")
+                || pathHasSegmentPrefix(path, "/accounts/emailsignup")
+                || pathHasSegmentPrefix(path, "/accounts/onetap")
+                || pathHasSegmentPrefix(path, "/accounts/profile_selection")
+                || pathHasSegmentPrefix(path, "/accounts/password")
+                || pathHasSegmentPrefix(path, "/accounts/confirm_phone")
+                || pathHasSegmentPrefix(path, "/accounts/confirm_email")
+                || pathHasSegmentPrefix(path, "/accounts/send_two_factor_login_sms")
+                || pathHasSegmentPrefix(path, "/auth_platform")
+                || pathHasSegmentPrefix(path, "/fxcal")
+                || pathHasSegmentPrefix(path, "/challenge")
+                || pathHasSegmentPrefix(path, "/checkpoint")
+                || pathHasSegmentPrefix(path, "/two_factor")
+                || pathHasSegmentPrefix(path, "/two_step_verification")
+                || pathHasSegmentPrefix(path, "/oidc")
+                || pathHasSegmentPrefix(path, "/oauth") {
                 return true
             }
         }

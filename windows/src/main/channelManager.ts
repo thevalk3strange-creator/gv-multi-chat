@@ -805,53 +805,80 @@ export class ChannelManager {
     });
 
     wc.on('did-create-window', (popupWindow) => {
-      popupWindow.webContents.setUserAgent(this.desktopUserAgent);
+      this.configurePopupWindow(popupWindow, accountId, partition);
+    });
+  }
 
-      let tracked = this.popupsByAccount.get(accountId);
-      if (!tracked) {
-        tracked = new Set();
-        this.popupsByAccount.set(accountId, tracked);
+  private configurePopupWindow(popupWindow: BrowserWindow, accountId: string, partition: string): void {
+    popupWindow.webContents.setUserAgent(this.desktopUserAgent);
+
+    let tracked = this.popupsByAccount.get(accountId);
+    if (!tracked) {
+      tracked = new Set();
+      this.popupsByAccount.set(accountId, tracked);
+    }
+    tracked.add(popupWindow);
+
+    popupWindow.once('closed', () => {
+      this.popupsByAccount.get(accountId)?.delete(popupWindow);
+    });
+
+    popupWindow.webContents.on('will-navigate', (event, url) => {
+      const account = this.callbacks.getAccount(accountId);
+      if (!account) {
+        event.preventDefault();
+        return;
       }
-      tracked.add(popupWindow);
+      const route = routeInPopup(url, account, true);
+      if (route === 'block') {
+        event.preventDefault();
+      } else if (route === 'openExternalBrowser') {
+        event.preventDefault();
+        if (isSafeExternalUrl(url)) {
+          void shell.openExternal(url);
+        }
+      }
+    });
 
-      popupWindow.once('closed', () => {
-        this.popupsByAccount.get(accountId)?.delete(popupWindow);
-      });
-
-      popupWindow.webContents.on('will-navigate', (event, url) => {
-        const account = this.callbacks.getAccount(accountId);
-        if (!account) {
-          event.preventDefault();
-          return;
-        }
-        const route = routeInPopup(url, account, true);
-        if (route === 'block') {
-          event.preventDefault();
-        } else if (route === 'openExternalBrowser') {
-          event.preventDefault();
-          if (isSafeExternalUrl(url)) {
-            void shell.openExternal(url);
-          }
-        }
-      });
-
-      popupWindow.webContents.setWindowOpenHandler((details) => {
-        const account = this.callbacks.getAccount(accountId);
-        if (!account) {
-          return { action: 'deny' };
-        }
-        const route = routeInPopup(details.url, account, true);
-        if (route === 'allowInApp' || route === 'openPopup') {
-          if (details.url && details.url.toLowerCase() !== 'about:blank') {
-            void popupWindow.loadURL(details.url, { userAgent: this.desktopUserAgent });
-          }
-          return { action: 'deny' };
-        }
-        if (route === 'openExternalBrowser' && isSafeExternalUrl(details.url)) {
-          void shell.openExternal(details.url);
-        }
+    popupWindow.webContents.setWindowOpenHandler((details) => {
+      const account = this.callbacks.getAccount(accountId);
+      if (!account) {
         return { action: 'deny' };
-      });
+      }
+      const route = routeInPopup(details.url, account, true);
+      if (route === 'allowInApp' || route === 'openPopup') {
+        const normalized = details.url.trim().toLowerCase();
+        if (normalized === '' || normalized === 'about:blank') {
+          return {
+            action: 'allow',
+            overrideBrowserWindowOptions: {
+              width: 540,
+              height: 700,
+              minWidth: 380,
+              minHeight: 460,
+              title: `${account.name} — Sign In`,
+              parent: !popupWindow.isDestroyed() ? popupWindow : undefined,
+              autoHideMenuBar: true,
+              webPreferences: {
+                partition,
+                contextIsolation: true,
+                nodeIntegration: false,
+                sandbox: true
+              }
+            }
+          };
+        }
+        void popupWindow.loadURL(details.url, { userAgent: this.desktopUserAgent });
+        return { action: 'deny' };
+      }
+      if (route === 'openExternalBrowser' && isSafeExternalUrl(details.url)) {
+        void shell.openExternal(details.url);
+      }
+      return { action: 'deny' };
+    });
+
+    popupWindow.webContents.on('did-create-window', (childPopup) => {
+      this.configurePopupWindow(childPopup, accountId, partition);
     });
   }
 

@@ -199,4 +199,107 @@ struct NavigationPolicyRouterTests {
         #expect(NavigationPolicyRouter.route(url: external, for: ytm, isNewWindow: true) == .openExternalBrowser)
         #expect(NavigationPolicyRouter.routeInPopup(url: external, for: ytm, isMainFrame: true) == .openExternalBrowser)
     }
+
+    @Test("Instagram direct sign-in and Log in with Facebook OIDC/Meta Accounts Center stay in-app and in popups while marketing links open externally")
+    func instagramAndFacebookOIDCRouting() {
+        let instagram = ChatAccount(name: "Instagram", template: .instagram)
+        let threads = ChatAccount(name: "Threads", template: .threads)
+        let metaBusiness = ChatAccount(name: "Meta Business", template: .metaBusiness)
+        let customIG = ChatAccount(name: "Custom IG", template: .custom, urlString: "https://www.instagram.com")
+
+        let metaAuthURLs = [
+            URL(string: "https://www.instagram.com/accounts/login/")!,
+            URL(string: "https://www.instagram.com/accounts/login/two_factor?next=%2F")!,
+            URL(string: "https://www.instagram.com/accounts/login/two_step_verification?flow=two_factor_login")!,
+            URL(string: "https://www.instagram.com/accounts/send_two_factor_login_sms/")!,
+            URL(string: "https://www.instagram.com/accounts/confirm_phone/")!,
+            URL(string: "https://www.instagram.com/accounts/signupviafb/?code=abc&state=xyz")!,
+            URL(string: "https://www.instagram.com/fxcal/disclosure/?next=%2F")!,
+            URL(string: "https://www.instagram.com/challenge/123/")!,
+            URL(string: "https://www.instagram.com/checkpoint/123/")!,
+            URL(string: "https://www.instagram.com/auth_platform/codeentry/")!,
+            URL(string: "https://www.instagram.com/two_factor/")!,
+            URL(string: "https://accounts.instagram.com/accounts/login/")!,
+            URL(string: "https://accountscenter.instagram.com/profiles/")!,
+            URL(string: "https://www.facebook.com/oidc/?app_id=124024574287414&redirect_uri=https%3A%2F%2Fwww.instagram.com%2Faccounts%2Fsignupviafb%2F")!,
+            URL(string: "https://www.facebook.com/login.php?next=https%3A%2F%2Fwww.facebook.com%2Foidc%2F")!,
+            URL(string: "https://www.facebook.com/v21.0/dialog/oauth?client_id=124024574287414")!,
+            URL(string: "https://www.facebook.com/two_step_verification/authentication/")!,
+            URL(string: "https://www.facebook.com/checkpoint/?next")!,
+            URL(string: "https://www.facebook.com/privacy/consent/?flow=ig")!,
+            URL(string: "https://web.facebook.com/login.php")!,
+            URL(string: "https://m.facebook.com/login.php")!,
+            URL(string: "https://accountscenter.facebook.com/")!,
+            URL(string: "https://auth.meta.com/login/")!,
+            URL(string: "https://accountscenter.meta.com/profiles/")!,
+            URL(string: "https://www.fbsbx.com/captcha/recaptcha/iframe/")!,
+            URL(string: "https://connect.facebook.net/en_US/sdk.js")!
+        ]
+
+        for account in [instagram, threads, metaBusiness, customIG] {
+            for url in metaAuthURLs {
+                #expect(NavigationPolicyRouter.route(url: url, for: account, isNewWindow: false) == .allowInApp)
+                #expect(NavigationPolicyRouter.route(url: url, for: account, isNewWindow: true) == .openPopup)
+                #expect(NavigationPolicyRouter.routeInPopup(url: url, for: account, isMainFrame: true) == .allowInApp)
+            }
+
+            // Non-auth Meta marketing/external links must still open in external browser
+            let aboutMeta = URL(string: "https://about.meta.com/")!
+            let metaAI = URL(string: "https://www.meta.ai/")!
+            let unrelated = URL(string: "https://evil.example.com/phish")!
+            #expect(NavigationPolicyRouter.route(url: aboutMeta, for: account, isNewWindow: true) == .openExternalBrowser)
+            #expect(NavigationPolicyRouter.routeInPopup(url: aboutMeta, for: account, isMainFrame: true) == .openExternalBrowser)
+            #expect(NavigationPolicyRouter.route(url: metaAI, for: account, isNewWindow: true) == .openExternalBrowser)
+            #expect(NavigationPolicyRouter.routeInPopup(url: unrelated, for: account, isMainFrame: true) == .openExternalBrowser)
+        }
+    }
+
+    @Test("Popup dismiss reload helper refreshes stuck login tabs without disturbing active chat pages")
+    func popupDismissParentSyncPolicy() {
+        let instagram = ChatAccount(name: "Instagram", template: .instagram)
+
+        // Parent stuck on Instagram login or Facebook OIDC -> should reload after auth popup closes
+        #expect(
+            NavigationPolicyRouter.shouldReloadParentAfterPopupDismiss(
+                parentURL: URL(string: "https://www.instagram.com/accounts/login/")!,
+                popupVisitedAuthFlow: true,
+                popupLastURL: URL(string: "https://www.instagram.com/")!,
+                for: instagram
+            )
+        )
+        #expect(
+            NavigationPolicyRouter.shouldReloadParentAfterPopupDismiss(
+                parentURL: URL(string: "https://www.facebook.com/oidc/?app_id=124024574287414")!,
+                popupVisitedAuthFlow: true,
+                popupLastURL: URL(string: "https://www.instagram.com/")!,
+                for: instagram
+            )
+        )
+        #expect(
+            NavigationPolicyRouter.shouldReloadParentAfterPopupDismiss(
+                parentURL: URL(string: "https://www.instagram.com/")!,
+                popupVisitedAuthFlow: true,
+                popupLastURL: URL(string: "https://www.instagram.com/accounts/signupviafb/?code=123")!,
+                for: instagram
+            )
+        )
+
+        // Active DM inbox or non-auth popup -> must NOT reload parent
+        #expect(
+            !NavigationPolicyRouter.shouldReloadParentAfterPopupDismiss(
+                parentURL: URL(string: "https://www.instagram.com/direct/inbox/")!,
+                popupVisitedAuthFlow: true,
+                popupLastURL: URL(string: "https://www.instagram.com/")!,
+                for: instagram
+            )
+        )
+        #expect(
+            !NavigationPolicyRouter.shouldReloadParentAfterPopupDismiss(
+                parentURL: URL(string: "https://www.instagram.com/")!,
+                popupVisitedAuthFlow: false,
+                popupLastURL: URL(string: "https://www.instagram.com/p/abc123/")!,
+                for: instagram
+            )
+        )
+    }
 }

@@ -373,20 +373,133 @@ function startUnreadMonitor(): void {
   reportUnread();
 }
 
-window.addEventListener(CHANNEL_BRIDGE_EVENT, (event: Event) => {
-  const detail = (event as CustomEvent<{ title?: unknown; body?: unknown }>).detail;
-  if (!detail || typeof detail !== 'object') {
-    return;
+const AUTH_EXACT_HOSTS = new Set([
+  'auth.meta.com',
+  'accounts.meta.com',
+  'login.meta.com',
+  'accountscenter.meta.com',
+  'accountscenter.facebook.com',
+  'accountscenter.instagram.com',
+  'accounts.instagram.com',
+  'login.facebook.com',
+  'm.facebook.com',
+  'mbasic.facebook.com',
+  'fbsbx.com',
+  'www.fbsbx.com',
+  'connect.facebook.net',
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'consent.google.com',
+  'consent.youtube.com',
+  'gds.google.com',
+  'myaccount.google.com',
+  'ogs.google.com',
+  'signin.google.com',
+  'appleid.apple.com',
+  'login.microsoftonline.com',
+  'login.live.com',
+  'id.zalo.me',
+  'oauth.zaloapp.com',
+  'passport.larksuite.com',
+  'accounts.larksuite.com',
+  'passport.feishu.cn',
+  'id.pancake.vn',
+  'auth.pancake.vn',
+  'oauth.telegram.org',
+  'auth.tiktok.com',
+  'passport.tiktok.com',
+  'login.tiktok.com',
+  'accounts.tiktok.com',
+  'passport.tiktokv.com',
+  'passport-va.tiktokv.com',
+  'accounts.shopee.vn',
+  'id.shopee.vn',
+  'auth.lazada.vn'
+]);
+
+function isAuthOrLoginContext(): boolean {
+  try {
+    if (window.opener) {
+      return true;
+    }
+    const href = String(window.location?.href || '').toLowerCase();
+    const host = String(window.location?.hostname || '').toLowerCase();
+    const path = String(window.location?.pathname || '').toLowerCase();
+
+    if (href === 'about:blank' || href === 'about:srcdoc') {
+      return window !== window.top;
+    }
+    if (!host) {
+      return false;
+    }
+    if (AUTH_EXACT_HOSTS.has(host) || host.endsWith('.fbsbx.com')) {
+      return true;
+    }
+    if (
+      (host === 'www.google.com' || host === 'google.com') &&
+      /^\/(accounts|signin|recaptcha|o\/oauth2)(\/|$)/.test(path)
+    ) {
+      return true;
+    }
+    if (host === 'facebook.com' || host.endsWith('.facebook.com')) {
+      if (
+        /^\/(login(\.php)?|oidc|oauth|checkpoint|two_step_verification|two_factor|auth_platform|privacy\/consent|fxcal|confirmemail\.php|recover)(\/|$)/.test(
+          path
+        ) ||
+        path.includes('/dialog/oauth')
+      ) {
+        return true;
+      }
+      if (typeof document.cookie === 'string' && !/(?:^|;\s*)c_user=\d+/.test(document.cookie) && !/^\/messages(\/|$)/.test(path)) {
+        return true;
+      }
+    }
+    if (host === 'instagram.com' || host.endsWith('.instagram.com')) {
+      if (
+        /^\/(accounts\/(login|signupviafb|fbsignup|emailsignup|onetap|password|profile_selection|confirm_phone|confirm_email|send_two_factor_login_sms)|auth_platform|oidc|oauth|fxcal|challenge|checkpoint|two_factor|two_step_verification)(\/|$)/.test(
+          path
+        )
+      ) {
+        return true;
+      }
+      if (typeof document.cookie === 'string' && !/(?:^|;\s*)ds_user_id=\d+/.test(document.cookie) && !/^\/direct(\/|$)/.test(path)) {
+        return true;
+      }
+    }
+    if (
+      (host === 'threads.net' || host.endsWith('.threads.net') || host === 'threads.com' || host.endsWith('.threads.com')) &&
+      /^\/(login|accounts\/login|oidc|oauth|fxcal|challenge|checkpoint|auth_platform)(\/|$)/.test(path)
+    ) {
+      return true;
+    }
+    if (
+      (host === 'tiktok.com' || host.endsWith('.tiktok.com') || host === 'tiktokv.com' || host.endsWith('.tiktokv.com')) &&
+      /^\/(passport|login|v2\/auth|auth|account\/login|account\/oauth)(\/|$)/.test(path)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
   }
-  const title = typeof detail.title === 'string' ? detail.title.slice(0, 500) : '';
-  const body = typeof detail.body === 'string' ? detail.body.slice(0, 2000) : '';
-  ipcRenderer.send('channel:notification', { title, body });
-});
+}
 
-installMainWorldNotificationBridge();
+if (!isAuthOrLoginContext()) {
+  window.addEventListener(CHANNEL_BRIDGE_EVENT, (event: Event) => {
+    const detail = (event as CustomEvent<{ title?: unknown; body?: unknown }>).detail;
+    if (!detail || typeof detail !== 'object') {
+      return;
+    }
+    const title = typeof detail.title === 'string' ? detail.title.slice(0, 500) : '';
+    const body = typeof detail.body === 'string' ? detail.body.slice(0, 2000) : '';
+    ipcRenderer.send('channel:notification', { title, body });
+  });
 
-if (document.readyState === 'loading') {
-  window.addEventListener('DOMContentLoaded', startUnreadMonitor, { once: true });
-} else {
-  startUnreadMonitor();
+  installMainWorldNotificationBridge();
+
+  if (document.readyState === 'loading') {
+    window.addEventListener('DOMContentLoaded', startUnreadMonitor, { once: true });
+  } else {
+    startUnreadMonitor();
+  }
 }

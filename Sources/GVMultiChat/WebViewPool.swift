@@ -91,20 +91,27 @@ final class WebViewPool {
 
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = SessionIdentity.websiteDataStore(for: account)
-        configuration.applicationNameForUserAgent = DesktopUserAgent.safariApplicationName
-        configuration.defaultWebpagePreferences.preferredContentMode = .desktop
-        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
-        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
-        configuration.preferences.isElementFullscreenEnabled = true
+        WebKitUIHelper.applyDesktopSafariDefaults(to: configuration)
         configuration.mediaTypesRequiringUserActionForPlayback = []
 
         let userContentController = WKUserContentController()
-        let userScript = WKUserScript(
+        // Run the DOM unread observer, conversation navigation helpers, and native message handler inside
+        // WebKit's isolated `.defaultClient` content world so webpages NEVER see `window.webkit.messageHandlers`
+        // or `window.__gv*` globals (matching native desktop Safari and preventing Meta/Instagram anti-bot blocks).
+        let clientBridgeScript = WKUserScript(
             source: WebViewScripts.bridgeScript(for: account.template),
             injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
+            forMainFrameOnly: false,
+            in: .defaultClient
         )
-        userContentController.addUserScript(userScript)
+        let pageNotificationShim = WKUserScript(
+            source: WebViewScripts.pageNotificationShimScript(for: account.template),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false,
+            in: .page
+        )
+        userContentController.addUserScript(clientBridgeScript)
+        userContentController.addUserScript(pageNotificationShim)
 
         var hasYouTubeEnhancerScript = false
         var hasYouTubeRuleList = false
@@ -126,9 +133,9 @@ final class WebViewPool {
             userContentController.add(compiledRuleList)
             hasYouTubeRuleList = true
         }
-
         userContentController.add(
             WeakScriptMessageHandler(coordinator),
+            contentWorld: .defaultClient,
             name: WebViewScripts.bridgeHandlerName
         )
         configuration.userContentController = userContentController
@@ -293,7 +300,8 @@ final class WebViewPool {
             entry.webView.uiDelegate = nil
             entry.webView.configuration.userContentController.removeAllContentRuleLists()
             entry.webView.configuration.userContentController.removeScriptMessageHandler(
-                forName: WebViewScripts.bridgeHandlerName
+                forName: WebViewScripts.bridgeHandlerName,
+                contentWorld: .defaultClient
             )
             entry.coordinator.teardown()
             entry.webView.removeFromSuperview()

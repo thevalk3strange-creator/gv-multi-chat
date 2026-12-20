@@ -46,7 +46,7 @@ export const CHANNEL_TEMPLATES: ChannelTemplate[] = [
     defaultColorHex: '#0084FF',
     shortBadgeText: 'MS',
     iconResourceName: 'messenger',
-    allowedHostSuffixes: ['messenger.com', 'facebook.com', 'fb.com']
+    allowedHostSuffixes: ['messenger.com', 'facebook.com', 'fb.com', 'fbsbx.com', 'facebook.net']
   },
   {
     id: 'lark',
@@ -146,7 +146,7 @@ export const CHANNEL_TEMPLATES: ChannelTemplate[] = [
     defaultColorHex: '#1877F2',
     shortBadgeText: 'FB',
     iconResourceName: 'facebook',
-    allowedHostSuffixes: ['facebook.com', 'fb.com', 'messenger.com']
+    allowedHostSuffixes: ['facebook.com', 'fb.com', 'messenger.com', 'fbsbx.com', 'facebook.net']
   },
   {
     id: 'instagram',
@@ -156,7 +156,7 @@ export const CHANNEL_TEMPLATES: ChannelTemplate[] = [
     defaultColorHex: '#E4405F',
     shortBadgeText: 'IG',
     iconResourceName: 'instagram',
-    allowedHostSuffixes: ['instagram.com', 'facebook.com', 'fb.com']
+    allowedHostSuffixes: ['instagram.com', 'facebook.com', 'fb.com', 'fbsbx.com', 'facebook.net']
   },
   {
     id: 'tiktok',
@@ -176,7 +176,7 @@ export const CHANNEL_TEMPLATES: ChannelTemplate[] = [
     defaultColorHex: '#FE2C55',
     shortBadgeText: 'TS',
     iconResourceName: 'tiktokShop',
-    allowedHostSuffixes: ['tiktok.com', 'tiktokglobalshop.com', 'tiktokshop.com']
+    allowedHostSuffixes: ['tiktok.com', 'tiktokglobalshop.com', 'tiktokshop.com', 'tiktokv.com']
   },
   {
     id: 'threads',
@@ -186,7 +186,7 @@ export const CHANNEL_TEMPLATES: ChannelTemplate[] = [
     defaultColorHex: '#101010',
     shortBadgeText: 'TH',
     iconResourceName: 'threads',
-    allowedHostSuffixes: ['threads.net', 'threads.com', 'instagram.com']
+    allowedHostSuffixes: ['threads.net', 'threads.com', 'instagram.com', 'facebook.com', 'fb.com', 'fbsbx.com', 'facebook.net']
   },
   {
     id: 'x',
@@ -236,7 +236,7 @@ export const CHANNEL_TEMPLATES: ChannelTemplate[] = [
     defaultColorHex: '#0081FB',
     shortBadgeText: 'MB',
     iconResourceName: 'metaBusiness',
-    allowedHostSuffixes: ['business.facebook.com', 'facebook.com', 'fb.com', 'instagram.com']
+    allowedHostSuffixes: ['business.facebook.com', 'facebook.com', 'fb.com', 'instagram.com', 'fbsbx.com', 'facebook.net']
   },
   {
     id: 'shopeeSeller',

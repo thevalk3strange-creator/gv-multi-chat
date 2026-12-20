@@ -111,4 +111,15 @@ describe('Channel catalog parity & URL validation', () => {
     expect(normalizeAccountUrl('mailto:test@example.com')).toBeNull();
     expect(normalizeAccountUrl('   ')).toBeNull();
   });
+
+  it('includes Meta SSO and sandboxed auth host suffixes across Meta channel families', () => {
+    for (const id of ['instagram', 'facebook', 'messenger', 'metaBusiness', 'threads'] as const) {
+      const tpl = getChannelTemplate(id);
+      expect(tpl.allowedHostSuffixes).toContain('facebook.com');
+      expect(tpl.allowedHostSuffixes).toContain('fb.com');
+      expect(tpl.allowedHostSuffixes).toContain('fbsbx.com');
+      expect(tpl.allowedHostSuffixes).toContain('facebook.net');
+    }
+    expect(getChannelTemplate('tiktokShop').allowedHostSuffixes).toContain('tiktokv.com');
+  });
 });
