@@ -34,7 +34,13 @@ final class AppViewModel {
     private(set) var notificationBridge: NotificationBridge!
 
     var accounts: [ChatAccount] = []
-    var selectedAccountID: UUID?
+    var selectedAccountID: UUID? {
+        didSet {
+            if oldValue != selectedAccountID {
+                syncBackgroundMediaStates()
+            }
+        }
+    }
     var unreadCounts: [UUID: Int] = [:]
     var navigationStates: [UUID: WebNavigationState] = [:]
     var popupStack: [PopupSession] = []
@@ -43,6 +49,8 @@ final class AppViewModel {
     var notificationSettingsIssue: NotificationSettingsIssue?
 
     var sidebarMode: SidebarMode
+    var autoPauseInactiveMedia: Bool
+    private(set) var isWindowHiddenOrMiniaturized: Bool = false
     var activePopup: PopupSession? {
         popupStack.last
     }
@@ -63,6 +71,7 @@ final class AppViewModel {
         self.accountStore = accountStore
         self.userDefaults = userDefaults
         self.sidebarMode = SidebarMode.load(from: userDefaults)
+        self.autoPauseInactiveMedia = BackgroundMediaPolicy.loadAutoPauseEnabled(from: userDefaults)
         self.webViewPool = WebViewPool()
         self.notificationBridge = NotificationBridge(
             onOpenNotification: { [weak self] payload in
@@ -191,6 +200,9 @@ final class AppViewModel {
                     self.unreadFallbackTasks.removeValue(forKey: id)?.cancel()
                     self.notificationBridge.resetAccountMonitor(accountID: id, clearHistory: false)
                 }
+            },
+            onPageNavigationReady: { [weak self] id in
+                self?.syncBackgroundMediaState(for: id)
             }
         )
     }
@@ -229,7 +241,8 @@ final class AppViewModel {
         template: ChannelTemplate,
         urlString: String,
         colorHex: String,
-        isMuted: Bool
+        isMuted: Bool,
+        allowBackgroundAudio: Bool = false
     ) {
         let normalizedURL = AccountURLValidator.normalizedURL(from: urlString)?.absoluteString
             ?? template.defaultURL.absoluteString
@@ -239,6 +252,7 @@ final class AppViewModel {
             urlString: normalizedURL,
             colorHex: colorHex,
             isMuted: isMuted,
+            allowBackgroundAudio: allowBackgroundAudio,
             sortOrder: accounts.count
         )
         accounts.append(newAccount)
@@ -252,7 +266,8 @@ final class AppViewModel {
         template: ChannelTemplate,
         urlString: String,
         colorHex: String,
-        isMuted: Bool
+        isMuted: Bool,
+        allowBackgroundAudio: Bool = false
     ) {
         guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
         let normalizedURL = AccountURLValidator.normalizedURL(from: urlString)?.absoluteString
@@ -265,9 +280,11 @@ final class AppViewModel {
         accounts[index].urlString = normalizedURL
         accounts[index].colorHex = colorHex
         accounts[index].isMuted = isMuted
+        accounts[index].allowBackgroundAudio = allowBackgroundAudio
 
         persistAccounts()
         webViewPool.updateAccountURLIfNeeded(for: accounts[index])
+        syncBackgroundMediaState(for: id)
         notificationBridge.updateDockBadge(totalUnread: totalUnreadCount)
     }
 
@@ -300,6 +317,69 @@ final class AppViewModel {
         accounts[index].isMuted.toggle()
         persistAccounts()
         notificationBridge.updateDockBadge(totalUnread: totalUnreadCount)
+    }
+
+    func toggleAutoPauseInactiveMedia() {
+        setAutoPauseInactiveMedia(!autoPauseInactiveMedia)
+    }
+
+    func setAutoPauseInactiveMedia(_ enabled: Bool) {
+        guard autoPauseInactiveMedia != enabled else { return }
+        autoPauseInactiveMedia = enabled
+        BackgroundMediaPolicy.saveAutoPauseEnabled(enabled, to: userDefaults)
+        syncBackgroundMediaStates()
+        showStatus(
+            enabled
+                ? "Auto-Pause Inactive Media enabled."
+                : "Auto-Pause Inactive Media disabled.",
+            isError: false
+        )
+    }
+
+    func toggleAllowBackgroundAudio(accountID: UUID) {
+        guard let index = accounts.firstIndex(where: { $0.id == accountID }) else { return }
+        accounts[index].allowBackgroundAudio.toggle()
+        persistAccounts()
+        syncBackgroundMediaState(for: accountID)
+        let account = accounts[index]
+        showStatus(
+            account.allowBackgroundAudio
+                ? "Background audio allowed for \(account.name)."
+                : "Auto-pause restored for \(account.name).",
+            isError: false
+        )
+    }
+
+    func updateWindowVisibilityForMedia() {
+        let mainWindows = NSApp.windows.filter { $0.canBecomeMain && !($0 is NSPanel) }
+        let allMiniaturized = !mainWindows.isEmpty && mainWindows.allSatisfy(\.isMiniaturized)
+        setWindowHiddenOrMiniaturized(NSApp.isHidden || allMiniaturized)
+    }
+
+    func setWindowHiddenOrMiniaturized(_ hidden: Bool) {
+        guard isWindowHiddenOrMiniaturized != hidden else { return }
+        isWindowHiddenOrMiniaturized = hidden
+        syncBackgroundMediaStates()
+    }
+
+    func syncBackgroundMediaStates() {
+        for account in accounts {
+            syncBackgroundMediaState(for: account.id)
+        }
+    }
+
+    func syncBackgroundMediaState(for accountID: UUID) {
+        guard let account = account(withID: accountID),
+              webViewPool.existingWebView(for: accountID) != nil else {
+            return
+        }
+        let shouldPause = BackgroundMediaPolicy.shouldPauseMedia(
+            for: account,
+            activeAccountID: selectedAccountID,
+            autoPauseInactiveMedia: autoPauseInactiveMedia,
+            isWindowHiddenOrMiniaturized: isWindowHiddenOrMiniaturized
+        )
+        webViewPool.applyBackgroundMediaState(for: accountID, paused: shouldPause)
     }
 
     func muteAccountFromNotification(accountID: UUID) {
@@ -1063,6 +1143,13 @@ final class AppViewModel {
     func runVerificationProbeIfRequested() {
         guard !didRunVerificationProbe else { return }
 
+        if let mediaPath = ProcessInfo.processInfo.environment["GVMULTICHAT_VERIFY_MEDIA_OUTPUT"],
+           !mediaPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            didRunVerificationProbe = true
+            runMediaAutoPauseVerificationProbe(outputPath: mediaPath)
+            return
+        }
+
         if let antiSpamPath = ProcessInfo.processInfo.environment["GVMULTICHAT_VERIFY_ANTISPAM_OUTPUT"],
            !antiSpamPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             didRunVerificationProbe = true
@@ -1623,6 +1710,217 @@ final class AppViewModel {
                 "unCenterDeliveredAfterFirst": newAfterFirst.count,
                 "unCenterDeliveredAfterChurn": newAfterChurn.count,
                 "unCenterDeliveredAfterSecond": newAfterSecond.count
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+            }
+        }
+    }
+
+    private func runMediaAutoPauseVerificationProbe(outputPath: String) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+
+            for _ in 0..<30 {
+                if self.allLoadedWebViews().count >= self.accounts.count {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+
+            // Ensure YouTube and SoundCloud accounts exist for live verification
+            if !self.accounts.contains(where: { $0.template == .youtube }) {
+                self.addAccount(
+                    name: "YouTube",
+                    template: .youtube,
+                    urlString: ChannelTemplate.youtube.defaultURL.absoluteString,
+                    colorHex: ChannelTemplate.youtube.defaultColorHex,
+                    isMuted: false,
+                    allowBackgroundAudio: false
+                )
+            }
+            if !self.accounts.contains(where: { $0.template == .soundcloud }) {
+                self.addAccount(
+                    name: "SoundCloud",
+                    template: .soundcloud,
+                    urlString: ChannelTemplate.soundcloud.defaultURL.absoluteString,
+                    colorHex: ChannelTemplate.soundcloud.defaultColorHex,
+                    isMuted: false,
+                    allowBackgroundAudio: false
+                )
+            }
+
+            guard let ytAccount = self.accounts.first(where: { $0.template == .youtube }),
+                  let scAccount = self.accounts.first(where: { $0.template == .soundcloud }),
+                  let chatAccount = self.accounts.first(where: { $0.template == .zalo }) ?? self.accounts.first else {
+                return
+            }
+
+            self.setAutoPauseInactiveMedia(true)
+            self.selectAccount(id: ytAccount.id)
+            let ytWebView = self.webViewForAccount(ytAccount)
+            let scWebView = self.webViewForAccount(scAccount)
+            let chatWebView = self.webViewForAccount(chatAccount)
+
+            let mediaHarnessHTML = """
+            <!doctype html>
+            <html>
+            <head><title>Media Harness</title></head>
+            <body>
+              <audio id="player" loop></audio>
+              <script>
+                (function() {
+                  // Generate a silent 1-second 8kHz mono PCM WAV in-memory so HTMLAudioElement plays natively offline
+                  var sampleRate = 8000;
+                  var numSamples = sampleRate;
+                  var buf = new ArrayBuffer(44 + numSamples * 2);
+                  var view = new DataView(buf);
+                  function writeStr(off, s) { for (var i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); }
+                  writeStr(0, 'RIFF');
+                  view.setUint32(4, 36 + numSamples * 2, true);
+                  writeStr(8, 'WAVE');
+                  writeStr(12, 'fmt ');
+                  view.setUint32(16, 16, true);
+                  view.setUint16(20, 1, true);
+                  view.setUint16(22, 1, true);
+                  view.setUint32(24, sampleRate, true);
+                  view.setUint32(28, sampleRate * 2, true);
+                  view.setUint16(32, 2, true);
+                  view.setUint16(34, 16, true);
+                  writeStr(36, 'data');
+                  view.setUint32(40, numSamples * 2, true);
+                  var blob = new Blob([buf], { type: 'audio/wav' });
+                  var audio = document.getElementById('player');
+                  audio.src = URL.createObjectURL(blob);
+                  window.__testCtx = new (window.AudioContext || window.webkitAudioContext)();
+                  window.__startMedia = function() {
+                    return Promise.all([
+                      audio.play().then(function() { return 'playing'; }).catch(function(e) { return 'blocked:' + e.name; }),
+                      window.__testCtx.resume().then(function() { return window.__testCtx.state; }).catch(function() { return 'err'; })
+                    ]);
+                  };
+                  window.__mediaState = function() {
+                    return {
+                      paused: audio.paused,
+                      bgFlag: Boolean(window.__gvMediaBackgroundPaused),
+                      audioCtxState: window.__testCtx ? window.__testCtx.state : 'none',
+                      fullscreenEnabled: Boolean(document.fullscreenEnabled || document.webkitFullscreenEnabled)
+                    };
+                  };
+                })();
+              </script>
+            </body>
+            </html>
+            """
+
+            let chatHarnessHTML = """
+            <!doctype html>
+            <html>
+            <head><title>Zalo</title></head>
+            <body>
+              <aside id="conv-list">
+                <div class="conv-item" data-id="conv-init">
+                  <div class="conv-item-title__name">Initial Chat</div>
+                  <div class="conv-item-body__main">Ready</div>
+                </div>
+              </aside>
+            </body>
+            </html>
+            """
+
+            ytWebView.stopLoading()
+            ytWebView.loadHTMLString(mediaHarnessHTML, baseURL: ytAccount.template.defaultURL)
+            scWebView.stopLoading()
+            scWebView.loadHTMLString(mediaHarnessHTML, baseURL: scAccount.template.defaultURL)
+            chatWebView.stopLoading()
+            chatWebView.loadHTMLString(chatHarnessHTML, baseURL: chatAccount.template.defaultURL)
+            try? await Task.sleep(for: .milliseconds(1000))
+
+            // 1. Start playback on active YouTube tab
+            _ = try? await ytWebView.evaluateJavaScript("window.__startMedia()")
+            try? await Task.sleep(for: .milliseconds(350))
+            let ytBeforeSwitch = (try? await ytWebView.evaluateJavaScript("window.__mediaState()") as? [String: Any]) ?? [:]
+
+            // 2. Switch to Zalo chat tab -> YouTube MUST pause immediately
+            self.selectAccount(id: chatAccount.id)
+            try? await Task.sleep(for: .milliseconds(450))
+            let ytAfterSwitch = (try? await ytWebView.evaluateJavaScript("window.__mediaState()") as? [String: Any]) ?? [:]
+
+            // Attempt background autoplay while inactive -> must remain paused
+            _ = try? await ytWebView.evaluateJavaScript("window.__startMedia()")
+            try? await Task.sleep(for: .milliseconds(250))
+            let ytAfterBgAutoplayAttempt = (try? await ytWebView.evaluateJavaScript("window.__mediaState()") as? [String: Any]) ?? [:]
+
+            // 3. Switch back to YouTube -> stays paused (does not auto-blast), bgFlag becomes false
+            self.selectAccount(id: ytAccount.id)
+            try? await Task.sleep(for: .milliseconds(350))
+            let ytAfterReturn = (try? await ytWebView.evaluateJavaScript("window.__mediaState()") as? [String: Any]) ?? [:]
+
+            // 4. Verify background Zalo chat tab STILL fires incoming DOM notification while Auto-Pause is ON
+            let baselineAccepted = self.notificationBridge.acceptedDeliveryRecords.filter { $0.accountID == chatAccount.id }.count
+            _ = try? await chatWebView.evaluateJavaScript("""
+            (function() {
+              var list = document.getElementById('conv-list');
+              var row = document.createElement('div');
+              row.className = 'conv-item unread';
+              row.setAttribute('data-id', 'conv-bg-media-test');
+              row.setAttribute('data-unread', 'true');
+              row.innerHTML = '<div class="conv-item-title__name">Khách Hàng Test</div>' +
+                '<div class="conv-item-body__main">Tin nhắn nền khi bật Auto-Pause Media</div>' +
+                '<span class="conv-unread">1</span>';
+              list.insertBefore(row, list.firstChild);
+            })();
+            """)
+            try? await Task.sleep(for: .milliseconds(1200))
+            let chatBgAcceptedDelta = self.notificationBridge.acceptedDeliveryRecords.filter { $0.accountID == chatAccount.id }.count - baselineAccepted
+
+            // 5. Enable Allow Background Audio on SoundCloud, play audio, switch to Zalo -> SoundCloud keeps playing!
+            self.selectAccount(id: scAccount.id)
+            try? await Task.sleep(for: .milliseconds(350))
+            self.toggleAllowBackgroundAudio(accountID: scAccount.id)
+            _ = try? await scWebView.evaluateJavaScript("window.__startMedia()")
+            try? await Task.sleep(for: .milliseconds(350))
+            let scBeforeSwitch = (try? await scWebView.evaluateJavaScript("window.__mediaState()") as? [String: Any]) ?? [:]
+
+            self.selectAccount(id: chatAccount.id)
+            try? await Task.sleep(for: .milliseconds(450))
+            let scAfterSwitchAllowed = (try? await scWebView.evaluateJavaScript("window.__mediaState()") as? [String: Any]) ?? [:]
+
+            // 6. Toggle Allow Background Audio OFF on SoundCloud while still on Zalo -> SoundCloud pauses immediately!
+            self.toggleAllowBackgroundAudio(accountID: scAccount.id)
+            try? await Task.sleep(for: .milliseconds(450))
+            let scAfterDisablingAllow = (try? await scWebView.evaluateJavaScript("window.__mediaState()") as? [String: Any]) ?? [:]
+
+            // 7. Turn global Auto-Pause OFF, start YouTube, switch to Zalo -> YouTube keeps playing!
+            self.setAutoPauseInactiveMedia(false)
+            self.selectAccount(id: ytAccount.id)
+            try? await Task.sleep(for: .milliseconds(350))
+            _ = try? await ytWebView.evaluateJavaScript("window.__startMedia()")
+            try? await Task.sleep(for: .milliseconds(350))
+            self.selectAccount(id: chatAccount.id)
+            try? await Task.sleep(for: .milliseconds(450))
+            let ytWhenGlobalOff = (try? await ytWebView.evaluateJavaScript("window.__mediaState()") as? [String: Any]) ?? [:]
+
+            // 8. Re-enable global Auto-Pause ON -> inactive YouTube pauses immediately!
+            self.setAutoPauseInactiveMedia(true)
+            try? await Task.sleep(for: .milliseconds(450))
+            let ytWhenGlobalReenabled = (try? await ytWebView.evaluateJavaScript("window.__mediaState()") as? [String: Any]) ?? [:]
+
+            let report: [String: Any] = [
+                "soundcloudIconExists": ChannelIconCatalog.iconURL(for: .soundcloud) != nil,
+                "youtubeFullscreenEnabled": (ytBeforeSwitch["fullscreenEnabled"] as? Bool) ?? false,
+                "ytPlayingBeforeSwitch": !((ytBeforeSwitch["paused"] as? Bool) ?? true),
+                "ytPausedAfterSwitch": (ytAfterSwitch["paused"] as? Bool) ?? false,
+                "ytBgFlagAfterSwitch": (ytAfterSwitch["bgFlag"] as? Bool) ?? false,
+                "ytPausedAfterBgAutoplayAttempt": (ytAfterBgAutoplayAttempt["paused"] as? Bool) ?? false,
+                "ytStaysPausedAfterReturn": (ytAfterReturn["paused"] as? Bool) ?? false,
+                "ytBgFlagClearedAfterReturn": !((ytAfterReturn["bgFlag"] as? Bool) ?? true),
+                "chatBackgroundNotificationDeliveredWhileAutoPauseOn": chatBgAcceptedDelta >= 1,
+                "scPlayingBeforeSwitch": !((scBeforeSwitch["paused"] as? Bool) ?? true),
+                "scStillPlayingWhenAllowBgAudioOn": !((scAfterSwitchAllowed["paused"] as? Bool) ?? true),
+                "scPausedWhenAllowBgAudioTurnedOff": (scAfterDisablingAllow["paused"] as? Bool) ?? false,
+                "ytStillPlayingWhenGlobalAutoPauseOff": !((ytWhenGlobalOff["paused"] as? Bool) ?? true),
+                "ytPausedWhenGlobalAutoPauseReenabled": (ytWhenGlobalReenabled["paused"] as? Bool) ?? false
             ]
             if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
                 try? data.write(to: URL(fileURLWithPath: outputPath), options: .atomic)

@@ -1,7 +1,10 @@
 import { Menu, type MenuItemConstructorOptions, app } from 'electron';
 import type { ShortcutAction } from './channelManager';
 
-export function buildApplicationMenu(onAction: (action: ShortcutAction) => void): Menu {
+export function buildApplicationMenu(
+  onAction: (action: ShortcutAction) => void,
+  options: { autoPauseInactiveMedia?: boolean } = {}
+): Menu {
   const isMac = process.platform === 'darwin';
 
   const accountSwitchItems: MenuItemConstructorOptions[] = Array.from({ length: 9 }, (_, idx) => {
@@ -95,6 +98,13 @@ export function buildApplicationMenu(onAction: (action: ShortcutAction) => void)
           label: 'Mute / Unmute Active Channel',
           accelerator: 'CommandOrControl+Shift+M',
           click: () => onAction({ type: 'toggleMute' })
+        },
+        {
+          label: 'Auto-Pause Inactive Media',
+          type: 'checkbox',
+          checked: options.autoPauseInactiveMedia !== false,
+          accelerator: 'CommandOrControl+Shift+P',
+          click: () => onAction({ type: 'toggleAutoPauseInactiveMedia' })
         },
         { type: 'separator' },
         ...accountSwitchItems

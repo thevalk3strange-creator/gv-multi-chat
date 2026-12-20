@@ -19,6 +19,7 @@ export type ChannelTemplateId =
   | 'threads'
   | 'x'
   | 'youtube'
+  | 'soundcloud'
   | 'metaBusiness'
   | 'shopeeSeller'
   | 'lazadaSeller'
@@ -47,6 +48,7 @@ export interface ChatAccount {
   urlString: string;
   colorHex: string;
   isMuted: boolean;
+  allowBackgroundAudio: boolean;
   sortOrder: number;
   createdAt: string;
 }
@@ -54,6 +56,7 @@ export interface ChatAccount {
 export interface AppConfig {
   sidebarCompact: boolean;
   selectedAccountId: string | null;
+  autoPauseInactiveMedia: boolean;
 }
 
 export interface WebNavigationState {
@@ -96,6 +99,7 @@ export interface AccountInputPayload {
   urlString: string;
   colorHex: string;
   isMuted: boolean;
+  allowBackgroundAudio: boolean;
 }
 
 export interface AccountUpdatePayload extends AccountInputPayload {
@@ -111,6 +115,7 @@ export interface RendererSnapshot {
   accounts: ChatAccount[];
   selectedAccountId: string | null;
   sidebarCompact: boolean;
+  autoPauseInactiveMedia: boolean;
   unreadCounts: Record<string, number>;
   totalUnread: number;
   navigationStates: Record<string, WebNavigationState>;
@@ -129,6 +134,8 @@ export interface GVMultiChatAPI {
   updateAccount(payload: AccountUpdatePayload): Promise<ChatAccount | null>;
   removeAccount(accountId: string): Promise<void>;
   toggleMute(accountId: string): Promise<void>;
+  toggleAllowBackgroundAudio(accountId: string): Promise<void>;
+  toggleAutoPauseInactiveMedia(): Promise<boolean>;
   moveAccount(accountId: string, offset: -1 | 1): Promise<void>;
   reorderAccount(sourceId: string, targetId: string): Promise<void>;
   reloadAccount(accountId: string, bypassCache?: boolean): Promise<void>;

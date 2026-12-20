@@ -60,6 +60,9 @@ public enum SidebarLayoutHelper {
         if account.isMuted {
             parts.append("[Muted]")
         }
+        if account.allowBackgroundAudio {
+            parts.append("[Background Audio]")
+        }
         return parts.joined(separator: " ")
     }
 }

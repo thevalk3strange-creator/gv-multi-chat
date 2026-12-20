@@ -33,6 +33,7 @@ enum WebKitUIHelper {
         configuration.defaultWebpagePreferences.preferredContentMode = .desktop
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        configuration.preferences.isElementFullscreenEnabled = true
     }
 
     static func preferredPopupSize(from features: WKWindowFeatures) -> CGSize {
@@ -444,6 +445,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     private let onOpenPopup: (UUID, WKWebView, CGSize) -> Void
     private let onStatusMessage: (String, Bool) -> Void
     private let onNavigationStateChange: (UUID, WebNavigationState) -> Void
+    private let onPageNavigationReady: (UUID) -> Void
 
     private weak var observedWebView: WKWebView?
     private var observations: [NSKeyValueObservation] = []
@@ -461,7 +463,8 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         onDomIncomingMessage: @escaping (UUID, IncomingDomMessageSignal) -> Void,
         onOpenPopup: @escaping (UUID, WKWebView, CGSize) -> Void,
         onStatusMessage: @escaping (String, Bool) -> Void,
-        onNavigationStateChange: @escaping (UUID, WebNavigationState) -> Void
+        onNavigationStateChange: @escaping (UUID, WebNavigationState) -> Void,
+        onPageNavigationReady: @escaping (UUID) -> Void = { _ in }
     ) {
         self.accountID = accountID
         self.accountProvider = accountProvider
@@ -472,6 +475,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         self.onOpenPopup = onOpenPopup
         self.onStatusMessage = onStatusMessage
         self.onNavigationStateChange = onNavigationStateChange
+        self.onPageNavigationReady = onPageNavigationReady
         super.init()
     }
 
@@ -671,6 +675,11 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             navState.lastError = nil
             onNavigationStateChange(accountID, navState)
         }
+        onPageNavigationReady(accountID)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        onPageNavigationReady(accountID)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

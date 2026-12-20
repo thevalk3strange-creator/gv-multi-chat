@@ -13,7 +13,7 @@ export const CHANNEL_CATEGORIES: ChannelCategoryInfo[] = [
 ];
 
 /**
- * Built-in 21 non-AI messaging, work, social, and seller channels + custom website preset.
+ * Built-in 22 non-AI messaging, work, social, media, and seller channels + custom website preset.
  * Lark intentionally uses the public `https://www.larksuite.com/messenger` entry point.
  */
 export const CHANNEL_TEMPLATES: ChannelTemplate[] = [
@@ -137,7 +137,7 @@ export const CHANNEL_TEMPLATES: ChannelTemplate[] = [
     allowedHostSuffixes: ['mail.google.com', 'accounts.google.com']
   },
 
-  // Popular Socials & Seller Hubs (10)
+  // Popular Socials & Seller Hubs (11)
   {
     id: 'facebook',
     category: 'socialAndSeller',
@@ -206,7 +206,17 @@ export const CHANNEL_TEMPLATES: ChannelTemplate[] = [
     defaultColorHex: '#FF0000',
     shortBadgeText: 'YT',
     iconResourceName: 'youtube',
-    allowedHostSuffixes: ['youtube.com', 'youtu.be', 'accounts.google.com']
+    allowedHostSuffixes: ['youtube.com', 'youtu.be', 'youtube-nocookie.com', 'accounts.google.com']
+  },
+  {
+    id: 'soundcloud',
+    category: 'socialAndSeller',
+    displayName: 'SoundCloud',
+    defaultUrl: 'https://soundcloud.com',
+    defaultColorHex: '#FF5500',
+    shortBadgeText: 'SC',
+    iconResourceName: 'soundcloud',
+    allowedHostSuffixes: ['soundcloud.com', 'sndcdn.com', 'accounts.google.com']
   },
   {
     id: 'metaBusiness',

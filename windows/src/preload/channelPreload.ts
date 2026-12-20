@@ -87,20 +87,250 @@ function installMainWorldNotificationBridge(): void {
       NativeNotification.prototype.removeEventListener = function () {};
       NativeNotification.prototype.dispatchEvent = function () { return false; };
       window.Notification = NativeNotification;
+
+      // Background Media Auto-Pause Controller (mirrors macOS WebViewScripts)
+      window.__gvMediaBackgroundPaused = Boolean(window.__gvMediaBackgroundPaused);
+      var trackedAudioContexts = [];
+      var suspendedByGvContexts = [];
+      var trackedMediaElements = [];
+      var trackedMediaSeen = typeof WeakSet === 'function' ? new WeakSet() : null;
+      var resumeInteractionAttached = false;
+
+      function trackMediaElement(el) {
+        if (!el) return;
+        if (trackedMediaSeen) {
+          if (trackedMediaSeen.has(el)) return;
+          trackedMediaSeen.add(el);
+        }
+        if (typeof WeakRef === 'function') {
+          trackedMediaElements.push(new WeakRef(el));
+          if (trackedMediaElements.length > 64) {
+            trackedMediaElements = trackedMediaElements.filter(function (ref) {
+              return Boolean(ref.deref());
+            });
+          }
+        } else {
+          if (trackedMediaElements.indexOf(el) === -1) {
+            if (trackedMediaElements.length >= 32) trackedMediaElements.shift();
+            trackedMediaElements.push(el);
+          }
+        }
+      }
+
+      function pauseTrackedMediaElements(stats) {
+        var alive = [];
+        for (var i = 0; i < trackedMediaElements.length; i++) {
+          var item = trackedMediaElements[i];
+          var el = (typeof WeakRef === 'function' && item instanceof WeakRef) ? item.deref() : item;
+          if (!el) continue;
+          alive.push(item);
+          try {
+            if (!el.paused) {
+              el.pause();
+              stats.pausedCount += 1;
+            }
+          } catch (_) {}
+        }
+        trackedMediaElements = alive;
+      }
+
+      function pruneClosedAudioContexts() {
+        trackedAudioContexts = trackedAudioContexts.filter(function (ctx) {
+          try { return ctx && ctx.state !== 'closed'; } catch (_) { return false; }
+        });
+        suspendedByGvContexts = suspendedByGvContexts.filter(function (ctx) {
+          try { return ctx && ctx.state !== 'closed'; } catch (_) { return false; }
+        });
+      }
+
+      function trackAudioContext(ctx) {
+        if (!ctx) return;
+        pruneClosedAudioContexts();
+        if (trackedAudioContexts.indexOf(ctx) === -1) {
+          if (trackedAudioContexts.length >= 24) {
+            trackedAudioContexts.shift();
+          }
+          trackedAudioContexts.push(ctx);
+        }
+        if (window.__gvMediaBackgroundPaused && typeof ctx.suspend === 'function') {
+          try {
+            if (ctx.state === 'running') {
+              ctx.suspend().catch(function () {});
+              if (suspendedByGvContexts.indexOf(ctx) === -1) {
+                suspendedByGvContexts.push(ctx);
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
+      function patchAudioContextConstructor(propName) {
+        try {
+          var OrigCtor = window[propName];
+          if (typeof OrigCtor !== 'function' || OrigCtor.__gvPatched) return;
+          if (OrigCtor.prototype && typeof OrigCtor.prototype.resume === 'function' && !OrigCtor.prototype.resume.__gvPatched) {
+            var origResume = OrigCtor.prototype.resume;
+            var wrappedResume = function () {
+              if (window.__gvMediaBackgroundPaused) {
+                return Promise.resolve();
+              }
+              return origResume.apply(this, arguments);
+            };
+            wrappedResume.__gvPatched = true;
+            OrigCtor.prototype.resume = wrappedResume;
+          }
+          if (typeof Proxy === 'function' && typeof Reflect === 'object') {
+            var Proxied = new Proxy(OrigCtor, {
+              construct: function (target, args, newTarget) {
+                var instance = Reflect.construct(target, args, newTarget);
+                trackAudioContext(instance);
+                return instance;
+              }
+            });
+            Proxied.__gvPatched = true;
+            window[propName] = Proxied;
+          }
+        } catch (_) {}
+      }
+
+      patchAudioContextConstructor('AudioContext');
+      if (typeof window.webkitAudioContext === 'function' && window.webkitAudioContext !== window.AudioContext) {
+        patchAudioContextConstructor('webkitAudioContext');
+      }
+
+      function resumeSuspendedAudioContexts() {
+        if (window.__gvMediaBackgroundPaused) return;
+        pruneClosedAudioContexts();
+        var toResume = suspendedByGvContexts.slice();
+        suspendedByGvContexts = [];
+        for (var i = 0; i < toResume.length; i++) {
+          var ctx = toResume[i];
+          try {
+            if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+              ctx.resume().catch(function () {});
+            }
+          } catch (_) {}
+        }
+      }
+
+      function attachResumeOnInteraction() {
+        if (resumeInteractionAttached || suspendedByGvContexts.length === 0) return;
+        resumeInteractionAttached = true;
+        function handleInteraction() {
+          resumeInteractionAttached = false;
+          try { window.removeEventListener('pointerdown', handleInteraction, true); } catch (_) {}
+          try { window.removeEventListener('keydown', handleInteraction, true); } catch (_) {}
+          resumeSuspendedAudioContexts();
+        }
+        try { window.addEventListener('pointerdown', handleInteraction, true); } catch (_) {}
+        try { window.addEventListener('keydown', handleInteraction, true); } catch (_) {}
+      }
+
+      if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype &&
+          typeof HTMLMediaElement.prototype.play === 'function' &&
+          !HTMLMediaElement.prototype.play.__gvPatched) {
+        try {
+          var origMediaPlay = HTMLMediaElement.prototype.play;
+          var origMediaPause = HTMLMediaElement.prototype.pause;
+          var wrappedPlay = function () {
+            if (window.__gvMediaBackgroundPaused) {
+              try {
+                if (typeof origMediaPause === 'function') {
+                  origMediaPause.call(this);
+                }
+              } catch (_) {}
+              var err = typeof DOMException === 'function'
+                ? new DOMException('Background media playback paused by GV MultiChat', 'NotAllowedError')
+                : new Error('Background media playback paused by GV MultiChat');
+              return Promise.reject(err);
+            }
+            trackMediaElement(this);
+            resumeSuspendedAudioContexts();
+            return origMediaPlay.apply(this, arguments);
+          };
+          wrappedPlay.__gvPatched = true;
+          HTMLMediaElement.prototype.play = wrappedPlay;
+        } catch (_) {}
+      }
+
+      function pauseMediaElementsInRoot(root, stats) {
+        if (!root || typeof root.querySelectorAll !== 'function') return;
+        var mediaNodes = root.querySelectorAll('video, audio');
+        for (var i = 0; i < mediaNodes.length; i++) {
+          var el = mediaNodes[i];
+          stats.mediaCount += 1;
+          try {
+            if (!el.paused) {
+              el.pause();
+              stats.pausedCount += 1;
+            }
+          } catch (_) {}
+        }
+        var allEls = root.querySelectorAll('*');
+        for (var j = 0; j < allEls.length; j++) {
+          if (allEls[j].shadowRoot) {
+            pauseMediaElementsInRoot(allEls[j].shadowRoot, stats);
+          }
+        }
+      }
+
+      window.__gvSetBackgroundMediaPaused = function (shouldPause) {
+        var paused = Boolean(shouldPause);
+        window.__gvMediaBackgroundPaused = paused;
+        var stats = { paused: paused, mediaCount: 0, pausedCount: 0, suspendedContextsCount: 0 };
+
+        if (paused) {
+          if (typeof document !== 'undefined') {
+            pauseMediaElementsInRoot(document, stats);
+          }
+          pauseTrackedMediaElements(stats);
+          pruneClosedAudioContexts();
+          for (var c = 0; c < trackedAudioContexts.length; c++) {
+            var ctx = trackedAudioContexts[c];
+            try {
+              if (ctx && ctx.state === 'running' && typeof ctx.suspend === 'function') {
+                ctx.suspend().catch(function () {});
+                if (suspendedByGvContexts.indexOf(ctx) === -1) {
+                  suspendedByGvContexts.push(ctx);
+                }
+                stats.suspendedContextsCount += 1;
+              }
+            } catch (_) {}
+          }
+        } else {
+          attachResumeOnInteraction();
+        }
+        return stats;
+      };
     })();
   `;
   void webFrame.executeJavaScript(script, true).catch(() => {});
+}
+
+function isMediaOnlyHost(): boolean {
+  try {
+    const host = (window.location.hostname || '').toLowerCase();
+    return (
+      host === 'youtube.com' ||
+      host.endsWith('.youtube.com') ||
+      host === 'soundcloud.com' ||
+      host.endsWith('.soundcloud.com')
+    );
+  } catch {
+    return false;
+  }
 }
 
 function startUnreadMonitor(): void {
   let lastTitle = '';
   let lastDomCount = -1;
   let scheduled = false;
+  const mediaOnly = isMediaOnlyHost();
 
   const reportUnread = () => {
     scheduled = false;
     const title = document.title || '';
-    const domCount = scanDomUnreadCount();
+    const domCount = mediaOnly ? 0 : scanDomUnreadCount();
     if (title !== lastTitle || domCount !== lastDomCount) {
       lastTitle = title;
       lastDomCount = domCount;
@@ -130,14 +360,16 @@ function startUnreadMonitor(): void {
     });
   }
 
-  if (document.body) {
+  if (!mediaOnly && document.body) {
     new MutationObserver(scheduleReport).observe(document.body, {
       childList: true,
       subtree: true
     });
   }
 
-  setInterval(reportUnread, 4000);
+  if (!mediaOnly) {
+    setInterval(reportUnread, 4000);
+  }
   reportUnread();
 }
 

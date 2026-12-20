@@ -21,6 +21,7 @@ const EXPECTED_ICONS = [
   'pancake.png',
   'shopeeSeller.png',
   'slack.png',
+  'soundcloud.png',
   'teams.png',
   'telegram.png',
   'threads.png',

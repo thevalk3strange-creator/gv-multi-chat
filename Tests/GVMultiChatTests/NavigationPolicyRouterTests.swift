@@ -153,4 +153,26 @@ struct NavigationPolicyRouterTests {
             }
         }
     }
+
+    @Test("SoundCloud supports native, Google, Apple, and Facebook OAuth popups while escaping external links")
+    func soundcloudOAuthAndNavigationRouting() {
+        let soundcloud = ChatAccount(name: "SoundCloud", template: .soundcloud)
+        let authURLs = [
+            URL(string: "https://secure.soundcloud.com/connect")!,
+            URL(string: "https://soundcloud.com/signin")!,
+            URL(string: "https://accounts.google.com/o/oauth2/v2/auth")!,
+            URL(string: "https://appleid.apple.com/auth/authorize")!,
+            URL(string: "https://idmsa.apple.com/appleauth/auth/signin")!,
+            URL(string: "https://www.facebook.com/v18.0/dialog/oauth")!
+        ]
+
+        for url in authURLs {
+            #expect(NavigationPolicyRouter.route(url: url, for: soundcloud, isNewWindow: true) == .openPopup)
+            #expect(NavigationPolicyRouter.routeInPopup(url: url, for: soundcloud, isMainFrame: true) == .allowInApp)
+        }
+
+        let external = URL(string: "https://bandcamp.example.com/merch")!
+        #expect(NavigationPolicyRouter.route(url: external, for: soundcloud, isNewWindow: true) == .openExternalBrowser)
+        #expect(NavigationPolicyRouter.routeInPopup(url: external, for: soundcloud, isMainFrame: true) == .openExternalBrowser)
+    }
 }

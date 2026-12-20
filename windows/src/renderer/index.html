@@ -92,6 +92,20 @@
         <div id="status-pill" class="status-pill hidden" role="status" aria-live="polite"></div>
 
         <div class="toolbar-actions">
+          <button
+            id="btn-auto-pause"
+            class="icon-btn active"
+            type="button"
+            title="Auto-Pause Inactive Media: ON (Ctrl+Shift+P)"
+            aria-label="Toggle Auto-Pause Inactive Media"
+            aria-pressed="true"
+          >
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4" />
+              <line x1="6.3" y1="5.3" x2="6.3" y2="10.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+              <line x1="9.7" y1="5.3" x2="9.7" y2="10.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+          </button>
           <button id="btn-mute" class="icon-btn" type="button" title="Mute / Unmute Notifications (Ctrl+Shift+M)" aria-label="Toggle Mute">
             <svg id="icon-bell" width="15" height="15" viewBox="0 0 16 16" fill="none">
               <path d="M4.2 6.8a3.8 3.8 0 0 1 7.6 0c0 2.5.9 3.7 1.4 4.2H2.8c.5-.5 1.4-1.7 1.4-4.2ZM6.6 12.8a1.6 1.6 0 0 0 2.8 0" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
@@ -199,6 +213,11 @@
         <label class="checkbox-row">
           <input id="account-muted" type="checkbox" />
           <span>Mute desktop notifications</span>
+        </label>
+
+        <label class="checkbox-row" title="Keep music or audio playing when leaving this tab (e.g. SoundCloud), even when Auto-Pause Inactive Media is enabled.">
+          <input id="account-allow-bg-audio" type="checkbox" />
+          <span>Allow background audio when switching tabs</span>
         </label>
 
         <div id="editor-error" class="form-error hidden"></div>

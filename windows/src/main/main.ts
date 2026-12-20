@@ -60,7 +60,11 @@ let accountStore: AccountStore;
 let channelManager: ChannelManager;
 let notificationBridge: NotificationBridge;
 let accounts: ChatAccount[] = [];
-let appConfig: AppConfig = { sidebarCompact: false, selectedAccountId: null };
+let appConfig: AppConfig = {
+  sidebarCompact: false,
+  selectedAccountId: null,
+  autoPauseInactiveMedia: true
+};
 let iconUrlMap: Record<string, string> = {};
 
 function resolveAssetsDir(): string {
@@ -119,6 +123,7 @@ function buildSnapshot(): RendererSnapshot {
     accounts: accounts.map((a) => ({ ...a })),
     selectedAccountId: appConfig.selectedAccountId,
     sidebarCompact: appConfig.sidebarCompact,
+    autoPauseInactiveMedia: appConfig.autoPauseInactiveMedia,
     unreadCounts: channelManager.getUnreadCounts(),
     totalUnread: computeTotalUnread(),
     navigationStates: channelManager.getNavigationStates(),
@@ -228,7 +233,47 @@ function handleShortcutCommand(action: ShortcutAction): void {
       }
       break;
     }
+    case 'toggleAutoPauseInactiveMedia': {
+      toggleAutoPauseInactiveMedia();
+      break;
+    }
   }
+}
+
+function toggleAutoPauseInactiveMedia(): boolean {
+  appConfig.autoPauseInactiveMedia = !appConfig.autoPauseInactiveMedia;
+  accountStore.saveConfig(appConfig);
+  channelManager.setAutoPauseInactiveMedia(appConfig.autoPauseInactiveMedia);
+  Menu.setApplicationMenu(
+    buildApplicationMenu(handleShortcutCommand, {
+      autoPauseInactiveMedia: appConfig.autoPauseInactiveMedia
+    })
+  );
+  broadcastState();
+  sendStatusBanner(
+    appConfig.autoPauseInactiveMedia
+      ? 'Auto-Pause Inactive Media enabled.'
+      : 'Auto-Pause Inactive Media disabled.',
+    false
+  );
+  return appConfig.autoPauseInactiveMedia;
+}
+
+function toggleAllowBackgroundAudioById(accountId: string): void {
+  const target = accounts.find((acc) => acc.id === accountId);
+  if (!target) {
+    return;
+  }
+  target.allowBackgroundAudio = !target.allowBackgroundAudio;
+  accountStore.saveAccounts(accounts);
+  channelManager.syncBackgroundMediaStateForAccount(accountId);
+  broadcastState();
+  sendStatusBanner(
+    target.allowBackgroundAudio
+      ? `Background audio allowed for ${target.name}.`
+      : `Auto-pause restored for ${target.name}.`,
+    false
+  );
 }
 
 function toggleMuteById(accountId: string): void {
@@ -321,13 +366,15 @@ function validateAccountInput(raw: unknown): AccountInputPayload {
     template.defaultColorHex
   );
   const isMuted = Boolean(obj.isMuted);
+  const allowBackgroundAudio = Boolean(obj.allowBackgroundAudio);
 
   return {
     name,
     template: template.id,
     urlString: parsedUrl.toString(),
     colorHex,
-    isMuted
+    isMuted,
+    allowBackgroundAudio
   };
 }
 
@@ -358,6 +405,10 @@ function showAccountContextMenu(accountId: string): void {
     {
       label: account.isMuted ? 'Unmute Notifications' : 'Mute Notifications',
       click: () => toggleMuteById(account.id)
+    },
+    {
+      label: account.allowBackgroundAudio ? 'Pause Media When Inactive' : 'Allow Background Audio',
+      click: () => toggleAllowBackgroundAudioById(account.id)
     },
     {
       label: 'Edit Account...',
@@ -484,6 +535,7 @@ function registerIpcHandlers(): void {
       urlString: input.urlString,
       colorHex: input.colorHex,
       isMuted: input.isMuted,
+      allowBackgroundAudio: input.allowBackgroundAudio,
       sortOrder: accounts.length,
       createdAt: new Date().toISOString()
     };
@@ -517,9 +569,11 @@ function registerIpcHandlers(): void {
     existing.urlString = input.urlString;
     existing.colorHex = input.colorHex;
     existing.isMuted = input.isMuted;
+    existing.allowBackgroundAudio = input.allowBackgroundAudio;
 
     accountStore.saveAccounts(accounts);
     channelManager.updateAccountUrlIfChanged(existing, previousUrl);
+    channelManager.syncBackgroundMediaStateForAccount(existing.id);
     broadcastState();
     return { ...existing };
   });
@@ -538,6 +592,19 @@ function registerIpcHandlers(): void {
       throw new Error('Invalid accountId');
     }
     toggleMuteById(rawAccountId);
+  });
+
+  ipcMain.handle('accounts:toggleAllowBackgroundAudio', (event, rawAccountId: unknown) => {
+    assertShellSender(event);
+    if (typeof rawAccountId !== 'string') {
+      throw new Error('Invalid accountId');
+    }
+    toggleAllowBackgroundAudioById(rawAccountId);
+  });
+
+  ipcMain.handle('app:toggleAutoPauseInactiveMedia', (event) => {
+    assertShellSender(event);
+    return toggleAutoPauseInactiveMedia();
   });
 
   ipcMain.handle('accounts:move', (event, rawAccountId: unknown, rawOffset: unknown) => {
@@ -693,7 +760,20 @@ function createMainWindow(): void {
   mainWindow.on('resize', () => updateChannelLayout());
   mainWindow.on('maximize', () => updateChannelLayout());
   mainWindow.on('unmaximize', () => updateChannelLayout());
-  mainWindow.on('restore', () => updateChannelLayout());
+  mainWindow.on('minimize', () => {
+    channelManager.setWindowHiddenOrMinimized(true);
+  });
+  mainWindow.on('hide', () => {
+    channelManager.setWindowHiddenOrMinimized(true);
+  });
+  mainWindow.on('restore', () => {
+    channelManager.setWindowHiddenOrMinimized(false);
+    updateChannelLayout();
+  });
+  mainWindow.on('show', () => {
+    channelManager.setWindowHiddenOrMinimized(false);
+    updateChannelLayout();
+  });
 
   mainWindow.on('closed', () => {
     mainWindow = null;
@@ -760,6 +840,7 @@ if (gotSingleInstanceLock) {
     });
 
     app.userAgentFallback = channelManager.getDesktopUserAgent();
+    channelManager.setAutoPauseInactiveMedia(appConfig.autoPauseInactiveMedia);
 
     notificationBridge = new NotificationBridge({
       getMainWindow: () => mainWindow,
@@ -788,7 +869,11 @@ if (gotSingleInstanceLock) {
       }
     });
 
-    Menu.setApplicationMenu(buildApplicationMenu(handleShortcutCommand));
+    Menu.setApplicationMenu(
+      buildApplicationMenu(handleShortcutCommand, {
+        autoPauseInactiveMedia: appConfig.autoPauseInactiveMedia
+      })
+    );
     registerIpcHandlers();
     createMainWindow();
 

@@ -13,6 +13,10 @@ import {
 import { normalizeAccountUrl } from '../shared/channels';
 import { uniqueDownloadPath } from '../shared/downloadResolver';
 import {
+  buildBackgroundMediaPauseScript,
+  shouldPauseAccountMedia
+} from '../shared/mediaPolicy';
+import {
   isSafeExternalUrl,
   isTrustedChannelOrigin,
   routeInPopup,
@@ -40,7 +44,8 @@ export type ShortcutAction =
   | { type: 'toggleSidebar' }
   | { type: 'goBack' }
   | { type: 'goForward' }
-  | { type: 'toggleMute' };
+  | { type: 'toggleMute' }
+  | { type: 'toggleAutoPauseInactiveMedia' };
 
 interface LayoutBounds {
   sidebarWidth: number;
@@ -74,6 +79,9 @@ export class ChannelManager {
   private readonly mediaPermissionCache = new Map<string, boolean>();
 
   private activeAccountId: string | null = null;
+  private htmlFullscreenAccountId: string | null = null;
+  private autoPauseInactiveMedia = true;
+  private isWindowHiddenOrMinimized = false;
   private modalOpen = false;
   private layout: LayoutBounds = { sidebarWidth: 240, toolbarHeight: 48 };
   private readonly desktopUserAgent: string;
@@ -129,12 +137,73 @@ export class ChannelManager {
   }
 
   public selectAccount(account: ChatAccount | undefined): void {
-    this.activeAccountId = account?.id ?? null;
+    const nextId = account?.id ?? null;
+    if (this.htmlFullscreenAccountId && this.htmlFullscreenAccountId !== nextId) {
+      this.htmlFullscreenAccountId = null;
+    }
+    this.activeAccountId = nextId;
     if (account && !this.views.has(account.id)) {
       this.createViewForAccount(account);
     }
     this.syncVisibility();
     this.layoutActiveView();
+    this.syncBackgroundMediaStates();
+  }
+
+  public setAutoPauseInactiveMedia(enabled: boolean): void {
+    this.autoPauseInactiveMedia = Boolean(enabled);
+    this.syncBackgroundMediaStates();
+  }
+
+  public setWindowHiddenOrMinimized(hidden: boolean): void {
+    const next = Boolean(hidden);
+    if (this.isWindowHiddenOrMinimized === next) {
+      return;
+    }
+    this.isWindowHiddenOrMinimized = next;
+    this.syncBackgroundMediaStates();
+  }
+
+  public syncBackgroundMediaStates(): void {
+    for (const accountId of this.views.keys()) {
+      this.syncBackgroundMediaStateForAccount(accountId);
+    }
+  }
+
+  public syncBackgroundMediaStateForAccount(accountId: string): void {
+    const view = this.views.get(accountId);
+    const account = this.callbacks.getAccount(accountId);
+    if (!view || view.webContents.isDestroyed() || !account) {
+      return;
+    }
+
+    const paused = shouldPauseAccountMedia({
+      account,
+      activeAccountId: this.activeAccountId,
+      autoPauseInactiveMedia: this.autoPauseInactiveMedia,
+      isWindowHiddenOrMinimized: this.isWindowHiddenOrMinimized
+    });
+
+    const wc = view.webContents;
+    try {
+      wc.setAudioMuted(paused);
+    } catch {
+      // Ignore if WebContents is tearing down.
+    }
+
+    const script = buildBackgroundMediaPauseScript(paused);
+    try {
+      const frames = wc.mainFrame?.framesInSubtree;
+      if (Array.isArray(frames) && frames.length > 0) {
+        for (const frame of frames) {
+          void frame.executeJavaScript(script, true).catch(() => {});
+        }
+      } else {
+        void wc.executeJavaScript(script, true).catch(() => {});
+      }
+    } catch {
+      void wc.executeJavaScript(script, true).catch(() => {});
+    }
   }
 
   public updateAccountUrlIfChanged(account: ChatAccount, previousUrlString: string): void {
@@ -215,6 +284,9 @@ export class ChannelManager {
   public async removeAccount(accountId: string, clearSessionData: boolean): Promise<void> {
     if (this.activeAccountId === accountId) {
       this.activeAccountId = null;
+    }
+    if (this.htmlFullscreenAccountId === accountId) {
+      this.htmlFullscreenAccountId = null;
     }
 
     const popups = this.popupsByAccount.get(accountId);
@@ -482,10 +554,10 @@ export class ChannelManager {
       if (!account) {
         return false;
       }
-      if (permission === 'notifications') {
+      if (permission === 'notifications' || permission === 'fullscreen' || permission === 'mediaKeySystem') {
         return isTrustedChannelOrigin(requestingOrigin, account);
       }
-      if (permission === 'media' || permission === 'mediaKeySystem' || permission === 'fullscreen') {
+      if (permission === 'media') {
         const key = `${accountId}|${requestingOrigin}|${permission}`;
         return this.mediaPermissionCache.get(key) ?? false;
       }
@@ -500,7 +572,12 @@ export class ChannelManager {
         return;
       }
 
-      if (permission === 'notifications' || permission === 'fullscreen' || permission === 'clipboard-sanitized-write') {
+      if (
+        permission === 'notifications' ||
+        permission === 'fullscreen' ||
+        permission === 'mediaKeySystem' ||
+        permission === 'clipboard-sanitized-write'
+      ) {
         callback(true);
         return;
       }
@@ -588,6 +665,26 @@ export class ChannelManager {
 
     wc.on('did-navigate-in-page', (_event, url) => {
       emitNav({ currentUrl: url });
+    });
+
+    wc.on('dom-ready', () => {
+      this.syncBackgroundMediaStateForAccount(accountId);
+    });
+
+    wc.on('did-finish-load', () => {
+      this.syncBackgroundMediaStateForAccount(accountId);
+    });
+
+    wc.on('enter-html-full-screen', () => {
+      this.htmlFullscreenAccountId = accountId;
+      this.layoutActiveView();
+    });
+
+    wc.on('leave-html-full-screen', () => {
+      if (this.htmlFullscreenAccountId === accountId) {
+        this.htmlFullscreenAccountId = null;
+        this.layoutActiveView();
+      }
     });
 
     wc.on('did-fail-load', (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
@@ -752,6 +849,11 @@ export class ChannelManager {
       if (key === 'm' && input.shift) {
         event.preventDefault();
         this.callbacks.onShortcutCommand({ type: 'toggleMute' });
+        return;
+      }
+      if (key === 'p' && input.shift) {
+        event.preventDefault();
+        this.callbacks.onShortcutCommand({ type: 'toggleAutoPauseInactiveMedia' });
       }
     });
   }
@@ -784,6 +886,10 @@ export class ChannelManager {
       return;
     }
     const [width, height] = win.getContentSize();
+    if (this.htmlFullscreenAccountId === this.activeAccountId) {
+      activeView.setBounds({ x: 0, y: 0, width: Math.max(0, width), height: Math.max(0, height) });
+      return;
+    }
     const x = Math.max(0, Math.round(this.layout.sidebarWidth));
     const y = Math.max(0, Math.round(this.layout.toolbarHeight));
     const viewWidth = Math.max(0, width - x);
