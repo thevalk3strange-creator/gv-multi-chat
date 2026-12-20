@@ -302,6 +302,51 @@ function installMainWorldNotificationBridge(): void {
         }
         return stats;
       };
+
+      function isMediaElementActivelyPlaying(el) {
+        if (!el) return false;
+        try {
+          return !el.paused && !el.ended && (el.readyState === undefined || el.readyState > 0);
+        } catch (_) {
+          return false;
+        }
+      }
+
+      function hasPlayingMediaInRoot(root) {
+        if (!root || typeof root.querySelectorAll !== 'function') return false;
+        var mediaNodes = root.querySelectorAll('video, audio');
+        for (var i = 0; i < mediaNodes.length; i++) {
+          if (isMediaElementActivelyPlaying(mediaNodes[i])) {
+            return true;
+          }
+        }
+        var allEls = root.querySelectorAll('*');
+        for (var j = 0; j < allEls.length; j++) {
+          if (allEls[j].shadowRoot && hasPlayingMediaInRoot(allEls[j].shadowRoot)) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      window.__gvIsPlayingMedia = function () {
+        if (typeof document !== 'undefined' && hasPlayingMediaInRoot(document)) {
+          return true;
+        }
+        var alive = [];
+        var trackedPlaying = false;
+        for (var i = 0; i < trackedMediaElements.length; i++) {
+          var item = trackedMediaElements[i];
+          var el = (typeof WeakRef === 'function' && item instanceof WeakRef) ? item.deref() : item;
+          if (!el) continue;
+          alive.push(item);
+          if (!trackedPlaying && isMediaElementActivelyPlaying(el)) {
+            trackedPlaying = true;
+          }
+        }
+        trackedMediaElements = alive;
+        return trackedPlaying;
+      };
     })();
   `;
   void webFrame.executeJavaScript(script, true).catch(() => {});
@@ -321,56 +366,138 @@ function isMediaOnlyHost(): boolean {
   }
 }
 
+function isNonChatHeavyHost(): boolean {
+  if (isMediaOnlyHost()) {
+    return true;
+  }
+  try {
+    const host = (window.location.hostname || '').toLowerCase();
+    const heavySuffixes = [
+      'tiktok.com',
+      'instagram.com',
+      'threads.net',
+      'threads.com',
+      'x.com',
+      'twitter.com',
+      'mail.google.com'
+    ];
+    for (const suffix of heavySuffixes) {
+      if (host === suffix || host.endsWith(`.${suffix}`)) {
+        return true;
+      }
+    }
+    if (host === 'facebook.com' || host === 'www.facebook.com' || host === 'm.facebook.com') {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+let domObserverOverride: boolean | null = null;
+let bodyMutationObserver: MutationObserver | null = null;
+let pollIntervalId: ReturnType<typeof setInterval> | null = null;
+let scheduledReportTimer: ReturnType<typeof setTimeout> | null = null;
+let monitorStarted = false;
+let lastReportedTitle = '';
+let lastReportedDomCount = -1;
+
+function isDomUnreadObserverActive(): boolean {
+  if (domObserverOverride === false) {
+    return false;
+  }
+  if (isMediaOnlyHost()) {
+    return false;
+  }
+  if (domObserverOverride === true) {
+    return true;
+  }
+  return !isNonChatHeavyHost();
+}
+
+function reportUnreadNow(): void {
+  scheduledReportTimer = null;
+  const title = document.title || '';
+  const domCount = isDomUnreadObserverActive() ? scanDomUnreadCount() : 0;
+  if (title !== lastReportedTitle || domCount !== lastReportedDomCount) {
+    lastReportedTitle = title;
+    lastReportedDomCount = domCount;
+    ipcRenderer.send('channel:unread', { title, domCount });
+  }
+}
+
+function scheduleUnreadReport(): void {
+  if (scheduledReportTimer !== null) {
+    return;
+  }
+  scheduledReportTimer = setTimeout(reportUnreadNow, 750);
+}
+
+function stopBodyUnreadObserver(): void {
+  if (bodyMutationObserver) {
+    bodyMutationObserver.disconnect();
+    bodyMutationObserver = null;
+  }
+  if (pollIntervalId !== null) {
+    clearInterval(pollIntervalId);
+    pollIntervalId = null;
+  }
+}
+
+function syncBodyUnreadObserver(): void {
+  if (!isDomUnreadObserverActive()) {
+    stopBodyUnreadObserver();
+    return;
+  }
+  if (!bodyMutationObserver && document.body) {
+    bodyMutationObserver = new MutationObserver(scheduleUnreadReport);
+    bodyMutationObserver.observe(document.body, {
+      childList: true,
+      subtree: true
+    });
+  }
+  if (pollIntervalId === null) {
+    pollIntervalId = setInterval(reportUnreadNow, 4000);
+  }
+}
+
+ipcRenderer.on('channel:setDomObserver', (_event, enabled: unknown) => {
+  domObserverOverride = Boolean(enabled);
+  if (!monitorStarted) {
+    return;
+  }
+  if (!isDomUnreadObserverActive()) {
+    stopBodyUnreadObserver();
+    if (scheduledReportTimer !== null) {
+      clearTimeout(scheduledReportTimer);
+      scheduledReportTimer = null;
+    }
+  } else {
+    syncBodyUnreadObserver();
+    reportUnreadNow();
+  }
+});
+
 function startUnreadMonitor(): void {
-  let lastTitle = '';
-  let lastDomCount = -1;
-  let scheduled = false;
-  const mediaOnly = isMediaOnlyHost();
-
-  const reportUnread = () => {
-    scheduled = false;
-    const title = document.title || '';
-    const domCount = mediaOnly ? 0 : scanDomUnreadCount();
-    if (title !== lastTitle || domCount !== lastDomCount) {
-      lastTitle = title;
-      lastDomCount = domCount;
-      ipcRenderer.send('channel:unread', { title, domCount });
-    }
-  };
-
-  const scheduleReport = () => {
-    if (scheduled) {
-      return;
-    }
-    scheduled = true;
-    setTimeout(reportUnread, 750);
-  };
+  monitorStarted = true;
 
   const titleEl = document.querySelector('title');
   if (titleEl) {
-    new MutationObserver(scheduleReport).observe(titleEl, {
+    new MutationObserver(scheduleUnreadReport).observe(titleEl, {
       childList: true,
       characterData: true,
       subtree: true
     });
   } else if (document.head) {
-    new MutationObserver(scheduleReport).observe(document.head, {
+    new MutationObserver(scheduleUnreadReport).observe(document.head, {
       childList: true,
       subtree: true
     });
   }
 
-  if (!mediaOnly && document.body) {
-    new MutationObserver(scheduleReport).observe(document.body, {
-      childList: true,
-      subtree: true
-    });
-  }
-
-  if (!mediaOnly) {
-    setInterval(reportUnread, 4000);
-  }
-  reportUnread();
+  syncBodyUnreadObserver();
+  reportUnreadNow();
 }
 
 const AUTH_EXACT_HOSTS = new Set([

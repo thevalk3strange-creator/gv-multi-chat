@@ -17,6 +17,7 @@ function makeAccount(overrides: Partial<ChatAccount> = {}): ChatAccount {
     isMuted: false,
     allowBackgroundAudio: false,
     adBlockEnabled: false,
+    keepAliveInBackground: false,
     sortOrder: 0,
     createdAt: '2026-01-01T00:00:00.000Z',
     ...overrides

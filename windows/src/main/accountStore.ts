@@ -10,6 +10,11 @@ import {
   normalizeHexColor,
   supportsYouTubeAdBlock
 } from '../shared/channels';
+import {
+  DEFAULT_IDLE_SLEEP_TIMEOUT_MINUTES,
+  defaultKeepAliveForTemplate,
+  sanitizeIdleSleepTimeoutMinutes
+} from '../shared/idleSleepPolicy';
 import type { AppConfig, ChatAccount } from '../shared/types';
 
 export interface AccountLoadResult {
@@ -21,7 +26,9 @@ export interface AccountLoadResult {
 const DEFAULT_CONFIG: AppConfig = {
   sidebarCompact: false,
   selectedAccountId: null,
-  autoPauseInactiveMedia: true
+  autoPauseInactiveMedia: true,
+  idleAutoSleepEnabled: true,
+  idleSleepTimeoutMinutes: DEFAULT_IDLE_SLEEP_TIMEOUT_MINUTES
 };
 
 /**
@@ -51,6 +58,7 @@ export class AccountStore {
         isMuted: false,
         allowBackgroundAudio: defaultAllowBackgroundAudioForTemplate(template.id),
         adBlockEnabled: supportsYouTubeAdBlock(template.id),
+        keepAliveInBackground: defaultKeepAliveForTemplate(template.id),
         sortOrder: index,
         createdAt: now
       };
@@ -141,7 +149,12 @@ export class AccountStore {
         autoPauseInactiveMedia:
           typeof parsed.autoPauseInactiveMedia === 'boolean'
             ? parsed.autoPauseInactiveMedia
-            : true
+            : true,
+        idleAutoSleepEnabled:
+          typeof parsed.idleAutoSleepEnabled === 'boolean'
+            ? parsed.idleAutoSleepEnabled
+            : true,
+        idleSleepTimeoutMinutes: sanitizeIdleSleepTimeoutMinutes(parsed.idleSleepTimeoutMinutes)
       };
     } catch {
       return { ...DEFAULT_CONFIG };
@@ -152,7 +165,9 @@ export class AccountStore {
     this.writeJsonAtomic(this.configPath, {
       sidebarCompact: Boolean(config.sidebarCompact),
       selectedAccountId: config.selectedAccountId ?? null,
-      autoPauseInactiveMedia: config.autoPauseInactiveMedia !== false
+      autoPauseInactiveMedia: config.autoPauseInactiveMedia !== false,
+      idleAutoSleepEnabled: config.idleAutoSleepEnabled !== false,
+      idleSleepTimeoutMinutes: sanitizeIdleSleepTimeoutMinutes(config.idleSleepTimeoutMinutes)
     });
   }
 
@@ -195,6 +210,10 @@ export class AccountStore {
         ? obj.adBlockEnabled
         : true
       : false;
+    const keepAliveInBackground =
+      typeof obj.keepAliveInBackground === 'boolean'
+        ? obj.keepAliveInBackground
+        : !isMuted && defaultKeepAliveForTemplate(template.id);
     const sortOrder =
       typeof obj.sortOrder === 'number' && Number.isFinite(obj.sortOrder)
         ? Math.floor(obj.sortOrder)
@@ -213,6 +232,7 @@ export class AccountStore {
       isMuted,
       allowBackgroundAudio,
       adBlockEnabled,
+      keepAliveInBackground,
       sortOrder,
       createdAt
     };

@@ -13,6 +13,16 @@ import {
 import { normalizeAccountUrl, supportsYouTubeAdBlock } from '../shared/channels';
 import { uniqueDownloadPath } from '../shared/downloadResolver';
 import {
+  buildIsPlayingMediaScript,
+  isEffectiveKeepAlive,
+  isEligibleForIdleAutoSleep,
+  shouldAutoSleepAccount,
+  shouldPreloadOnLaunch,
+  shouldRunDomUnreadObserver,
+  shouldSleepInBulkIdleAction,
+  validatedRestoreUrl
+} from '../shared/idleSleepPolicy';
+import {
   buildBackgroundMediaPauseScript,
   shouldPauseAccountMedia
 } from '../shared/mediaPolicy';
@@ -23,7 +33,7 @@ import {
   routeNavigation
 } from '../shared/navigationPolicy';
 import type { ConversationProbeResult } from '../shared/quickReplyGuard';
-import type { ChatAccount, WebNavigationState } from '../shared/types';
+import type { ChatAccount, IdleSleepTimeoutMinutes, WebNavigationState } from '../shared/types';
 import { effectiveUnreadCount } from '../shared/unreadParser';
 import { buildDesktopChromeUserAgent } from '../shared/userAgent';
 import {
@@ -51,7 +61,10 @@ export type ShortcutAction =
   | { type: 'goBack' }
   | { type: 'goForward' }
   | { type: 'toggleMute' }
-  | { type: 'toggleAutoPauseInactiveMedia' };
+  | { type: 'toggleAutoPauseInactiveMedia' }
+  | { type: 'sleepAllIdleTabs' }
+  | { type: 'toggleIdleAutoSleep' }
+  | { type: 'setIdleSleepTimeoutMinutes'; minutes: IdleSleepTimeoutMinutes };
 
 interface LayoutBounds {
   sidebarWidth: number;
@@ -83,6 +96,9 @@ export class ChannelManager {
   private readonly configuredPartitions = new Set<string>();
   private readonly reservedDownloadPaths = new Set<string>();
   private readonly mediaPermissionCache = new Map<string, boolean>();
+  private readonly lastKnownUrls = new Map<string, string>();
+  private readonly lastActiveAt = new Map<string, number>();
+  private readonly manuallySleptAccountIds = new Set<string>();
 
   private activeAccountId: string | null = null;
   private htmlFullscreenAccountId: string | null = null;
@@ -117,6 +133,53 @@ export class ChannelManager {
     return result;
   }
 
+  public getLoadedAccountIds(): string[] {
+    const ids: string[] = [];
+    for (const [id, view] of this.views.entries()) {
+      if (!view.webContents.isDestroyed()) {
+        ids.push(id);
+      }
+    }
+    return ids;
+  }
+
+  public getManuallySleptAccountIds(): string[] {
+    return Array.from(this.manuallySleptAccountIds);
+  }
+
+  public getLastKnownUrls(): Record<string, string> {
+    const result: Record<string, string> = {};
+    for (const [id, url] of this.lastKnownUrls.entries()) {
+      result[id] = url;
+    }
+    return result;
+  }
+
+  public isAccountLoaded(accountId: string): boolean {
+    const view = this.views.get(accountId);
+    return Boolean(view && !view.webContents.isDestroyed());
+  }
+
+  public markAccountBecameSleepEligible(accountId: string): void {
+    if (this.isAccountLoaded(accountId) && this.activeAccountId !== accountId) {
+      this.lastActiveAt.set(accountId, Date.now());
+    }
+  }
+
+  public preloadEligibleAccounts(accounts: ChatAccount[]): void {
+    for (const account of accounts) {
+      if (!shouldPreloadOnLaunch(account)) {
+        continue;
+      }
+      if (this.manuallySleptAccountIds.has(account.id) || this.isAccountLoaded(account.id)) {
+        continue;
+      }
+      this.createViewForAccount(account);
+      this.syncBackgroundMediaStateForAccount(account.id);
+    }
+    this.syncVisibility();
+  }
+
   public getAccountIdForWebContents(webContentsId: number): string | undefined {
     return this.viewByWebContentsId.get(webContentsId);
   }
@@ -143,17 +206,274 @@ export class ChannelManager {
   }
 
   public selectAccount(account: ChatAccount | undefined): void {
+    const now = Date.now();
+    const prevId = this.activeAccountId;
     const nextId = account?.id ?? null;
+    if (prevId && prevId !== nextId) {
+      this.lastActiveAt.set(prevId, now);
+    }
     if (this.htmlFullscreenAccountId && this.htmlFullscreenAccountId !== nextId) {
       this.htmlFullscreenAccountId = null;
     }
     this.activeAccountId = nextId;
-    if (account && !this.views.has(account.id)) {
-      this.createViewForAccount(account);
+    if (account) {
+      this.lastActiveAt.set(account.id, now);
+      this.manuallySleptAccountIds.delete(account.id);
+      if (!this.isAccountLoaded(account.id)) {
+        this.createViewForAccount(account);
+      }
     }
     this.syncVisibility();
     this.layoutActiveView();
     this.syncBackgroundMediaStates();
+  }
+
+  public wakeAccount(account: ChatAccount, select = false): void {
+    this.manuallySleptAccountIds.delete(account.id);
+    this.lastActiveAt.set(account.id, Date.now());
+    if (select) {
+      this.selectAccount(account);
+      return;
+    }
+    if (!this.isAccountLoaded(account.id)) {
+      this.createViewForAccount(account);
+      this.syncVisibility();
+      this.syncBackgroundMediaStateForAccount(account.id);
+    }
+  }
+
+  public sleepAccount(accountId: string, manual = true): boolean {
+    if (this.htmlFullscreenAccountId === accountId) {
+      this.htmlFullscreenAccountId = null;
+    }
+
+    const popups = this.popupsByAccount.get(accountId);
+    if (popups) {
+      for (const popup of popups) {
+        if (!popup.isDestroyed()) {
+          popup.close();
+        }
+      }
+      this.popupsByAccount.delete(accountId);
+    }
+
+    const view = this.views.get(accountId);
+    let sleptView = false;
+    if (view) {
+      this.views.delete(accountId);
+      if (!view.webContents.isDestroyed()) {
+        const captured = validatedRestoreUrl(view.webContents.getURL());
+        if (captured) {
+          this.lastKnownUrls.set(accountId, captured);
+        }
+        this.viewByWebContentsId.delete(view.webContents.id);
+      }
+      const win = this.callbacks.getMainWindow();
+      if (win && !win.isDestroyed()) {
+        try {
+          win.contentView.removeChildView(view);
+        } catch {
+          // Ignore if already detached.
+        }
+      }
+      if (!view.webContents.isDestroyed()) {
+        view.webContents.close({ waitForBeforeUnload: false });
+      }
+      sleptView = true;
+    }
+
+    const currentNav = this.navStates.get(accountId);
+    if (currentNav) {
+      this.navStates.set(accountId, {
+        ...currentNav,
+        isLoading: false
+      });
+    }
+
+    if (manual && this.activeAccountId === accountId) {
+      this.manuallySleptAccountIds.add(accountId);
+    }
+    this.syncVisibility();
+    return sleptView;
+  }
+
+  public async isAccountPlayingAudio(accountId: string): Promise<boolean> {
+    const view = this.views.get(accountId);
+    if (!view || view.webContents.isDestroyed()) {
+      return false;
+    }
+    const wc = view.webContents;
+    try {
+      if (wc.isCurrentlyAudible()) {
+        return true;
+      }
+    } catch {
+      // Ignore transient WebContents errors.
+    }
+
+    const withTimeout = <T>(promise: Promise<T>, fallback: T, ms = 1500): Promise<T> =>
+      new Promise<T>((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            resolve(fallback);
+          }
+        }, ms);
+        promise.then(
+          (value) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(value);
+            }
+          },
+          () => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(fallback);
+            }
+          }
+        );
+      });
+
+    const script = buildIsPlayingMediaScript();
+    try {
+      const frames = wc.mainFrame?.framesInSubtree;
+      if (Array.isArray(frames) && frames.length > 0) {
+        for (const frame of frames) {
+          const playing = await withTimeout(frame.executeJavaScript(script, true), false);
+          if (playing) {
+            return true;
+          }
+        }
+        return false;
+      }
+      return Boolean(await withTimeout(wc.executeJavaScript(script, true), false));
+    } catch {
+      return false;
+    }
+  }
+
+  public syncDomObserverStateForAccount(accountId: string): void {
+    const view = this.views.get(accountId);
+    const account = this.callbacks.getAccount(accountId);
+    if (!view || view.webContents.isDestroyed() || !account) {
+      return;
+    }
+    const enabled = shouldRunDomUnreadObserver(account);
+    try {
+      view.webContents.send('channel:setDomObserver', enabled);
+    } catch {
+      // Ignore if WebContents is tearing down.
+    }
+  }
+
+  public async sleepAllIdleTabs(accounts: ChatAccount[]): Promise<number> {
+    const candidateIds = this.getLoadedAccountIds();
+    let sleptCount = 0;
+
+    for (const id of candidateIds) {
+      if (id === this.activeAccountId) {
+        continue;
+      }
+      const account = accounts.find((a) => a.id === id);
+      const viewBeforeAwait = this.views.get(id);
+      if (!account || !viewBeforeAwait || isEffectiveKeepAlive(account)) {
+        continue;
+      }
+
+      let isPlayingAudio = false;
+      if (account.allowBackgroundAudio) {
+        isPlayingAudio = await this.isAccountPlayingAudio(id);
+        if (isPlayingAudio) {
+          this.lastActiveAt.set(id, Date.now());
+          continue;
+        }
+      }
+
+      const freshAccount = this.callbacks.getAccount(id);
+      if (!freshAccount || id === this.activeAccountId || this.views.get(id) !== viewBeforeAwait) {
+        continue;
+      }
+
+      if (
+        shouldSleepInBulkIdleAction({
+          account: freshAccount,
+          activeAccountId: this.activeAccountId,
+          isPlayingAudio
+        })
+      ) {
+        if (this.sleepAccount(id, false)) {
+          sleptCount += 1;
+        }
+      }
+    }
+
+    return sleptCount;
+  }
+
+  public async runIdleSleepSweep(
+    accounts: ChatAccount[],
+    options: { idleAutoSleepEnabled: boolean; timeoutMs: number; nowMs?: number }
+  ): Promise<number> {
+    if (!options.idleAutoSleepEnabled) {
+      return 0;
+    }
+    const nowMs = options.nowMs ?? Date.now();
+    const candidateIds = this.getLoadedAccountIds();
+    let sleptCount = 0;
+
+    for (const id of candidateIds) {
+      const account = accounts.find((a) => a.id === id);
+      const viewBeforeAwait = this.views.get(id);
+      if (!account || !viewBeforeAwait) {
+        continue;
+      }
+      if (
+        !isEligibleForIdleAutoSleep({
+          account,
+          activeAccountId: this.activeAccountId,
+          idleAutoSleepEnabled: options.idleAutoSleepEnabled
+        })
+      ) {
+        continue;
+      }
+
+      let isPlayingAudio = false;
+      if (account.allowBackgroundAudio) {
+        isPlayingAudio = await this.isAccountPlayingAudio(id);
+        if (isPlayingAudio) {
+          this.lastActiveAt.set(id, nowMs);
+          continue;
+        }
+      }
+
+      const freshAccount = this.callbacks.getAccount(id);
+      if (!freshAccount || this.views.get(id) !== viewBeforeAwait) {
+        continue;
+      }
+
+      const lastActive = this.lastActiveAt.get(id) ?? nowMs;
+      const idleElapsedMs = Math.max(0, nowMs - lastActive);
+      if (
+        shouldAutoSleepAccount({
+          account: freshAccount,
+          activeAccountId: this.activeAccountId,
+          idleAutoSleepEnabled: options.idleAutoSleepEnabled,
+          idleElapsedMs,
+          timeoutMs: options.timeoutMs,
+          isPlayingAudio
+        })
+      ) {
+        if (this.sleepAccount(id, false)) {
+          sleptCount += 1;
+        }
+      }
+    }
+
+    return sleptCount;
   }
 
   public setAutoPauseInactiveMedia(enabled: boolean): void {
@@ -230,6 +550,9 @@ export class ChannelManager {
   }
 
   public updateAccountUrlIfChanged(account: ChatAccount, previousUrlString: string): void {
+    if (account.urlString !== previousUrlString) {
+      this.lastKnownUrls.delete(account.id);
+    }
     const view = this.views.get(account.id);
     if (!view || view.webContents.isDestroyed()) {
       return;
@@ -344,6 +667,9 @@ export class ChannelManager {
     this.navStates.delete(accountId);
     this.unreadCounts.delete(accountId);
     this.domCounts.delete(accountId);
+    this.lastKnownUrls.delete(accountId);
+    this.lastActiveAt.delete(accountId);
+    this.manuallySleptAccountIds.delete(accountId);
 
     if (clearSessionData) {
       const partition = ChannelManager.partitionForAccount(accountId);
@@ -507,9 +833,15 @@ export class ChannelManager {
     this.views.set(account.id, view);
     this.viewByWebContentsId.set(view.webContents.id, account.id);
     this.navStates.set(account.id, { ...DEFAULT_NAV_STATE });
+    if (!this.lastActiveAt.has(account.id)) {
+      this.lastActiveAt.set(account.id, Date.now());
+    }
 
     const win = this.callbacks.getMainWindow();
     if (win && !win.isDestroyed()) {
+      if (account.id !== this.activeAccountId) {
+        view.setVisible(false);
+      }
       win.contentView.addChildView(view);
     }
 
@@ -517,7 +849,8 @@ export class ChannelManager {
     this.attachNavigationAndPopupPolicy(view.webContents, account.id, partition);
     this.attachShortcutIntercept(view.webContents);
 
-    const initialUrl = normalizeAccountUrl(account.urlString);
+    const restored = this.lastKnownUrls.get(account.id);
+    const initialUrl = normalizeAccountUrl(restored ?? account.urlString);
     if (initialUrl) {
       void view.webContents.loadURL(initialUrl.toString(), { userAgent: this.desktopUserAgent });
     }
@@ -707,22 +1040,32 @@ export class ChannelManager {
 
     wc.on('did-navigate', (_event, url) => {
       this.domCounts.set(accountId, 0);
+      const valid = validatedRestoreUrl(url);
+      if (valid) {
+        this.lastKnownUrls.set(accountId, valid);
+      }
       emitNav({ currentUrl: url, lastError: null });
       this.syncVisibility();
     });
 
     wc.on('did-navigate-in-page', (_event, url) => {
+      const valid = validatedRestoreUrl(url);
+      if (valid) {
+        this.lastKnownUrls.set(accountId, valid);
+      }
       emitNav({ currentUrl: url });
     });
 
     wc.on('dom-ready', () => {
       this.syncBackgroundMediaStateForAccount(accountId);
       this.syncYouTubeAdBlockStateForAccount(accountId);
+      this.syncDomObserverStateForAccount(accountId);
     });
 
     wc.on('did-finish-load', () => {
       this.syncBackgroundMediaStateForAccount(accountId);
       this.syncYouTubeAdBlockStateForAccount(accountId);
+      this.syncDomObserverStateForAccount(accountId);
     });
 
     wc.on('enter-html-full-screen', () => {
@@ -931,6 +1274,11 @@ export class ChannelManager {
       if (key === 'p' && input.shift) {
         event.preventDefault();
         this.callbacks.onShortcutCommand({ type: 'toggleAutoPauseInactiveMedia' });
+        return;
+      }
+      if (key === 'z' && input.shift) {
+        event.preventDefault();
+        this.callbacks.onShortcutCommand({ type: 'sleepAllIdleTabs' });
       }
     });
   }
@@ -948,7 +1296,8 @@ export class ChannelManager {
     for (const [id, view] of this.views.entries()) {
       const nav = this.navStates.get(id);
       const hasErrorOverlay = Boolean(nav?.lastError && !nav.isLoading);
-      const shouldShow = !this.modalOpen && !hasErrorOverlay && id === this.activeAccountId;
+      const isManuallySlept = this.manuallySleptAccountIds.has(id);
+      const shouldShow = !this.modalOpen && !hasErrorOverlay && !isManuallySlept && id === this.activeAccountId;
       view.setVisible(shouldShow);
     }
   }

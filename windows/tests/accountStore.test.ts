@@ -71,26 +71,32 @@ describe('AccountStore persistence & recovery', () => {
     expect(recovered.accounts).toHaveLength(5);
   });
 
-  it('persists compact sidebar state, selected account, and autoPauseInactiveMedia in config.json', () => {
+  it('persists compact sidebar state, selected account, autoPauseInactiveMedia, and idle sleep settings in config.json', () => {
     const store = new AccountStore(tempDir);
     expect(store.loadConfig()).toEqual({
       sidebarCompact: false,
       selectedAccountId: null,
-      autoPauseInactiveMedia: true
+      autoPauseInactiveMedia: true,
+      idleAutoSleepEnabled: true,
+      idleSleepTimeoutMinutes: 10
     });
 
     store.saveConfig({
       sidebarCompact: true,
       selectedAccountId: 'acc-123',
-      autoPauseInactiveMedia: false
+      autoPauseInactiveMedia: false,
+      idleAutoSleepEnabled: false,
+      idleSleepTimeoutMinutes: 15
     });
     expect(store.loadConfig()).toEqual({
       sidebarCompact: true,
       selectedAccountId: 'acc-123',
-      autoPauseInactiveMedia: false
+      autoPauseInactiveMedia: false,
+      idleAutoSleepEnabled: false,
+      idleSleepTimeoutMinutes: 15
     });
 
-    // Legacy config.json without autoPauseInactiveMedia defaults to true
+    // Legacy config.json without autoPauseInactiveMedia or idle sleep fields defaults safely
     fs.writeFileSync(
       store.configPath,
       JSON.stringify({ sidebarCompact: true, selectedAccountId: 'acc-legacy' }),
@@ -99,18 +105,36 @@ describe('AccountStore persistence & recovery', () => {
     expect(store.loadConfig()).toEqual({
       sidebarCompact: true,
       selectedAccountId: 'acc-legacy',
-      autoPauseInactiveMedia: true
+      autoPauseInactiveMedia: true,
+      idleAutoSleepEnabled: true,
+      idleSleepTimeoutMinutes: 10
     });
+
+    // Corrupt timeout sanitizes to 10 minutes
+    fs.writeFileSync(
+      store.configPath,
+      JSON.stringify({
+        sidebarCompact: false,
+        selectedAccountId: null,
+        autoPauseInactiveMedia: true,
+        idleAutoSleepEnabled: true,
+        idleSleepTimeoutMinutes: 999
+      }),
+      'utf8'
+    );
+    expect(store.loadConfig().idleSleepTimeoutMinutes).toBe(10);
 
     fs.writeFileSync(store.configPath, 'not-json', 'utf8');
     expect(store.loadConfig()).toEqual({
       sidebarCompact: false,
       selectedAccountId: null,
-      autoPauseInactiveMedia: true
+      autoPauseInactiveMedia: true,
+      idleAutoSleepEnabled: true,
+      idleSleepTimeoutMinutes: 10
     });
   });
 
-  it('loads legacy accounts.json without allowBackgroundAudio and persists per-account setting', () => {
+  it('loads legacy accounts.json without allowBackgroundAudio/keepAliveInBackground and persists per-account settings', () => {
     const store = new AccountStore(tempDir);
     fs.writeFileSync(
       store.accountsPath,
@@ -124,6 +148,16 @@ describe('AccountStore persistence & recovery', () => {
           isMuted: false,
           sortOrder: 0,
           createdAt: '2026-01-01T00:00:00.000Z'
+        },
+        {
+          id: 'legacy-yt',
+          name: 'Legacy YouTube',
+          template: 'youtube',
+          urlString: 'https://www.youtube.com',
+          colorHex: '#FF0000',
+          isMuted: false,
+          sortOrder: 1,
+          createdAt: '2026-01-01T00:00:01.000Z'
         }
       ]),
       'utf8'
@@ -131,8 +165,10 @@ describe('AccountStore persistence & recovery', () => {
 
     const loaded = store.loadAccountsWithRecovery();
     expect(loaded.recoveryError).toBeNull();
-    expect(loaded.accounts).toHaveLength(1);
+    expect(loaded.accounts).toHaveLength(2);
     expect(loaded.accounts[0].allowBackgroundAudio).toBe(false);
+    expect(loaded.accounts[0].keepAliveInBackground).toBe(true);
+    expect(loaded.accounts[1].keepAliveInBackground).toBe(false);
 
     loaded.accounts.push({
       id: 'sc-1',
@@ -143,7 +179,8 @@ describe('AccountStore persistence & recovery', () => {
       isMuted: false,
       allowBackgroundAudio: true,
       adBlockEnabled: false,
-      sortOrder: 1,
+      keepAliveInBackground: false,
+      sortOrder: 2,
       createdAt: '2026-01-02T00:00:00.000Z'
     });
     loaded.accounts.push({
@@ -155,19 +192,24 @@ describe('AccountStore persistence & recovery', () => {
       isMuted: false,
       allowBackgroundAudio: true,
       adBlockEnabled: true,
-      sortOrder: 2,
+      keepAliveInBackground: false,
+      sortOrder: 3,
       createdAt: '2026-01-03T00:00:00.000Z'
     });
     store.saveAccounts(loaded.accounts);
 
     const reloaded = store.loadAccounts();
-    expect(reloaded).toHaveLength(3);
+    expect(reloaded).toHaveLength(4);
     expect(reloaded[0].adBlockEnabled).toBe(false);
-    expect(reloaded[1].template).toBe('soundcloud');
-    expect(reloaded[1].allowBackgroundAudio).toBe(true);
-    expect(reloaded[2].template).toBe('youtubeMusic');
+    expect(reloaded[1].template).toBe('youtube');
+    expect(reloaded[1].keepAliveInBackground).toBe(false);
+    expect(reloaded[2].template).toBe('soundcloud');
     expect(reloaded[2].allowBackgroundAudio).toBe(true);
-    expect(reloaded[2].adBlockEnabled).toBe(true);
+    expect(reloaded[2].keepAliveInBackground).toBe(false);
+    expect(reloaded[3].template).toBe('youtubeMusic');
+    expect(reloaded[3].allowBackgroundAudio).toBe(true);
+    expect(reloaded[3].adBlockEnabled).toBe(true);
+    expect(reloaded[3].keepAliveInBackground).toBe(false);
   });
 
   it('defaults adBlockEnabled to true for legacy YouTube accounts and respects explicit disable', () => {
@@ -204,7 +246,9 @@ describe('AccountStore persistence & recovery', () => {
     const loaded = store.loadAccounts();
     expect(loaded[0].adBlockEnabled).toBe(true);
     expect(loaded[0].allowBackgroundAudio).toBe(false);
+    expect(loaded[0].keepAliveInBackground).toBe(false);
     expect(loaded[1].adBlockEnabled).toBe(false);
     expect(loaded[1].allowBackgroundAudio).toBe(false);
+    expect(loaded[1].keepAliveInBackground).toBe(false);
   });
 });

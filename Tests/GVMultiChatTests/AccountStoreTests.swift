@@ -165,6 +165,56 @@ struct AccountStoreTests {
         #expect(result.accounts.count == 1)
         #expect(result.accounts[0].name == "Zalo Legacy")
         #expect(result.accounts[0].allowBackgroundAudio == false)
+        #expect(result.accounts[0].keepAliveInBackground == true)
+    }
+
+    @Test("Legacy social and muted accounts decode with keepAliveInBackground = false, and overrides persist")
+    func keepAliveInBackgroundRoundTripAndLegacyDefaults() throws {
+        let url = makeTempStoreURL()
+        let dir = url.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let legacyJSON = """
+        [
+          {
+            "colorHex": "#FF0000",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "id": "22222222-2222-2222-2222-222222222222",
+            "isMuted": false,
+            "name": "YouTube Legacy",
+            "sortOrder": 0,
+            "template": "youtube",
+            "urlString": "https://www.youtube.com"
+          },
+          {
+            "colorHex": "#0068FF",
+            "createdAt": "2026-01-01T00:00:01Z",
+            "id": "33333333-3333-3333-3333-333333333333",
+            "isMuted": true,
+            "name": "Muted Zalo Legacy",
+            "sortOrder": 1,
+            "template": "zalo",
+            "urlString": "https://chat.zalo.me"
+          }
+        ]
+        """
+        try Data(legacyJSON.utf8).write(to: url)
+
+        let store = AccountStore(storageURL: url)
+        let loaded = store.loadWithRecovery()
+        #expect(loaded.recoveryErrorDescription == nil)
+        #expect(loaded.accounts.count == 2)
+        #expect(loaded.accounts[0].keepAliveInBackground == false)
+        #expect(loaded.accounts[1].keepAliveInBackground == false)
+
+        var updated = loaded.accounts
+        updated[0].keepAliveInBackground = true
+        try store.save(updated)
+
+        let reloaded = try store.load()
+        #expect(reloaded[0].keepAliveInBackground == true)
+        #expect(reloaded[1].keepAliveInBackground == false)
     }
 
     @Test("allowBackgroundAudio persists across save and reload")

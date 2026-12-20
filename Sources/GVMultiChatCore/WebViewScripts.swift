@@ -33,9 +33,20 @@ public enum DesktopUserAgent {
 public enum WebViewScripts {
     public static let bridgeHandlerName = "gvMultiChatBridge"
 
-    public static func bridgeScript(for template: ChannelTemplate) -> String {
+    public static func bridgeScript(
+        for template: ChannelTemplate,
+        enableDomUnreadObserver: Bool? = nil
+    ) -> String {
         let templateLiteral = QuickReplyScriptBuilder.jsStringLiteral(template.rawValue)
-        return "window.__gvMultiChatTemplate = \(templateLiteral);\n" + unreadAndNotificationBridgeJS
+        let domObserverLiteral = (enableDomUnreadObserver ?? template.needsDomUnreadObserver) ? "true" : "false"
+        return "window.__gvMultiChatTemplate = \(templateLiteral);\nwindow.__gvDomUnreadObserverEnabled = \(domObserverLiteral);\n" + unreadAndNotificationBridgeJS
+    }
+
+    public static func bridgeScript(for account: ChatAccount) -> String {
+        bridgeScript(
+            for: account.template,
+            enableDomUnreadObserver: IdleSleepPolicy.shouldRunDomUnreadObserver(for: account)
+        )
     }
 
     /// Lightweight `.page`-world shim that intercepts `window.Notification`,
@@ -400,6 +411,63 @@ public enum WebViewScripts {
           } catch (_) {}
 
           return stats;
+        };
+
+        function isMediaElementActivelyPlaying(el) {
+          if (!el) return false;
+          try {
+            return !el.paused && !el.ended && (el.readyState === undefined || el.readyState > 0);
+          } catch (_) {
+            return false;
+          }
+        }
+
+        function hasPlayingMediaInRoot(root) {
+          if (!root || typeof root.querySelectorAll !== 'function') return false;
+          var mediaNodes = root.querySelectorAll('video, audio');
+          for (var i = 0; i < mediaNodes.length; i++) {
+            if (isMediaElementActivelyPlaying(mediaNodes[i])) {
+              return true;
+            }
+          }
+          var allEls = root.querySelectorAll('*');
+          for (var j = 0; j < allEls.length; j++) {
+            if (allEls[j].shadowRoot && hasPlayingMediaInRoot(allEls[j].shadowRoot)) {
+              return true;
+            }
+          }
+          return false;
+        }
+
+        window.__gvIsPlayingMedia = function () {
+          if (typeof document !== 'undefined' && hasPlayingMediaInRoot(document)) {
+            return true;
+          }
+          var alive = [];
+          var trackedPlaying = false;
+          for (var i = 0; i < trackedMediaElements.length; i++) {
+            var item = trackedMediaElements[i];
+            var el = (typeof WeakRef === 'function' && item instanceof WeakRef) ? item.deref() : item;
+            if (!el) continue;
+            alive.push(item);
+            if (!trackedPlaying && isMediaElementActivelyPlaying(el)) {
+              trackedPlaying = true;
+            }
+          }
+          trackedMediaElements = alive;
+          if (trackedPlaying) return true;
+
+          try {
+            for (var f = 0; f < window.frames.length; f++) {
+              try {
+                var child = window.frames[f];
+                if (child && typeof child.__gvIsPlayingMedia === 'function' && child.__gvIsPlayingMedia()) {
+                  return true;
+                }
+              } catch (_) {}
+            }
+          } catch (_) {}
+          return false;
         };
       }
     """#
@@ -1757,21 +1825,109 @@ public enum WebViewScripts {
       var lastTitle = '';
       var lastDomCount = -1;
       var scheduled = false;
+      var scheduledTimerId = null;
+      var bodyObserver = null;
+      var pollIntervalId = null;
+      var monitorStarted = false;
+
+      var nonChatHeavyTemplates = {
+        youtube: true,
+        youtubemusic: true,
+        soundcloud: true,
+        tiktok: true,
+        facebook: true,
+        instagram: true,
+        threads: true,
+        x: true,
+        gmail: true,
+        custom: true
+      };
 
       function isMediaOnlyChannel() {
         var tpl = resolveTemplate();
-        return tpl === 'youtube' || tpl === 'youtubemusic' || tpl === 'soundcloud';
+        if (tpl === 'youtube' || tpl === 'youtubemusic' || tpl === 'soundcloud') return true;
+        try {
+          var host = (window.location && window.location.hostname ? String(window.location.hostname) : '').toLowerCase();
+          if (host === 'music.youtube.com' || host === 'youtube.com' || host.slice(-12) === '.youtube.com' ||
+              host === 'soundcloud.com' || host.slice(-15) === '.soundcloud.com') {
+            return true;
+          }
+        } catch (_) {}
+        return false;
       }
+
+      function isDomUnreadObserverEnabled() {
+        if (window.__gvDomUnreadObserverEnabled === false) return false;
+        if (isMediaOnlyChannel()) return false;
+        if (window.__gvDomUnreadObserverEnabled === true) return true;
+        var tpl = resolveTemplate();
+        if (tpl && nonChatHeavyTemplates[tpl]) return false;
+        return true;
+      }
+
+      function stopBodyDomObserver() {
+        if (bodyObserver) {
+          try { bodyObserver.disconnect(); } catch (_) {}
+          bodyObserver = null;
+        }
+        if (pollIntervalId !== null) {
+          try { clearInterval(pollIntervalId); } catch (_) {}
+          pollIntervalId = null;
+        }
+      }
+
+      function startBodyDomObserver() {
+        if (!isDomUnreadObserverEnabled()) {
+          stopBodyDomObserver();
+          return;
+        }
+        if (!bodyObserver && typeof MutationObserver === 'function') {
+          var bodyTarget = document.body || document.documentElement;
+          if (bodyTarget) {
+            bodyObserver = new MutationObserver(scheduleReport);
+            bodyObserver.observe(bodyTarget, {
+              childList: true,
+              characterData: true,
+              subtree: true,
+              attributes: true,
+              attributeFilter: ['class', 'aria-label', 'data-unread', 'data-unread-count']
+            });
+          }
+        }
+        if (pollIntervalId === null) {
+          pollIntervalId = setInterval(reportUnread, 2500);
+        }
+      }
+
+      window.__gvSetDomObserverEnabled = function (enabled) {
+        window.__gvDomUnreadObserverEnabled = Boolean(enabled);
+        if (window !== window.top) return false;
+        if (!isDomUnreadObserverEnabled()) {
+          stopBodyDomObserver();
+          if (scheduledTimerId !== null) {
+            try { clearTimeout(scheduledTimerId); } catch (_) {}
+            scheduledTimerId = null;
+            scheduled = false;
+          }
+          return false;
+        }
+        if (monitorStarted) {
+          startBodyDomObserver();
+          reportUnread();
+        }
+        return true;
+      };
 
       function reportUnread() {
         scheduled = false;
+        scheduledTimerId = null;
         if (window !== window.top) return;
-        if (isMediaOnlyChannel()) {
-          var mediaTitle = document.title || '';
-          if (mediaTitle !== lastTitle) {
-            lastTitle = mediaTitle;
+        if (!isDomUnreadObserverEnabled()) {
+          var lightTitle = document.title || '';
+          if (lightTitle !== lastTitle) {
+            lastTitle = lightTitle;
             lastDomCount = 0;
-            post({ type: 'unread', title: mediaTitle, domCount: 0 });
+            post({ type: 'unread', title: lightTitle, domCount: 0 });
           }
           return;
         }
@@ -1788,10 +1944,11 @@ public enum WebViewScripts {
       function scheduleReport() {
         if (scheduled) return;
         scheduled = true;
-        setTimeout(reportUnread, 350);
+        scheduledTimerId = setTimeout(reportUnread, 350);
       }
 
       function startUnreadMonitor() {
+        monitorStarted = true;
         if (typeof MutationObserver === 'function' && typeof document.querySelector === 'function') {
           var titleEl = document.querySelector('title');
           if (titleEl) {
@@ -1806,24 +1963,9 @@ public enum WebViewScripts {
               subtree: true
             });
           }
-
-          if (!isMediaOnlyChannel()) {
-            var bodyTarget = document.body || document.documentElement;
-            if (bodyTarget) {
-              new MutationObserver(scheduleReport).observe(bodyTarget, {
-                childList: true,
-                characterData: true,
-                subtree: true,
-                attributes: true,
-                attributeFilter: ['class', 'aria-label', 'data-unread', 'data-unread-count']
-              });
-            }
-          }
         }
 
-        if (!isMediaOnlyChannel()) {
-          setInterval(reportUnread, 2500);
-        }
+        startBodyDomObserver();
         reportUnread();
       }
 

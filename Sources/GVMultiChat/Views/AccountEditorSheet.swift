@@ -29,7 +29,8 @@ struct AccountEditorSheet: View {
         _ colorHex: String,
         _ isMuted: Bool,
         _ allowBackgroundAudio: Bool,
-        _ adBlockEnabled: Bool
+        _ adBlockEnabled: Bool,
+        _ keepAliveInBackground: Bool
     ) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -41,6 +42,7 @@ struct AccountEditorSheet: View {
     @State private var isMuted: Bool
     @State private var allowBackgroundAudio: Bool
     @State private var adBlockEnabled: Bool
+    @State private var keepAliveInBackground: Bool
     @State private var didCustomizeBackgroundAudio: Bool = false
     @State private var didCustomizeAdBlock: Bool = false
     @State private var searchQuery: String = ""
@@ -55,7 +57,8 @@ struct AccountEditorSheet: View {
             _ colorHex: String,
             _ isMuted: Bool,
             _ allowBackgroundAudio: Bool,
-            _ adBlockEnabled: Bool
+            _ adBlockEnabled: Bool,
+            _ keepAliveInBackground: Bool
         ) -> Void
     ) {
         self.mode = mode
@@ -72,6 +75,7 @@ struct AccountEditorSheet: View {
             _isMuted = State(initialValue: false)
             _allowBackgroundAudio = State(initialValue: initial.defaultAllowBackgroundAudio)
             _adBlockEnabled = State(initialValue: initial.supportsYouTubeAdBlock)
+            _keepAliveInBackground = State(initialValue: initial.defaultKeepAliveInBackground)
             _searchQuery = State(initialValue: envTemplateRaw == "youtubeMusic" ? "YouTube" : "")
         case .edit(let account):
             _template = State(initialValue: account.template)
@@ -81,6 +85,7 @@ struct AccountEditorSheet: View {
             _isMuted = State(initialValue: account.isMuted)
             _allowBackgroundAudio = State(initialValue: account.allowBackgroundAudio)
             _adBlockEnabled = State(initialValue: account.adBlockEnabled)
+            _keepAliveInBackground = State(initialValue: account.keepAliveInBackground)
         }
     }
 
@@ -227,6 +232,15 @@ struct AccountEditorSheet: View {
                     ))
                         .help("Filter YouTube/YouTube Music ad requests with WebKit Content Rules, hide promoted banners, and auto-skip video ads.")
                 }
+
+                Toggle("Keep alive in background (prevent auto-sleep)", isOn: $keepAliveInBackground)
+                    .help("Preload on launch and prevent idle auto-sleep for real-time notifications. Turn off for social/media tabs to save RAM. Muted accounts always lazy-load and can auto-sleep.")
+
+                if isMuted && keepAliveInBackground {
+                    Text("Muted accounts skip startup preload and can auto-sleep while idle to save RAM.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
             .formStyle(.grouped)
             .scrollDisabled(true)
@@ -292,6 +306,9 @@ struct AccountEditorSheet: View {
                 adBlockEnabled = true
             }
         }
+        if keepAliveInBackground == oldValue.defaultKeepAliveInBackground {
+            keepAliveInBackground = !isMuted && newValue.defaultKeepAliveInBackground
+        }
     }
 
     private func submit() {
@@ -307,7 +324,8 @@ struct AccountEditorSheet: View {
             colorHex,
             isMuted,
             allowBackgroundAudio,
-            template.supportsYouTubeAdBlock ? adBlockEnabled : false
+            template.supportsYouTubeAdBlock ? adBlockEnabled : false,
+            keepAliveInBackground
         )
         dismiss()
     }

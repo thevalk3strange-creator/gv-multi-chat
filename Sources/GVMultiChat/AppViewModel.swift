@@ -37,6 +37,18 @@ final class AppViewModel {
     var selectedAccountID: UUID? {
         didSet {
             if oldValue != selectedAccountID {
+                let now = Date()
+                if let oldValue {
+                    lastActiveDates[oldValue] = now
+                }
+                if let selectedAccountID {
+                    lastActiveDates[selectedAccountID] = now
+                    manuallySleptAccountIDs.remove(selectedAccountID)
+                    if let selected = account(withID: selectedAccountID),
+                       webViewPool.existingWebView(for: selectedAccountID) == nil {
+                        _ = webViewForAccount(selected)
+                    }
+                }
                 syncBackgroundMediaStates()
             }
         }
@@ -50,6 +62,11 @@ final class AppViewModel {
 
     var sidebarMode: SidebarMode
     var autoPauseInactiveMedia: Bool
+    var idleAutoSleepEnabled: Bool
+    var idleSleepTimeout: IdleSleepTimeout
+    private(set) var loadedAccountIDs: Set<UUID> = []
+    private(set) var manuallySleptAccountIDs: Set<UUID> = []
+    private(set) var lastKnownURLs: [UUID: URL] = [:]
     private(set) var isWindowHiddenOrMiniaturized: Bool = false
     var activePopup: PopupSession? {
         popupStack.last
@@ -59,10 +76,13 @@ final class AppViewModel {
     var accountPendingDeletion: ChatAccount?
     private(set) var preloadedWebViewCount: Int = 0
 
-    private var bannerDismissTask: Task<Void, Never>?
-    private var preloadTask: Task<Void, Never>?
-    private var unreadFallbackTasks: [UUID: Task<Void, Never>] = [:]
-    private var didRunVerificationProbe = false
+    @ObservationIgnored private var bannerDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var preloadTask: Task<Void, Never>?
+    @ObservationIgnored private var idleSweepTask: Task<Void, Never>?
+    @ObservationIgnored private var isIdleSweepInProgress = false
+    @ObservationIgnored private var lastActiveDates: [UUID: Date] = [:]
+    @ObservationIgnored private var unreadFallbackTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var didRunVerificationProbe = false
 
     init(
         accountStore: AccountStore = AccountStore(),
@@ -72,6 +92,8 @@ final class AppViewModel {
         self.userDefaults = userDefaults
         self.sidebarMode = SidebarMode.load(from: userDefaults)
         self.autoPauseInactiveMedia = BackgroundMediaPolicy.loadAutoPauseEnabled(from: userDefaults)
+        self.idleAutoSleepEnabled = IdleSleepPolicy.loadAutoSleepEnabled(from: userDefaults)
+        self.idleSleepTimeout = IdleSleepPolicy.loadTimeout(from: userDefaults)
         self.webViewPool = WebViewPool()
         self.notificationBridge = NotificationBridge(
             onOpenNotification: { [weak self] payload in
@@ -111,6 +133,7 @@ final class AppViewModel {
             }
         }
         preloadAccountsIfNeeded()
+        startIdleSleepMonitor()
     }
 
     var selectedAccount: ChatAccount? {
@@ -153,16 +176,37 @@ final class AppViewModel {
         accounts.compactMap { webViewPool.existingWebView(for: $0.id) }
     }
 
+    func isSleeping(accountID: UUID) -> Bool {
+        !loadedAccountIDs.contains(accountID)
+    }
+
+    var isSelectedAccountManuallySlept: Bool {
+        guard let selectedAccountID else { return false }
+        return manuallySleptAccountIDs.contains(selectedAccountID) && !loadedAccountIDs.contains(selectedAccountID)
+    }
+
+    var activeLoadedTabCount: Int {
+        loadedAccountIDs.count
+    }
+
+    var sleepingTabCount: Int {
+        max(0, accounts.count - loadedAccountIDs.count)
+    }
+
     func preloadAccountsIfNeeded() {
         preloadTask?.cancel()
         preloadTask = Task { @MainActor [weak self] in
             // Yield once so SwiftUI mounts MainWindowView / WebViewHostNSView before attaching background tabs.
             await Task.yield()
             guard let self, !Task.isCancelled else { return }
-            for account in self.accounts {
+            let snapshot = self.accounts
+            for account in snapshot {
                 guard !Task.isCancelled else { return }
-                if self.webViewPool.existingWebView(for: account.id) == nil {
-                    _ = self.webViewForAccount(account)
+                guard let freshAccount = self.account(withID: account.id) else { continue }
+                guard IdleSleepPolicy.shouldPreloadOnLaunch(for: freshAccount) else { continue }
+                guard !self.manuallySleptAccountIDs.contains(freshAccount.id) else { continue }
+                if self.webViewPool.existingWebView(for: freshAccount.id) == nil {
+                    _ = self.webViewForAccount(freshAccount)
                     self.preloadedWebViewCount += 1
                     try? await Task.sleep(for: .milliseconds(100))
                 }
@@ -170,10 +214,61 @@ final class AppViewModel {
         }
     }
 
+    func startIdleSleepMonitor() {
+        idleSweepTask?.cancel()
+        let pollSeconds = Self.idleSweepPollIntervalSeconds()
+        idleSweepTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(pollSeconds))
+                guard !Task.isCancelled, let self else { return }
+                _ = await self.runIdleSleepSweep()
+            }
+        }
+    }
+
+    func stopBackgroundTasks() {
+        preloadTask?.cancel()
+        preloadTask = nil
+        idleSweepTask?.cancel()
+        idleSweepTask = nil
+        bannerDismissTask?.cancel()
+        bannerDismissTask = nil
+        for (_, task) in unreadFallbackTasks {
+            task.cancel()
+        }
+        unreadFallbackTasks.removeAll()
+    }
+
+    private static func idleSweepPollIntervalSeconds() -> TimeInterval {
+        if let raw = ProcessInfo.processInfo.environment["GVMULTICHAT_IDLE_POLL_SECONDS"],
+           let parsed = Double(raw), parsed >= 1, parsed <= 300 {
+            return parsed
+        }
+        return 30
+    }
+
+    private static func idleTimeoutOverrideSeconds() -> TimeInterval? {
+        if let raw = ProcessInfo.processInfo.environment["GVMULTICHAT_IDLE_TIMEOUT_SECONDS"],
+           let parsed = Double(raw), parsed >= 1, parsed <= 3600 {
+            return parsed
+        }
+        return nil
+    }
+
     func webViewForAccount(_ account: ChatAccount) -> WKWebView {
+        if let existing = webViewPool.existingWebView(for: account.id) {
+            return existing
+        }
+        if manuallySleptAccountIDs.contains(account.id) {
+            manuallySleptAccountIDs.remove(account.id)
+        }
+        if lastActiveDates[account.id] == nil {
+            lastActiveDates[account.id] = Date()
+        }
         notificationBridge.markAccountMonitorStarted(accountID: account.id)
-        return webViewPool.webView(
+        let webView = webViewPool.webView(
             for: account,
+            initialURL: lastKnownURLs[account.id],
             accountProvider: { [weak self] id in
                 self?.account(withID: id)
             },
@@ -199,6 +294,10 @@ final class AppViewModel {
                 guard let self else { return }
                 let wasLoading = self.navigationStates[id]?.isLoading ?? false
                 self.navigationStates[id] = state
+                if let validURL = IdleSleepPolicy.validatedRestoreURL(from: state.currentURL),
+                   self.lastKnownURLs[id] != validURL {
+                    self.lastKnownURLs[id] = validURL
+                }
                 if !wasLoading && state.isLoading {
                     self.unreadFallbackTasks.removeValue(forKey: id)?.cancel()
                     self.notificationBridge.resetAccountMonitor(accountID: id, clearHistory: false)
@@ -206,8 +305,14 @@ final class AppViewModel {
             },
             onPageNavigationReady: { [weak self] id in
                 self?.syncBackgroundMediaState(for: id)
+                self?.syncDomObserverState(for: id)
             }
         )
+        let updatedLoadedIDs = webViewPool.loadedAccountIDs
+        if loadedAccountIDs != updatedLoadedIDs {
+            loadedAccountIDs = updatedLoadedIDs
+        }
+        return webView
     }
 
     func loadAccounts() {
@@ -246,7 +351,8 @@ final class AppViewModel {
         colorHex: String,
         isMuted: Bool,
         allowBackgroundAudio: Bool? = nil,
-        adBlockEnabled: Bool? = nil
+        adBlockEnabled: Bool? = nil,
+        keepAliveInBackground: Bool? = nil
     ) {
         let normalizedURL = AccountURLValidator.normalizedURL(from: urlString)?.absoluteString
             ?? template.defaultURL.absoluteString
@@ -260,6 +366,7 @@ final class AppViewModel {
             adBlockEnabled: template.supportsYouTubeAdBlock
                 ? (adBlockEnabled ?? true)
                 : false,
+            keepAliveInBackground: keepAliveInBackground,
             sortOrder: accounts.count
         )
         accounts.append(newAccount)
@@ -275,9 +382,12 @@ final class AppViewModel {
         colorHex: String,
         isMuted: Bool,
         allowBackgroundAudio: Bool? = nil,
-        adBlockEnabled: Bool? = nil
+        adBlockEnabled: Bool? = nil,
+        keepAliveInBackground: Bool? = nil
     ) {
         guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+        let previousURL = accounts[index].urlString
+        let wasEffectiveKeepAlive = IdleSleepPolicy.isEffectiveKeepAlive(for: accounts[index])
         let normalizedURL = AccountURLValidator.normalizedURL(from: urlString)?.absoluteString
             ?? accounts[index].urlString
 
@@ -294,11 +404,29 @@ final class AppViewModel {
         accounts[index].adBlockEnabled = template.supportsYouTubeAdBlock
             ? (adBlockEnabled ?? accounts[index].adBlockEnabled)
             : false
+        if let keepAliveInBackground {
+            accounts[index].keepAliveInBackground = keepAliveInBackground
+        }
+
+        if previousURL != normalizedURL {
+            lastKnownURLs.removeValue(forKey: id)
+        }
+
+        let updatedAccount = accounts[index]
+        let isNowEffectiveKeepAlive = IdleSleepPolicy.isEffectiveKeepAlive(for: updatedAccount)
 
         persistAccounts()
-        webViewPool.updateAccountURLIfNeeded(for: accounts[index])
+        webViewPool.updateAccountURLIfNeeded(for: updatedAccount)
         syncBackgroundMediaState(for: id)
         syncYouTubeAdBlockState(for: id)
+        syncDomObserverState(for: id)
+
+        if wasEffectiveKeepAlive && !isNowEffectiveKeepAlive && loadedAccountIDs.contains(id) && selectedAccountID != id {
+            lastActiveDates[id] = Date()
+        } else if !wasEffectiveKeepAlive && isNowEffectiveKeepAlive && !loadedAccountIDs.contains(id) && !manuallySleptAccountIDs.contains(id) {
+            wakeAccount(id: id, select: false)
+        }
+
         notificationBridge.updateDockBadge(totalUnread: totalUnreadCount)
     }
 
@@ -307,12 +435,14 @@ final class AppViewModel {
         accounts.removeAll(where: { $0.id == id })
         unreadCounts.removeValue(forKey: id)
         navigationStates.removeValue(forKey: id)
+        lastKnownURLs.removeValue(forKey: id)
+        lastActiveDates.removeValue(forKey: id)
+        manuallySleptAccountIDs.remove(id)
         unreadFallbackTasks.removeValue(forKey: id)?.cancel()
         notificationBridge.resetAccountMonitor(accountID: id)
-        if activePopup?.accountID == id {
-            dismissPopup()
-        }
+        dismissPopups(for: id)
         webViewPool.removeWebView(for: id, clearSessionData: clearSessionData)
+        loadedAccountIDs = webViewPool.loadedAccountIDs
         persistAccounts()
         notificationBridge.updateDockBadge(totalUnread: totalUnreadCount)
 
@@ -329,8 +459,220 @@ final class AppViewModel {
     func toggleMute(accountID: UUID) {
         guard let index = accounts.firstIndex(where: { $0.id == accountID }) else { return }
         accounts[index].isMuted.toggle()
+        let updated = accounts[index]
         persistAccounts()
+        syncDomObserverState(for: accountID)
+        if updated.isMuted {
+            if loadedAccountIDs.contains(accountID) && selectedAccountID != accountID {
+                lastActiveDates[accountID] = Date()
+            }
+        } else if IdleSleepPolicy.isEffectiveKeepAlive(for: updated),
+                  !loadedAccountIDs.contains(accountID),
+                  !manuallySleptAccountIDs.contains(accountID) {
+            wakeAccount(id: accountID, select: false)
+        }
         notificationBridge.updateDockBadge(totalUnread: totalUnreadCount)
+    }
+
+    func toggleKeepAliveInBackground(accountID: UUID) {
+        guard let index = accounts.firstIndex(where: { $0.id == accountID }) else { return }
+        accounts[index].keepAliveInBackground.toggle()
+        let account = accounts[index]
+        persistAccounts()
+        if IdleSleepPolicy.isEffectiveKeepAlive(for: account) {
+            if !loadedAccountIDs.contains(accountID) {
+                wakeAccount(id: accountID, select: false)
+            }
+            showStatus("Keep Alive enabled for \(account.name).", isError: false)
+        } else {
+            if loadedAccountIDs.contains(accountID) && selectedAccountID != accountID {
+                lastActiveDates[accountID] = Date()
+            }
+            showStatus(
+                account.isMuted
+                    ? "\(account.name) is muted and will auto-sleep when idle."
+                    : "Idle auto-sleep enabled for \(account.name).",
+                isError: false
+            )
+        }
+    }
+
+    func toggleIdleAutoSleep() {
+        setIdleAutoSleepEnabled(!idleAutoSleepEnabled)
+    }
+
+    func setIdleAutoSleepEnabled(_ enabled: Bool) {
+        guard idleAutoSleepEnabled != enabled else { return }
+        idleAutoSleepEnabled = enabled
+        IdleSleepPolicy.saveAutoSleepEnabled(enabled, to: userDefaults)
+        if enabled {
+            let now = Date()
+            for id in loadedAccountIDs where id != selectedAccountID {
+                lastActiveDates[id] = lastActiveDates[id] ?? now
+            }
+        }
+        showStatus(
+            enabled
+                ? "Idle Auto-Sleep enabled (\(idleSleepTimeout.displayLabel))."
+                : "Idle Auto-Sleep disabled.",
+            isError: false
+        )
+    }
+
+    func setIdleSleepTimeout(_ timeout: IdleSleepTimeout) {
+        guard idleSleepTimeout != timeout else { return }
+        idleSleepTimeout = timeout
+        IdleSleepPolicy.saveTimeout(timeout, to: userDefaults)
+        showStatus("Idle Auto-Sleep timeout set to \(timeout.displayLabel).", isError: false)
+    }
+
+    func sleepAccount(id: UUID, manual: Bool = true) {
+        guard let account = account(withID: id) else { return }
+        dismissPopups(for: id)
+        unreadFallbackTasks.removeValue(forKey: id)?.cancel()
+        notificationBridge.resetAccountMonitor(accountID: id, clearHistory: false)
+
+        if let capturedURL = webViewPool.sleepWebView(for: id) {
+            lastKnownURLs[id] = capturedURL
+        }
+        loadedAccountIDs = webViewPool.loadedAccountIDs
+
+        if var nav = navigationStates[id] {
+            nav.isLoading = false
+            nav.estimatedProgress = 0
+            navigationStates[id] = nav
+        }
+
+        if manual && selectedAccountID == id {
+            manuallySleptAccountIDs.insert(id)
+        }
+        if manual {
+            showStatus("Slept \(account.name) to free RAM.", isError: false)
+        }
+    }
+
+    func wakeAccount(id: UUID, select: Bool = false) {
+        guard let account = account(withID: id) else { return }
+        manuallySleptAccountIDs.remove(id)
+        lastActiveDates[id] = Date()
+        if select {
+            selectedAccountID = id
+        }
+        _ = webViewForAccount(account)
+    }
+
+    @discardableResult
+    func sleepAllIdleTabs() async -> Int {
+        let candidateIDs = Array(loadedAccountIDs)
+        var sleptCount = 0
+
+        for id in candidateIDs {
+            guard id != selectedAccountID,
+                  let account = account(withID: id),
+                  let webViewBeforeAwait = webViewPool.existingWebView(for: id) else {
+                continue
+            }
+            guard !IdleSleepPolicy.isEffectiveKeepAlive(for: account) else {
+                continue
+            }
+
+            var isPlayingAudio = false
+            if account.allowBackgroundAudio {
+                isPlayingAudio = await webViewPool.isPlayingAudio(for: id)
+                if isPlayingAudio {
+                    lastActiveDates[id] = Date()
+                    continue
+                }
+            }
+
+            // Re-verify invariants after async media check
+            guard id != selectedAccountID,
+                  let freshAccount = self.account(withID: id),
+                  webViewPool.existingWebView(for: id) === webViewBeforeAwait else {
+                continue
+            }
+            if IdleSleepPolicy.shouldSleepInBulkIdleAction(
+                for: freshAccount,
+                activeAccountID: selectedAccountID,
+                isPlayingAudio: isPlayingAudio
+            ) {
+                sleepAccount(id: id, manual: false)
+                sleptCount += 1
+            }
+        }
+
+        if sleptCount > 0 {
+            let suffix = sleptCount == 1 ? "tab" : "tabs"
+            showStatus("Slept \(sleptCount) idle \(suffix) to free RAM.", isError: false)
+        } else {
+            showStatus("No sleep-eligible idle tabs right now.", isError: false)
+        }
+        return sleptCount
+    }
+
+    @discardableResult
+    func runIdleSleepSweep(
+        now: Date = Date(),
+        overrideTimeoutSeconds: TimeInterval? = nil
+    ) async -> Int {
+        guard idleAutoSleepEnabled, !isIdleSweepInProgress else { return 0 }
+        isIdleSweepInProgress = true
+        defer { isIdleSweepInProgress = false }
+        let timeoutSeconds = overrideTimeoutSeconds ?? Self.idleTimeoutOverrideSeconds() ?? idleSleepTimeout.seconds
+        let candidateIDs = Array(loadedAccountIDs)
+        var sleptCount = 0
+
+        for id in candidateIDs {
+            guard let account = account(withID: id),
+                  IdleSleepPolicy.isEligibleForIdleAutoSleep(
+                    for: account,
+                    activeAccountID: selectedAccountID,
+                    idleAutoSleepEnabled: idleAutoSleepEnabled
+                  ),
+                  let webViewBeforeAwait = webViewPool.existingWebView(for: id) else {
+                continue
+            }
+
+            var isPlayingAudio = false
+            if account.allowBackgroundAudio {
+                isPlayingAudio = await webViewPool.isPlayingAudio(for: id)
+                if isPlayingAudio {
+                    lastActiveDates[id] = now
+                    continue
+                }
+            }
+
+            guard idleAutoSleepEnabled,
+                  let freshAccount = self.account(withID: id),
+                  webViewPool.existingWebView(for: id) === webViewBeforeAwait else {
+                continue
+            }
+
+            let lastActive = lastActiveDates[id] ?? now
+            let elapsed = now.timeIntervalSince(lastActive)
+            if IdleSleepPolicy.shouldAutoSleep(
+                for: freshAccount,
+                activeAccountID: selectedAccountID,
+                idleAutoSleepEnabled: idleAutoSleepEnabled,
+                idleElapsedSeconds: elapsed,
+                timeoutSeconds: timeoutSeconds,
+                isPlayingAudio: isPlayingAudio
+            ) {
+                sleepAccount(id: id, manual: false)
+                sleptCount += 1
+            }
+        }
+
+        return sleptCount
+    }
+
+    func syncDomObserverState(for accountID: UUID) {
+        guard let account = account(withID: accountID),
+              webViewPool.existingWebView(for: accountID) != nil else {
+            return
+        }
+        let enabled = IdleSleepPolicy.shouldRunDomUnreadObserver(for: account)
+        webViewPool.applyDomObserverState(for: accountID, enabled: enabled)
     }
 
     func toggleAutoPauseInactiveMedia() {
@@ -423,6 +765,10 @@ final class AppViewModel {
         if !accounts[index].isMuted {
             accounts[index].isMuted = true
             persistAccounts()
+            syncDomObserverState(for: accountID)
+            if loadedAccountIDs.contains(accountID) && selectedAccountID != accountID {
+                lastActiveDates[accountID] = Date()
+            }
             notificationBridge.updateDockBadge(totalUnread: totalUnreadCount)
         }
         showStatus("Muted notifications for \(accounts[index].name).", isError: false)
@@ -442,14 +788,19 @@ final class AppViewModel {
     }
 
     func selectAccount(id: UUID) {
-        guard accounts.contains(where: { $0.id == id }) else { return }
+        guard let target = account(withID: id) else { return }
+        if selectedAccountID == id && manuallySleptAccountIDs.contains(id) {
+            manuallySleptAccountIDs.remove(id)
+            lastActiveDates[id] = Date()
+            _ = webViewForAccount(target)
+        }
         selectedAccountID = id
     }
 
     func selectAccount(atOneBasedIndex index: Int) {
         let zeroBased = index - 1
         guard accounts.indices.contains(zeroBased) else { return }
-        selectedAccountID = accounts[zeroBased].id
+        selectAccount(id: accounts[zeroBased].id)
     }
 
     func toggleSidebar() {
@@ -461,6 +812,10 @@ final class AppViewModel {
 
     func reloadSelectedAccount(bypassCache: Bool = false) {
         guard let selectedAccountID else { return }
+        if isSleeping(accountID: selectedAccountID) {
+            wakeAccount(id: selectedAccountID, select: true)
+            return
+        }
         unreadFallbackTasks.removeValue(forKey: selectedAccountID)?.cancel()
         notificationBridge.resetAccountMonitor(accountID: selectedAccountID, clearHistory: false)
         webViewPool.reload(accountID: selectedAccountID, bypassCache: bypassCache)
@@ -511,6 +866,15 @@ final class AppViewModel {
 
     func dismissQuickReplyFallback() {
         quickReplyFallbackBanner = nil
+    }
+
+    func dismissPopups(for accountID: UUID) {
+        let matching = popupStack.filter { $0.accountID == accountID }
+        guard !matching.isEmpty else { return }
+        popupStack.removeAll { $0.accountID == accountID }
+        for popup in matching.reversed() {
+            teardownPopupSession(popup)
+        }
     }
 
     func dismissPopup(id: UUID? = nil) {
@@ -1233,6 +1597,13 @@ final class AppViewModel {
            !ytMusicPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             didRunVerificationProbe = true
             runYouTubeMusicAndAdBlockVerificationProbe(outputPath: ytMusicPath)
+            return
+        }
+
+        if let sleepPath = ProcessInfo.processInfo.environment["GVMULTICHAT_VERIFY_SLEEP_OUTPUT"],
+           !sleepPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            didRunVerificationProbe = true
+            runIdleSleepVerificationProbe(outputPath: sleepPath)
             return
         }
 
@@ -2219,6 +2590,202 @@ final class AppViewModel {
                 "harnessDestructiveUntouched": ((harnessEval["destructiveClicked"] as? Int) ?? -1) == 0,
                 "ytmStillPlayingWhenSwitchedToZalo": !((ytmBgAudioWhileOnZalo["paused"] as? Bool) ?? true),
                 "ytmBgPauseFlagFalseWhileOnZalo": !((ytmBgAudioWhileOnZalo["bgFlag"] as? Bool) ?? true)
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+            }
+        }
+    }
+
+    private func runIdleSleepVerificationProbe(outputPath: String) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+
+            // Wait for smart preload of eligible keep-alive channels to finish
+            try? await Task.sleep(for: .milliseconds(1200))
+
+            let initialLoadedIDs = self.loadedAccountIDs
+            let initialSleepingIDs = Set(self.accounts.map(\.id)).subtracting(initialLoadedIDs)
+            let preloadedOnlyEligible = self.accounts.allSatisfy { acc in
+                let expectedLoaded = IdleSleepPolicy.shouldPreloadOnLaunch(for: acc) || acc.id == self.selectedAccountID
+                return initialLoadedIDs.contains(acc.id) == expectedLoaded
+            }
+
+            guard let zalo = self.accounts.first(where: { $0.template == .zalo && !$0.isMuted }),
+                  let mutedChat = self.accounts.first(where: { $0.isMuted }),
+                  let youtube = self.accounts.first(where: { $0.template == .youtube }),
+                  let soundcloud = self.accounts.first(where: { $0.template == .soundcloud }),
+                  let facebook = self.accounts.first(where: { $0.template == .facebook }) else {
+                let errReport: [String: Any] = ["error": "Missing expected seed accounts for sleep probe"]
+                if let data = try? JSONSerialization.data(withJSONObject: errReport, options: [.prettyPrinted, .sortedKeys]) {
+                    try? data.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+                }
+                return
+            }
+
+            let youtubeLazyOnLaunch = self.isSleeping(accountID: youtube.id)
+            let soundcloudLazyOnLaunch = self.isSleeping(accountID: soundcloud.id)
+            let facebookLazyOnLaunch = self.isSleeping(accountID: facebook.id)
+            let mutedChatLazyOnLaunch = self.isSleeping(accountID: mutedChat.id)
+            let zaloPreloadedOnLaunch = !self.isSleeping(accountID: zalo.id)
+
+            // 1. Wake YouTube, Facebook, SoundCloud, and Muted Chat with realistic local HTML
+            self.selectAccount(id: youtube.id)
+            let ytWebView = self.webViewForAccount(youtube)
+            let ytDataStoreBeforeSleep = ytWebView.configuration.websiteDataStore.identifier
+            ytWebView.stopLoading()
+            ytWebView.loadHTMLString(
+                "<!doctype html><html><head><title>YouTube Video</title></head><body><h1>Watch</h1></body></html>",
+                baseURL: URL(string: "https://www.youtube.com/watch?v=gvTest123")
+            )
+            self.lastKnownURLs[youtube.id] = URL(string: "https://www.youtube.com/watch?v=gvTest123")
+
+            self.selectAccount(id: facebook.id)
+            let fbWebView = self.webViewForAccount(facebook)
+            fbWebView.stopLoading()
+            fbWebView.loadHTMLString(
+                "<!doctype html><html><head><title>Facebook Feed</title></head><body><main>Feed</main></body></html>",
+                baseURL: facebook.url
+            )
+
+            self.selectAccount(id: mutedChat.id)
+            let mutedWebView = self.webViewForAccount(mutedChat)
+            mutedWebView.stopLoading()
+            mutedWebView.loadHTMLString(
+                "<!doctype html><html><head><title>Muted Chat</title></head><body><div class='conv-item'>Muted</div></body></html>",
+                baseURL: mutedChat.url
+            )
+
+            let mediaHarnessHTML = """
+            <!doctype html>
+            <html>
+            <head><title>SoundCloud Player</title></head>
+            <body>
+              <audio id="player" loop></audio>
+              <script>
+                (function() {
+                  var sampleRate = 8000;
+                  var buf = new ArrayBuffer(44 + sampleRate * 2);
+                  var view = new DataView(buf);
+                  function writeStr(off, s) { for (var i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); }
+                  writeStr(0, 'RIFF'); view.setUint32(4, 36 + sampleRate * 2, true);
+                  writeStr(8, 'WAVE'); writeStr(12, 'fmt '); view.setUint32(16, 16, true);
+                  view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+                  view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true);
+                  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+                  writeStr(36, 'data'); view.setUint32(40, sampleRate * 2, true);
+                  var audio = document.getElementById('player');
+                  audio.src = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+                  window.__play = function() { audio.play().catch(function() {}); return true; };
+                  window.__pause = function() { audio.pause(); return true; };
+                })();
+              </script>
+            </body>
+            </html>
+            """
+            self.selectAccount(id: soundcloud.id)
+            let scWebView = self.webViewForAccount(soundcloud)
+            scWebView.stopLoading()
+            scWebView.loadHTMLString(mediaHarnessHTML, baseURL: soundcloud.url)
+            try? await Task.sleep(for: .milliseconds(900))
+
+            // Verify DOM unread observer is disabled on muted chat and YouTube
+            let ytDomObserverEnabled = (try? await ytWebView.evaluateJavaScript(
+                "Boolean(window.__gvDomUnreadObserverEnabled)",
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? Bool) ?? true
+            let mutedDomObserverEnabled = (try? await mutedWebView.evaluateJavaScript(
+                "Boolean(window.__gvDomUnreadObserverEnabled)",
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? Bool) ?? true
+
+            // Start SoundCloud playback (has allowBackgroundAudio = true)
+            _ = try? await scWebView.evaluateJavaScript("window.__play()")
+            try? await Task.sleep(for: .milliseconds(350))
+
+            // Switch to Zalo (active tab)
+            self.selectAccount(id: zalo.id)
+            try? await Task.sleep(for: .milliseconds(300))
+            let loadedAfterWakingSocials = self.loadedAccountIDs.count
+
+            // 2. Run idle sweep with short 1s override timeout at future timestamp (+2s):
+            //    - Active Zalo must NOT sleep
+            //    - Keep-alive chat tabs must NOT sleep
+            //    - SoundCloud (allowBackgroundAudio + playing) must NOT sleep
+            //    - YouTube, Facebook, Muted Chat MUST auto-sleep!
+            let futureT1 = Date().addingTimeInterval(2.0)
+            let sleptOnSweep1 = await self.runIdleSleepSweep(now: futureT1, overrideTimeoutSeconds: 1.0)
+            let zaloAwakeAfterSweep1 = !self.isSleeping(accountID: zalo.id)
+            let scAwakeWhilePlaying = !self.isSleeping(accountID: soundcloud.id)
+            let ytSleptOnSweep1 = self.isSleeping(accountID: youtube.id)
+            let fbSleptOnSweep1 = self.isSleeping(accountID: facebook.id)
+            let mutedSleptOnSweep1 = self.isSleeping(accountID: mutedChat.id)
+
+            // 3. Pause SoundCloud, run idle sweep after timeout (+5s from futureT1) -> SoundCloud MUST sleep!
+            _ = try? await scWebView.evaluateJavaScript("window.__pause()")
+            try? await Task.sleep(for: .milliseconds(250))
+            let futureT2 = futureT1.addingTimeInterval(5.0)
+            _ = await self.runIdleSleepSweep(now: futureT2, overrideTimeoutSeconds: 1.0)
+            let scSleptAfterPauseAndIdle = self.isSleeping(accountID: soundcloud.id)
+
+            // 4. Wake YouTube -> verify same WKWebsiteDataStore identifier + restored URL!
+            self.wakeAccount(id: youtube.id, select: true)
+            try? await Task.sleep(for: .milliseconds(300))
+            let ytAwakeAfterClick = !self.isSleeping(accountID: youtube.id)
+            let ytWebViewAfterWake = self.webViewPool.existingWebView(for: youtube.id)
+            let ytDataStorePreserved = (ytWebViewAfterWake?.configuration.websiteDataStore.identifier == ytDataStoreBeforeSleep)
+            let ytRestoredURL = self.lastKnownURLs[youtube.id]?.absoluteString ?? ""
+
+            // 5. Switch back to Zalo, then manual Sleep Tab on YouTube
+            self.selectAccount(id: zalo.id)
+            try? await Task.sleep(for: .milliseconds(200))
+            self.sleepAccount(id: youtube.id, manual: true)
+            let ytSleptManually = self.isSleeping(accountID: youtube.id) && self.webViewPool.existingWebView(for: youtube.id) == nil
+
+            // 6. Edit a sleeping account's URL and delete a sleeping account -> zero crash, edited URL clears stale URL
+            self.updateAccount(
+                id: facebook.id,
+                name: "Facebook Edited",
+                template: .facebook,
+                urlString: "https://www.facebook.com/messages",
+                colorHex: facebook.colorHex,
+                isMuted: facebook.isMuted,
+                allowBackgroundAudio: facebook.allowBackgroundAudio,
+                keepAliveInBackground: false
+            )
+            let editedSleepingURLCleared = (self.lastKnownURLs[facebook.id] == nil)
+            self.removeAccount(id: mutedChat.id, clearSessionData: true)
+            let deletedSleepingAccountRemoved = !self.accounts.contains(where: { $0.id == mutedChat.id })
+
+            let report: [String: Any] = [
+                "totalAccountsInitially": initialLoadedIDs.count + initialSleepingIDs.count,
+                "initialLoadedCount": initialLoadedIDs.count,
+                "initialSleepingCount": initialSleepingIDs.count,
+                "preloadedOnlyEligible": preloadedOnlyEligible,
+                "youtubeLazyOnLaunch": youtubeLazyOnLaunch,
+                "soundcloudLazyOnLaunch": soundcloudLazyOnLaunch,
+                "facebookLazyOnLaunch": facebookLazyOnLaunch,
+                "mutedChatLazyOnLaunch": mutedChatLazyOnLaunch,
+                "zaloPreloadedOnLaunch": zaloPreloadedOnLaunch,
+                "ytDomObserverDisabled": !ytDomObserverEnabled,
+                "mutedDomObserverDisabled": !mutedDomObserverEnabled,
+                "loadedAfterWakingSocials": loadedAfterWakingSocials,
+                "sleptOnSweep1": sleptOnSweep1,
+                "zaloAwakeAfterSweep1": zaloAwakeAfterSweep1,
+                "scAwakeWhilePlaying": scAwakeWhilePlaying,
+                "ytSleptOnSweep1": ytSleptOnSweep1,
+                "fbSleptOnSweep1": fbSleptOnSweep1,
+                "mutedSleptOnSweep1": mutedSleptOnSweep1,
+                "scSleptAfterPauseAndIdle": scSleptAfterPauseAndIdle,
+                "ytAwakeAfterClick": ytAwakeAfterClick,
+                "ytDataStorePreserved": ytDataStorePreserved,
+                "ytRestoredURL": ytRestoredURL,
+                "ytSleptManually": ytSleptManually,
+                "editedSleepingURLCleared": editedSleepingURLCleared,
+                "deletedSleepingAccountRemoved": deletedSleepingAccountRemoved,
+                "finalLoadedCount": self.loadedAccountIDs.count
             ]
             if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
                 try? data.write(to: URL(fileURLWithPath: outputPath), options: .atomic)

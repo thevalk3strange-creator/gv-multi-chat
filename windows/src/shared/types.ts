@@ -42,6 +42,8 @@ export interface ChannelCategoryInfo {
   displayName: string;
 }
 
+export type IdleSleepTimeoutMinutes = 5 | 10 | 15 | 30;
+
 export interface ChatAccount {
   id: string;
   name: string;
@@ -51,6 +53,7 @@ export interface ChatAccount {
   isMuted: boolean;
   allowBackgroundAudio: boolean;
   adBlockEnabled: boolean;
+  keepAliveInBackground: boolean;
   sortOrder: number;
   createdAt: string;
 }
@@ -59,6 +62,8 @@ export interface AppConfig {
   sidebarCompact: boolean;
   selectedAccountId: string | null;
   autoPauseInactiveMedia: boolean;
+  idleAutoSleepEnabled: boolean;
+  idleSleepTimeoutMinutes: IdleSleepTimeoutMinutes;
 }
 
 export interface WebNavigationState {
@@ -103,6 +108,7 @@ export interface AccountInputPayload {
   isMuted: boolean;
   allowBackgroundAudio: boolean;
   adBlockEnabled?: boolean;
+  keepAliveInBackground?: boolean;
 }
 
 export interface AccountUpdatePayload extends AccountInputPayload {
@@ -119,6 +125,11 @@ export interface RendererSnapshot {
   selectedAccountId: string | null;
   sidebarCompact: boolean;
   autoPauseInactiveMedia: boolean;
+  idleAutoSleepEnabled: boolean;
+  idleSleepTimeoutMinutes: IdleSleepTimeoutMinutes;
+  loadedAccountIds: string[];
+  manuallySleptAccountIds: string[];
+  lastKnownUrls: Record<string, string>;
   unreadCounts: Record<string, number>;
   totalUnread: number;
   navigationStates: Record<string, WebNavigationState>;
@@ -139,7 +150,13 @@ export interface GVMultiChatAPI {
   toggleMute(accountId: string): Promise<void>;
   toggleAllowBackgroundAudio(accountId: string): Promise<void>;
   toggleYouTubeAdBlock(accountId: string): Promise<void>;
+  toggleKeepAliveInBackground(accountId: string): Promise<void>;
   toggleAutoPauseInactiveMedia(): Promise<boolean>;
+  sleepAccount(accountId: string): Promise<void>;
+  wakeAccount(accountId: string): Promise<void>;
+  sleepAllIdleTabs(): Promise<number>;
+  setIdleAutoSleepEnabled(enabled: boolean): Promise<boolean>;
+  setIdleSleepTimeoutMinutes(minutes: IdleSleepTimeoutMinutes): Promise<IdleSleepTimeoutMinutes>;
   moveAccount(accountId: string, offset: -1 | 1): Promise<void>;
   reorderAccount(sourceId: string, targetId: string): Promise<void>;
   reloadAccount(accountId: string, bypassCache?: boolean): Promise<void>;

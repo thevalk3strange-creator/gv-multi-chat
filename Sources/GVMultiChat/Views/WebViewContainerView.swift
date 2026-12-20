@@ -61,7 +61,7 @@ final class WebViewHostNSView: NSView {
         return activeWebView.hitTest(converted) ?? self
     }
 
-    func display(activeWebView: WKWebView, allWebViews: [WKWebView]) {
+    func display(activeWebView: WKWebView?, allWebViews: [WKWebView]) {
         self.activeWebView = activeWebView
 
         if backdropView.superview !== self {
@@ -69,6 +69,12 @@ final class WebViewHostNSView: NSView {
         }
 
         let targetFrame = bounds.isEmpty ? NSRect(x: 0, y: 0, width: 920, height: 620) : bounds
+
+        // Detach any stale WebViews that have been slept or removed from the pool.
+        let allowedSet = Set(allWebViews.map(ObjectIdentifier.init))
+        for subview in subviews where subview !== backdropView && !allowedSet.contains(ObjectIdentifier(subview)) {
+            subview.removeFromSuperview()
+        }
 
         // Keep background WebViews attached and non-hidden below the opaque backdrop so
         // WebKit timers, MutationObservers, and chat WebSockets stay alive in real time.
@@ -81,6 +87,26 @@ final class WebViewHostNSView: NSView {
             if candidate.isHidden {
                 candidate.isHidden = false
             }
+        }
+
+        guard let activeWebView else {
+            // Keep backdrop on top when active tab is manually sleeping so background keep-alive WebViews stay hidden behind it.
+            if subviews.last !== backdropView {
+                let backdropPtr = Unmanaged.passUnretained(backdropView).toOpaque()
+                var ctx = backdropPtr
+                withUnsafeMutablePointer(to: &ctx) { ctxPtr in
+                    sortSubviews({ viewA, viewB, rawCtx in
+                        guard let rawCtx else { return .orderedSame }
+                        let bRaw = rawCtx.assumingMemoryBound(to: UnsafeMutableRawPointer.self).pointee
+                        let rA = Unmanaged.passUnretained(viewA).toOpaque() == bRaw ? 1 : 0
+                        let rB = Unmanaged.passUnretained(viewB).toOpaque() == bRaw ? 1 : 0
+                        if rA < rB { return .orderedAscending }
+                        if rA > rB { return .orderedDescending }
+                        return .orderedSame
+                    }, context: ctxPtr)
+                }
+            }
+            return
         }
 
         if activeWebView.superview !== self {
@@ -142,15 +168,77 @@ struct WebViewContainerView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WebViewHostNSView {
         let host = WebViewHostNSView(frame: .zero)
-        let webView = viewModel.webViewForAccount(account)
-        host.display(activeWebView: webView, allWebViews: viewModel.allLoadedWebViews())
+        let activeWebView = viewModel.isSelectedAccountManuallySlept
+            ? nil
+            : viewModel.webViewForAccount(account)
+        host.display(activeWebView: activeWebView, allWebViews: viewModel.allLoadedWebViews())
         return host
     }
 
     func updateNSView(_ nsView: WebViewHostNSView, context: Context) {
         let _ = viewModel.preloadedWebViewCount
-        let webView = viewModel.webViewForAccount(account)
-        nsView.display(activeWebView: webView, allWebViews: viewModel.allLoadedWebViews())
+        let _ = viewModel.loadedAccountIDs
+        let activeWebView = viewModel.isSelectedAccountManuallySlept
+            ? nil
+            : viewModel.webViewForAccount(account)
+        nsView.display(activeWebView: activeWebView, allWebViews: viewModel.allLoadedWebViews())
+    }
+}
+
+/// Lightweight native placeholder displayed when the currently selected tab was manually slept.
+struct SleepingTabPlaceholderView: View {
+    let account: ChatAccount
+    let lastURL: URL?
+    let onWake: () -> Void
+
+    var body: some View {
+        VStack(spacing: 14) {
+            ZStack(alignment: .bottomTrailing) {
+                ChannelLogoView(
+                    template: account.template,
+                    url: lastURL ?? account.url,
+                    colorHex: account.colorHex,
+                    size: 56
+                )
+                .opacity(0.75)
+
+                Image(systemName: "moon.zzz.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(6)
+                    .background(Circle().fill(Color.accentColor))
+                    .offset(x: 6, y: 6)
+            }
+
+            VStack(spacing: 4) {
+                Text("\(account.name) is Sleeping")
+                    .font(.title3.weight(.semibold))
+
+                Text("This tab was put to sleep to free WebKit RAM. Your login session and cookies are preserved.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+
+                if let host = (lastURL ?? account.url)?.host, !host.isEmpty {
+                    Text(host)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.tertiary)
+                        .padding(.top, 2)
+                }
+            }
+
+            Button {
+                onWake()
+            } label: {
+                Label("Wake Tab", systemImage: "bolt.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.background)
     }
 }
 

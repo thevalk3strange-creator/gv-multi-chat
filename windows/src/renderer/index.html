@@ -106,6 +106,28 @@
             </svg>
           </button>
           <button
+            id="btn-sleep-idle"
+            class="icon-btn"
+            type="button"
+            title="Sleep All Idle Tabs to Free RAM (Ctrl+Shift+Z)"
+            aria-label="Sleep All Idle Tabs"
+          >
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M12.5 9.8A5.2 5.2 0 0 1 6.2 3.5a5.3 5.3 0 1 0 6.3 6.3Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+              <path d="M9.5 3H12.5L9.5 6H12.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button
+            id="btn-auto-sleep"
+            class="icon-btn active"
+            type="button"
+            title="Idle Auto-Sleep: ON (10m) — Click to toggle (configure timeout in Channels menu)"
+            aria-label="Toggle Idle Auto-Sleep"
+            aria-pressed="true"
+          >
+            <span id="auto-sleep-label" class="toolbar-mini-label">10m</span>
+          </button>
+          <button
             id="btn-auto-pause"
             class="icon-btn active"
             type="button"
@@ -182,6 +204,16 @@
             <button id="error-retry-btn" class="btn btn-primary" type="button">Retry</button>
           </div>
         </div>
+
+        <div id="sleeping-state" class="state-overlay hidden">
+          <div class="state-card">
+            <div class="state-icon">🌙</div>
+            <h2 id="sleeping-title">Tab is Sleeping</h2>
+            <p id="sleeping-description">This tab was put to sleep to free RAM. Your login session and cookies are preserved.</p>
+            <p id="sleeping-host" class="sleeping-host"></p>
+            <button id="sleeping-wake-btn" class="btn btn-primary" type="button">Wake Tab</button>
+          </div>
+        </div>
       </main>
     </div>
   </div>
@@ -236,6 +268,11 @@
         <label id="account-adblock-row" class="checkbox-row hidden" title="Filter YouTube / YouTube Music ad requests, hide promoted banners, and auto-skip video ads.">
           <input id="account-adblock" type="checkbox" />
           <span>Block &amp; auto-skip YouTube ads</span>
+        </label>
+
+        <label class="checkbox-row" title="Preload on launch and prevent idle auto-sleep for real-time notifications. Turn off for social/media tabs to save RAM. Muted accounts always lazy-load and can auto-sleep.">
+          <input id="account-keep-alive" type="checkbox" />
+          <span>Keep alive in background (prevent auto-sleep)</span>
         </label>
 
         <div id="editor-error" class="form-error hidden"></div>
