@@ -19,6 +19,7 @@ export type ChannelTemplateId =
   | 'threads'
   | 'x'
   | 'youtube'
+  | 'youtubeMusic'
   | 'soundcloud'
   | 'metaBusiness'
   | 'shopeeSeller'
@@ -49,6 +50,7 @@ export interface ChatAccount {
   colorHex: string;
   isMuted: boolean;
   allowBackgroundAudio: boolean;
+  adBlockEnabled: boolean;
   sortOrder: number;
   createdAt: string;
 }
@@ -100,6 +102,7 @@ export interface AccountInputPayload {
   colorHex: string;
   isMuted: boolean;
   allowBackgroundAudio: boolean;
+  adBlockEnabled?: boolean;
 }
 
 export interface AccountUpdatePayload extends AccountInputPayload {
@@ -135,6 +138,7 @@ export interface GVMultiChatAPI {
   removeAccount(accountId: string): Promise<void>;
   toggleMute(accountId: string): Promise<void>;
   toggleAllowBackgroundAudio(accountId: string): Promise<void>;
+  toggleYouTubeAdBlock(accountId: string): Promise<void>;
   toggleAutoPauseInactiveMedia(): Promise<boolean>;
   moveAccount(accountId: string, offset: -1 | 1): Promise<void>;
   reorderAccount(sourceId: string, targetId: string): Promise<void>;

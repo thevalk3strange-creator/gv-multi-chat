@@ -16,6 +16,7 @@ function makeAccount(overrides: Partial<ChatAccount> = {}): ChatAccount {
     colorHex: '#0F0F0F',
     isMuted: false,
     allowBackgroundAudio: false,
+    adBlockEnabled: false,
     sortOrder: 0,
     createdAt: '2026-01-01T00:00:00.000Z',
     ...overrides
@@ -112,6 +113,38 @@ describe('NavigationPolicyRouter', () => {
       routeNavigation('https://bandcamp.example.com/merch', soundcloud, { isNewWindow: true })
     ).toBe('openExternalBrowser');
     expect(routeInPopup('https://bandcamp.example.com/merch', soundcloud, true)).toBe(
+      'openExternalBrowser'
+    );
+  });
+
+  it('routes YouTube Music Google OAuth and media family in-app while sending unrelated links externally', () => {
+    const ytm = makeAccount({
+      template: 'youtubeMusic',
+      urlString: 'https://music.youtube.com',
+      colorHex: '#FF0000',
+      allowBackgroundAudio: true,
+      adBlockEnabled: true
+    });
+    const inFamilyUrls = [
+      'https://music.youtube.com/watch?v=abc',
+      'https://www.youtube.com/watch?v=abc',
+      'https://youtu.be/abc',
+      'https://rr1---sn-abc.googlevideo.com/videoplayback',
+      'https://accounts.google.com/o/oauth2/v2/auth?client_id=ytm',
+      'https://accounts.youtube.com/accounts/SetSID',
+      'https://consent.youtube.com/m?continue=https://music.youtube.com',
+      'https://www.google.com/accounts/Logout'
+    ];
+    for (const url of inFamilyUrls) {
+      expect(routeNavigation(url, ytm, { isNewWindow: false })).toBe('allowInApp');
+      expect(routeNavigation(url, ytm, { isNewWindow: true })).toBe('openPopup');
+      expect(routeInPopup(url, ytm, true)).toBe('allowInApp');
+    }
+
+    expect(
+      routeNavigation('https://open.spotify.com/track/123', ytm, { isNewWindow: true })
+    ).toBe('openExternalBrowser');
+    expect(routeInPopup('https://open.spotify.com/track/123', ytm, true)).toBe(
       'openExternalBrowser'
     );
   });

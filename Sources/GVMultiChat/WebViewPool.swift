@@ -9,9 +9,48 @@ final class WebViewPool {
         let webView: WKWebView
         let coordinator: WebViewCoordinator
         var loadedURLString: String
+        var hasYouTubeEnhancerScript: Bool
+        var hasYouTubeRuleList: Bool
+        var desiredYouTubeAdBlockEnabled: Bool
     }
 
     private var entries: [UUID: Entry] = [:]
+    private var youtubeRuleList: WKContentRuleList?
+    private var youtubeRuleListCompileTask: Task<WKContentRuleList?, Never>?
+    private(set) var youtubeRuleListCompileError: String?
+
+    var isYouTubeRuleListCompiled: Bool {
+        youtubeRuleList != nil
+    }
+
+    func ensureYouTubeRuleListCompiled() async -> WKContentRuleList? {
+        if let youtubeRuleList {
+            return youtubeRuleList
+        }
+        if let existingTask = youtubeRuleListCompileTask {
+            return await existingTask.value
+        }
+
+        let task = Task<WKContentRuleList?, Never> { @MainActor [weak self] in
+            do {
+                let compiled = try await YouTubeAdBlocker.compileContentRuleList()
+                self?.youtubeRuleList = compiled
+                self?.youtubeRuleListCompileError = nil
+                NSLog("[GVMultiChat] Compiled WKContentRuleList '%@' successfully.", YouTubeAdBlocker.ruleListIdentifier)
+                return compiled
+            } catch {
+                self?.youtubeRuleListCompileError = error.localizedDescription
+                NSLog("[GVMultiChat] Failed to compile WKContentRuleList '%@': %@", YouTubeAdBlocker.ruleListIdentifier, error.localizedDescription)
+                return nil
+            }
+        }
+        youtubeRuleListCompileTask = task
+        let result = await task.value
+        if result == nil {
+            youtubeRuleListCompileTask = nil
+        }
+        return result
+    }
 
     var allWebViews: [WKWebView] {
         entries.values.map(\.webView)
@@ -66,6 +105,28 @@ final class WebViewPool {
             forMainFrameOnly: false
         )
         userContentController.addUserScript(userScript)
+
+        var hasYouTubeEnhancerScript = false
+        var hasYouTubeRuleList = false
+        if account.template.supportsYouTubeAdBlock {
+            let ytScript = WKUserScript(
+                source: YouTubeAdBlocker.enhancementScript(
+                    adBlockEnabled: account.adBlockEnabled,
+                    template: account.template
+                ),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+            userContentController.addUserScript(ytScript)
+            hasYouTubeEnhancerScript = true
+        }
+
+        let shouldAttachRuleList = YouTubeAdBlocker.shouldApplyAdBlock(for: account)
+        if shouldAttachRuleList, let compiledRuleList = youtubeRuleList {
+            userContentController.add(compiledRuleList)
+            hasYouTubeRuleList = true
+        }
+
         userContentController.add(
             WeakScriptMessageHandler(coordinator),
             name: WebViewScripts.bridgeHandlerName
@@ -78,15 +139,42 @@ final class WebViewPool {
         webView.uiDelegate = coordinator
         coordinator.attachObservers(to: webView)
 
-        if let url = account.url {
-            webView.load(URLRequest(url: url))
-        }
-
         entries[account.id] = Entry(
             webView: webView,
             coordinator: coordinator,
-            loadedURLString: account.urlString
+            loadedURLString: account.urlString,
+            hasYouTubeEnhancerScript: hasYouTubeEnhancerScript,
+            hasYouTubeRuleList: hasYouTubeRuleList,
+            desiredYouTubeAdBlockEnabled: shouldAttachRuleList
         )
+
+        if let url = account.url {
+            if shouldAttachRuleList && !hasYouTubeRuleList {
+                // Compile WKContentRuleList before the initial YouTube / YouTube Music load
+                // so the very first navigation is already ad-filtered.
+                let accountID = account.id
+                Task { @MainActor [weak self, weak webView] in
+                    guard let self, let webView else { return }
+                    let compiled = await self.ensureYouTubeRuleListCompiled()
+                    guard var entry = self.entries[accountID], entry.webView === webView else { return }
+                    let currentAccount = accountProvider(accountID) ?? account
+                    if let compiled,
+                       entry.desiredYouTubeAdBlockEnabled,
+                       YouTubeAdBlocker.shouldApplyAdBlock(for: currentAccount),
+                       !entry.hasYouTubeRuleList {
+                        webView.configuration.userContentController.add(compiled)
+                        entry.hasYouTubeRuleList = true
+                        self.entries[accountID] = entry
+                    }
+                    if webView.url == nil && !webView.isLoading, let targetURL = currentAccount.url {
+                        webView.load(URLRequest(url: targetURL))
+                    }
+                }
+            } else {
+                webView.load(URLRequest(url: url))
+            }
+        }
+
         return webView
     }
 
@@ -108,6 +196,85 @@ final class WebViewPool {
         }
     }
 
+    func applyYouTubeAdBlockState(for account: ChatAccount) {
+        guard var entry = entries[account.id] else { return }
+        let webView = entry.webView
+        let controller = webView.configuration.userContentController
+        let enabled = YouTubeAdBlocker.shouldApplyAdBlock(for: account)
+        entry.desiredYouTubeAdBlockEnabled = enabled
+
+        // Rebuild user scripts so future page reloads start with the exact current template
+        // and adBlockEnabled preference (never reverting to stale creation-time state).
+        controller.removeAllUserScripts()
+        controller.addUserScript(
+            WKUserScript(
+                source: WebViewScripts.bridgeScript(for: account.template),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false
+            )
+        )
+
+        if account.template.supportsYouTubeAdBlock {
+            let source = YouTubeAdBlocker.enhancementScript(
+                adBlockEnabled: account.adBlockEnabled,
+                template: account.template
+            )
+            controller.addUserScript(
+                WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+            )
+            let needsInitialRuntimeInstall = !entry.hasYouTubeEnhancerScript
+            entry.hasYouTubeEnhancerScript = true
+            entries[account.id] = entry
+
+            if needsInitialRuntimeInstall {
+                webView.evaluateJavaScript(source) { _, _ in }
+            }
+
+            if enabled {
+                if let compiled = youtubeRuleList {
+                    if !entry.hasYouTubeRuleList {
+                        controller.add(compiled)
+                        entry.hasYouTubeRuleList = true
+                        entries[account.id] = entry
+                    }
+                } else {
+                    let accountID = account.id
+                    Task { @MainActor [weak self, weak webView] in
+                        guard let self, let webView else { return }
+                        guard let compiled = await self.ensureYouTubeRuleListCompiled() else { return }
+                        guard var latest = self.entries[accountID],
+                              latest.webView === webView,
+                              latest.desiredYouTubeAdBlockEnabled else {
+                            return
+                        }
+                        if !latest.hasYouTubeRuleList {
+                            webView.configuration.userContentController.add(compiled)
+                            latest.hasYouTubeRuleList = true
+                            self.entries[accountID] = latest
+                        }
+                    }
+                }
+            } else if entry.hasYouTubeRuleList {
+                controller.removeAllContentRuleLists()
+                entry.hasYouTubeRuleList = false
+                entries[account.id] = entry
+            }
+
+            webView.evaluateJavaScript(YouTubeAdBlocker.setAdBlockEnabledScript(enabled: enabled)) { _, _ in }
+        } else {
+            if entry.hasYouTubeRuleList {
+                controller.removeAllContentRuleLists()
+                entry.hasYouTubeRuleList = false
+            }
+            let wasInstalled = entry.hasYouTubeEnhancerScript
+            entry.hasYouTubeEnhancerScript = false
+            entries[account.id] = entry
+            if wasInstalled {
+                webView.evaluateJavaScript(YouTubeAdBlocker.setAdBlockEnabledScript(enabled: false)) { _, _ in }
+            }
+        }
+    }
+
     func updateAccountURLIfNeeded(for account: ChatAccount) {
         guard var entry = entries[account.id],
               entry.loadedURLString != account.urlString,
@@ -124,6 +291,7 @@ final class WebViewPool {
             entry.webView.stopLoading()
             entry.webView.navigationDelegate = nil
             entry.webView.uiDelegate = nil
+            entry.webView.configuration.userContentController.removeAllContentRuleLists()
             entry.webView.configuration.userContentController.removeScriptMessageHandler(
                 forName: WebViewScripts.bridgeHandlerName
             )

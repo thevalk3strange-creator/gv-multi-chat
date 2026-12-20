@@ -30,6 +30,7 @@ const EXPECTED_ICONS = [
   'whatsapp.png',
   'x.png',
   'youtube.png',
+  'youtubemusic.png',
   'zalo.png',
   'zaloOA.png'
 ];

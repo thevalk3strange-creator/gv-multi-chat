@@ -30,6 +30,8 @@ const api: GVMultiChatAPI = {
   toggleMute: (accountId: string) => ipcRenderer.invoke('accounts:toggleMute', accountId),
   toggleAllowBackgroundAudio: (accountId: string) =>
     ipcRenderer.invoke('accounts:toggleAllowBackgroundAudio', accountId),
+  toggleYouTubeAdBlock: (accountId: string) =>
+    ipcRenderer.invoke('accounts:toggleYouTubeAdBlock', accountId),
   toggleAutoPauseInactiveMedia: () => ipcRenderer.invoke('app:toggleAutoPauseInactiveMedia'),
   moveAccount: (accountId: string, offset: -1 | 1) => ipcRenderer.invoke('accounts:move', accountId, offset),
   reorderAccount: (sourceId: string, targetId: string) =>

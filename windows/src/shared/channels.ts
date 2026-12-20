@@ -13,7 +13,7 @@ export const CHANNEL_CATEGORIES: ChannelCategoryInfo[] = [
 ];
 
 /**
- * Built-in 22 non-AI messaging, work, social, media, and seller channels + custom website preset.
+ * Built-in 23 non-AI messaging, work, social, media, and seller channels + custom website preset.
  * Lark intentionally uses the public `https://www.larksuite.com/messenger` entry point.
  */
 export const CHANNEL_TEMPLATES: ChannelTemplate[] = [
@@ -137,7 +137,7 @@ export const CHANNEL_TEMPLATES: ChannelTemplate[] = [
     allowedHostSuffixes: ['mail.google.com', 'accounts.google.com']
   },
 
-  // Popular Socials & Seller Hubs (11)
+  // Popular Socials & Seller Hubs (12)
   {
     id: 'facebook',
     category: 'socialAndSeller',
@@ -206,7 +206,17 @@ export const CHANNEL_TEMPLATES: ChannelTemplate[] = [
     defaultColorHex: '#FF0000',
     shortBadgeText: 'YT',
     iconResourceName: 'youtube',
-    allowedHostSuffixes: ['youtube.com', 'youtu.be', 'youtube-nocookie.com', 'accounts.google.com']
+    allowedHostSuffixes: ['youtube.com', 'youtu.be', 'youtube-nocookie.com', 'googlevideo.com', 'accounts.google.com']
+  },
+  {
+    id: 'youtubeMusic',
+    category: 'socialAndSeller',
+    displayName: 'YouTube Music',
+    defaultUrl: 'https://music.youtube.com',
+    defaultColorHex: '#FF0000',
+    shortBadgeText: 'YM',
+    iconResourceName: 'youtubemusic',
+    allowedHostSuffixes: ['music.youtube.com', 'youtube.com', 'youtu.be', 'youtube-nocookie.com', 'googlevideo.com', 'accounts.google.com']
   },
   {
     id: 'soundcloud',
@@ -291,6 +301,14 @@ export function getChannelTemplate(id: ChannelTemplateId | string): ChannelTempl
 
 export function isValidChannelTemplateId(id: string): id is ChannelTemplateId {
   return TEMPLATE_BY_ID.has(id as ChannelTemplateId);
+}
+
+export function defaultAllowBackgroundAudioForTemplate(id: ChannelTemplateId): boolean {
+  return id === 'youtubeMusic' || id === 'soundcloud';
+}
+
+export function supportsYouTubeAdBlock(id: ChannelTemplateId): boolean {
+  return id === 'youtube' || id === 'youtubeMusic';
 }
 
 export function templatesInCategory(category: ChannelCategoryId): ChannelTemplate[] {

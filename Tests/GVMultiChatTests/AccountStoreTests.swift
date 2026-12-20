@@ -193,5 +193,38 @@ struct AccountStoreTests {
         #expect(reloaded[0].allowBackgroundAudio == true)
         #expect(reloaded[1].template == .youtube)
         #expect(reloaded[1].allowBackgroundAudio == false)
+        #expect(reloaded[1].adBlockEnabled == true)
+    }
+
+    @Test("YouTube Music defaults allowBackgroundAudio and adBlockEnabled to true while respecting user overrides")
+    func youtubeMusicDefaultsAndOverridesRoundTrip() throws {
+        let url = makeTempStoreURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let store = AccountStore(storageURL: url)
+        let ytmDefault = ChatAccount(name: "YouTube Music", template: .youtubeMusic, sortOrder: 0)
+        #expect(ytmDefault.allowBackgroundAudio == true)
+        #expect(ytmDefault.adBlockEnabled == true)
+
+        let ytmDisabled = ChatAccount(
+            name: "YouTube Music Strict",
+            template: .youtubeMusic,
+            allowBackgroundAudio: false,
+            adBlockEnabled: false,
+            sortOrder: 1
+        )
+        let ytDefault = ChatAccount(name: "YouTube", template: .youtube, sortOrder: 2)
+        #expect(ytDefault.allowBackgroundAudio == false)
+        #expect(ytDefault.adBlockEnabled == true)
+
+        try store.save([ytmDefault, ytmDisabled, ytDefault])
+        let reloaded = try store.load()
+        #expect(reloaded.count == 3)
+        #expect(reloaded[0].allowBackgroundAudio == true)
+        #expect(reloaded[0].adBlockEnabled == true)
+        #expect(reloaded[1].allowBackgroundAudio == false)
+        #expect(reloaded[1].adBlockEnabled == false)
+        #expect(reloaded[2].allowBackgroundAudio == false)
+        #expect(reloaded[2].adBlockEnabled == true)
     }
 }

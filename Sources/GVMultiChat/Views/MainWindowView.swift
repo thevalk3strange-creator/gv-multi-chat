@@ -80,6 +80,25 @@ struct MainWindowView: View {
                 )
 
                 if let account = viewModel.selectedAccount {
+                    if account.template.supportsYouTubeAdBlock {
+                        Button {
+                            viewModel.toggleYouTubeAdBlock(accountID: account.id)
+                        } label: {
+                            Image(systemName: account.adBlockEnabled ? "shield.fill" : "shield.slash")
+                                .foregroundStyle(account.adBlockEnabled ? Color.accentColor : Color.secondary)
+                        }
+                        .help(
+                            account.adBlockEnabled
+                                ? "YouTube Ad-Block: ON — Click to disable for \(account.name)"
+                                : "YouTube Ad-Block: OFF — Click to enable for \(account.name)"
+                        )
+                        .accessibilityLabel(
+                            account.adBlockEnabled
+                                ? "YouTube Ad-Block On"
+                                : "YouTube Ad-Block Off"
+                        )
+                    }
+
                     Button {
                         viewModel.toggleMute(accountID: account.id)
                     } label: {
@@ -111,19 +130,20 @@ struct MainWindowView: View {
             }
         }
         .sheet(isPresented: $viewModel.isAddingAccount) {
-            AccountEditorSheet(mode: .add) { name, template, urlString, colorHex, isMuted, allowBackgroundAudio in
+            AccountEditorSheet(mode: .add) { name, template, urlString, colorHex, isMuted, allowBackgroundAudio, adBlockEnabled in
                 viewModel.addAccount(
                     name: name,
                     template: template,
                     urlString: urlString,
                     colorHex: colorHex,
                     isMuted: isMuted,
-                    allowBackgroundAudio: allowBackgroundAudio
+                    allowBackgroundAudio: allowBackgroundAudio,
+                    adBlockEnabled: adBlockEnabled
                 )
             }
         }
         .sheet(item: $viewModel.editingAccount) { account in
-            AccountEditorSheet(mode: .edit(account)) { name, template, urlString, colorHex, isMuted, allowBackgroundAudio in
+            AccountEditorSheet(mode: .edit(account)) { name, template, urlString, colorHex, isMuted, allowBackgroundAudio, adBlockEnabled in
                 viewModel.updateAccount(
                     id: account.id,
                     name: name,
@@ -131,7 +151,8 @@ struct MainWindowView: View {
                     urlString: urlString,
                     colorHex: colorHex,
                     isMuted: isMuted,
-                    allowBackgroundAudio: allowBackgroundAudio
+                    allowBackgroundAudio: allowBackgroundAudio,
+                    adBlockEnabled: adBlockEnabled
                 )
             }
         }

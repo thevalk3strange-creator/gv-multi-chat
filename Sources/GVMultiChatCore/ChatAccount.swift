@@ -61,6 +61,7 @@ public struct ChatAccount: Identifiable, Codable, Equatable, Sendable {
     public var colorHex: String
     public var isMuted: Bool
     public var allowBackgroundAudio: Bool
+    public var adBlockEnabled: Bool
     public var sortOrder: Int
     public let createdAt: Date
 
@@ -72,6 +73,7 @@ public struct ChatAccount: Identifiable, Codable, Equatable, Sendable {
         case colorHex
         case isMuted
         case allowBackgroundAudio
+        case adBlockEnabled
         case sortOrder
         case createdAt
     }
@@ -83,7 +85,8 @@ public struct ChatAccount: Identifiable, Codable, Equatable, Sendable {
         urlString: String? = nil,
         colorHex: String? = nil,
         isMuted: Bool = false,
-        allowBackgroundAudio: Bool = false,
+        allowBackgroundAudio: Bool? = nil,
+        adBlockEnabled: Bool? = nil,
         sortOrder: Int = 0,
         createdAt: Date = Date()
     ) {
@@ -95,7 +98,8 @@ public struct ChatAccount: Identifiable, Codable, Equatable, Sendable {
         self.urlString = urlString ?? template.defaultURL.absoluteString
         self.colorHex = colorHex ?? template.defaultColorHex
         self.isMuted = isMuted
-        self.allowBackgroundAudio = allowBackgroundAudio
+        self.allowBackgroundAudio = allowBackgroundAudio ?? template.defaultAllowBackgroundAudio
+        self.adBlockEnabled = adBlockEnabled ?? template.supportsYouTubeAdBlock
         self.sortOrder = sortOrder
         self.createdAt = createdAt
     }
@@ -108,7 +112,10 @@ public struct ChatAccount: Identifiable, Codable, Equatable, Sendable {
         urlString = try container.decode(String.self, forKey: .urlString)
         colorHex = try container.decode(String.self, forKey: .colorHex)
         isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
-        allowBackgroundAudio = try container.decodeIfPresent(Bool.self, forKey: .allowBackgroundAudio) ?? false
+        allowBackgroundAudio = try container.decodeIfPresent(Bool.self, forKey: .allowBackgroundAudio)
+            ?? template.defaultAllowBackgroundAudio
+        adBlockEnabled = try container.decodeIfPresent(Bool.self, forKey: .adBlockEnabled)
+            ?? template.supportsYouTubeAdBlock
         sortOrder = try container.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
     }

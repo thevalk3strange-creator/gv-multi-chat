@@ -3,10 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   DEFAULT_PRESET_IDS,
+  defaultAllowBackgroundAudioForTemplate,
   getChannelTemplate,
   isValidChannelTemplateId,
   normalizeAccountUrl,
-  normalizeHexColor
+  normalizeHexColor,
+  supportsYouTubeAdBlock
 } from '../shared/channels';
 import type { AppConfig, ChatAccount } from '../shared/types';
 
@@ -47,7 +49,8 @@ export class AccountStore {
         urlString: template.defaultUrl,
         colorHex: template.defaultColorHex,
         isMuted: false,
-        allowBackgroundAudio: false,
+        allowBackgroundAudio: defaultAllowBackgroundAudioForTemplate(template.id),
+        adBlockEnabled: supportsYouTubeAdBlock(template.id),
         sortOrder: index,
         createdAt: now
       };
@@ -183,7 +186,15 @@ export class AccountStore {
       template.defaultColorHex
     );
     const isMuted = Boolean(obj.isMuted);
-    const allowBackgroundAudio = Boolean(obj.allowBackgroundAudio);
+    const allowBackgroundAudio =
+      typeof obj.allowBackgroundAudio === 'boolean'
+        ? obj.allowBackgroundAudio
+        : defaultAllowBackgroundAudioForTemplate(template.id);
+    const adBlockEnabled = supportsYouTubeAdBlock(template.id)
+      ? typeof obj.adBlockEnabled === 'boolean'
+        ? obj.adBlockEnabled
+        : true
+      : false;
     const sortOrder =
       typeof obj.sortOrder === 'number' && Number.isFinite(obj.sortOrder)
         ? Math.floor(obj.sortOrder)
@@ -201,6 +212,7 @@ export class AccountStore {
       colorHex,
       isMuted,
       allowBackgroundAudio,
+      adBlockEnabled,
       sortOrder,
       createdAt
     };

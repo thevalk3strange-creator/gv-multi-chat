@@ -144,6 +144,11 @@ struct SidebarView: View {
         Button(account.allowBackgroundAudio ? "Pause Media When Inactive" : "Allow Background Audio") {
             viewModel.toggleAllowBackgroundAudio(accountID: account.id)
         }
+        if account.template.supportsYouTubeAdBlock {
+            Button(account.adBlockEnabled ? "Disable YouTube Ad-Block" : "Enable YouTube Ad-Block") {
+                viewModel.toggleYouTubeAdBlock(accountID: account.id)
+            }
+        }
         Button("Send Test Notification") {
             viewModel.sendTestNotification(for: account)
         }

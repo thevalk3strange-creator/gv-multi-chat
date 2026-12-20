@@ -16,10 +16,12 @@ import {
   ACCOUNT_COLOR_PRESETS,
   CHANNEL_CATEGORIES,
   CHANNEL_TEMPLATES,
+  defaultAllowBackgroundAudioForTemplate,
   getChannelTemplate,
   isValidChannelTemplateId,
   normalizeAccountUrl,
-  normalizeHexColor
+  normalizeHexColor,
+  supportsYouTubeAdBlock
 } from '../shared/channels';
 import { isSafeExternalUrl } from '../shared/navigationPolicy';
 import type {
@@ -276,6 +278,23 @@ function toggleAllowBackgroundAudioById(accountId: string): void {
   );
 }
 
+function toggleYouTubeAdBlockById(accountId: string): void {
+  const target = accounts.find((acc) => acc.id === accountId);
+  if (!target || !supportsYouTubeAdBlock(target.template)) {
+    return;
+  }
+  target.adBlockEnabled = !target.adBlockEnabled;
+  accountStore.saveAccounts(accounts);
+  channelManager.syncYouTubeAdBlockStateForAccount(accountId);
+  broadcastState();
+  sendStatusBanner(
+    target.adBlockEnabled
+      ? `YouTube Ad-Block enabled for ${target.name}.`
+      : `YouTube Ad-Block disabled for ${target.name}.`,
+    false
+  );
+}
+
 function toggleMuteById(accountId: string): void {
   const target = accounts.find((acc) => acc.id === accountId);
   if (!target) {
@@ -366,7 +385,15 @@ function validateAccountInput(raw: unknown): AccountInputPayload {
     template.defaultColorHex
   );
   const isMuted = Boolean(obj.isMuted);
-  const allowBackgroundAudio = Boolean(obj.allowBackgroundAudio);
+  const allowBackgroundAudio =
+    typeof obj.allowBackgroundAudio === 'boolean'
+      ? obj.allowBackgroundAudio
+      : defaultAllowBackgroundAudioForTemplate(template.id);
+  const adBlockEnabled = supportsYouTubeAdBlock(template.id)
+    ? typeof obj.adBlockEnabled === 'boolean'
+      ? obj.adBlockEnabled
+      : true
+    : false;
 
   return {
     name,
@@ -374,7 +401,8 @@ function validateAccountInput(raw: unknown): AccountInputPayload {
     urlString: parsedUrl.toString(),
     colorHex,
     isMuted,
-    allowBackgroundAudio
+    allowBackgroundAudio,
+    adBlockEnabled
   };
 }
 
@@ -410,6 +438,14 @@ function showAccountContextMenu(accountId: string): void {
       label: account.allowBackgroundAudio ? 'Pause Media When Inactive' : 'Allow Background Audio',
       click: () => toggleAllowBackgroundAudioById(account.id)
     },
+    ...(supportsYouTubeAdBlock(account.template)
+      ? [
+          {
+            label: account.adBlockEnabled ? 'Disable YouTube Ad-Block' : 'Enable YouTube Ad-Block',
+            click: () => toggleYouTubeAdBlockById(account.id)
+          }
+        ]
+      : []),
     {
       label: 'Edit Account...',
       click: () => {
@@ -536,6 +572,7 @@ function registerIpcHandlers(): void {
       colorHex: input.colorHex,
       isMuted: input.isMuted,
       allowBackgroundAudio: input.allowBackgroundAudio,
+      adBlockEnabled: Boolean(input.adBlockEnabled),
       sortOrder: accounts.length,
       createdAt: new Date().toISOString()
     };
@@ -570,10 +607,12 @@ function registerIpcHandlers(): void {
     existing.colorHex = input.colorHex;
     existing.isMuted = input.isMuted;
     existing.allowBackgroundAudio = input.allowBackgroundAudio;
+    existing.adBlockEnabled = Boolean(input.adBlockEnabled);
 
     accountStore.saveAccounts(accounts);
     channelManager.updateAccountUrlIfChanged(existing, previousUrl);
     channelManager.syncBackgroundMediaStateForAccount(existing.id);
+    channelManager.syncYouTubeAdBlockStateForAccount(existing.id);
     broadcastState();
     return { ...existing };
   });
@@ -600,6 +639,14 @@ function registerIpcHandlers(): void {
       throw new Error('Invalid accountId');
     }
     toggleAllowBackgroundAudioById(rawAccountId);
+  });
+
+  ipcMain.handle('accounts:toggleYouTubeAdBlock', (event, rawAccountId: unknown) => {
+    assertShellSender(event);
+    if (typeof rawAccountId !== 'string') {
+      throw new Error('Invalid accountId');
+    }
+    toggleYouTubeAdBlockById(rawAccountId);
   });
 
   ipcMain.handle('app:toggleAutoPauseInactiveMedia', (event) => {

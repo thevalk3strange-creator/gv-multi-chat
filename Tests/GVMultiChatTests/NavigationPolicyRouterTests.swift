@@ -175,4 +175,28 @@ struct NavigationPolicyRouterTests {
         #expect(NavigationPolicyRouter.route(url: external, for: soundcloud, isNewWindow: true) == .openExternalBrowser)
         #expect(NavigationPolicyRouter.routeInPopup(url: external, for: soundcloud, isMainFrame: true) == .openExternalBrowser)
     }
+
+    @Test("YouTube Music allows YouTube/Google OAuth flows and media family while sending unrelated links externally")
+    func youtubeMusicOAuthAndNavigationRouting() {
+        let ytm = ChatAccount(name: "YouTube Music", template: .youtubeMusic)
+        let inFamilyAndAuthURLs = [
+            URL(string: "https://music.youtube.com/watch?v=dQw4w9WgXcQ")!,
+            URL(string: "https://www.youtube.com/watch?v=dQw4w9WgXcQ")!,
+            URL(string: "https://youtu.be/dQw4w9WgXcQ")!,
+            URL(string: "https://rr1---sn-abc.googlevideo.com/videoplayback?id=1")!,
+            URL(string: "https://accounts.google.com/o/oauth2/v2/auth?client_id=ytm")!,
+            URL(string: "https://accounts.youtube.com/accounts/SetSID")!,
+            URL(string: "https://consent.youtube.com/m?continue=https://music.youtube.com")!
+        ]
+
+        for url in inFamilyAndAuthURLs {
+            #expect(NavigationPolicyRouter.route(url: url, for: ytm, isNewWindow: false) == .allowInApp)
+            #expect(NavigationPolicyRouter.route(url: url, for: ytm, isNewWindow: true) == .openPopup)
+            #expect(NavigationPolicyRouter.routeInPopup(url: url, for: ytm, isMainFrame: true) == .allowInApp)
+        }
+
+        let external = URL(string: "https://open.spotify.com/track/123")!
+        #expect(NavigationPolicyRouter.route(url: external, for: ytm, isNewWindow: true) == .openExternalBrowser)
+        #expect(NavigationPolicyRouter.routeInPopup(url: external, for: ytm, isMainFrame: true) == .openExternalBrowser)
+    }
 }

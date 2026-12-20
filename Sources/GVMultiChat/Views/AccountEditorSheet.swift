@@ -28,7 +28,8 @@ struct AccountEditorSheet: View {
         _ urlString: String,
         _ colorHex: String,
         _ isMuted: Bool,
-        _ allowBackgroundAudio: Bool
+        _ allowBackgroundAudio: Bool,
+        _ adBlockEnabled: Bool
     ) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -39,6 +40,9 @@ struct AccountEditorSheet: View {
     @State private var colorHex: String
     @State private var isMuted: Bool
     @State private var allowBackgroundAudio: Bool
+    @State private var adBlockEnabled: Bool
+    @State private var didCustomizeBackgroundAudio: Bool = false
+    @State private var didCustomizeAdBlock: Bool = false
     @State private var searchQuery: String = ""
     @State private var validationError: String?
 
@@ -50,7 +54,8 @@ struct AccountEditorSheet: View {
             _ urlString: String,
             _ colorHex: String,
             _ isMuted: Bool,
-            _ allowBackgroundAudio: Bool
+            _ allowBackgroundAudio: Bool,
+            _ adBlockEnabled: Bool
         ) -> Void
     ) {
         self.mode = mode
@@ -58,13 +63,16 @@ struct AccountEditorSheet: View {
 
         switch mode {
         case .add:
-            let initial = ChannelTemplate.zalo
+            let envTemplateRaw = ProcessInfo.processInfo.environment["GVMULTICHAT_ADD_SHEET_TEMPLATE"] ?? ""
+            let initial = ChannelTemplate(rawValue: envTemplateRaw) ?? ChannelTemplate.zalo
             _template = State(initialValue: initial)
             _name = State(initialValue: initial.displayName)
             _urlString = State(initialValue: initial.defaultURL.absoluteString)
             _colorHex = State(initialValue: initial.defaultColorHex)
             _isMuted = State(initialValue: false)
-            _allowBackgroundAudio = State(initialValue: false)
+            _allowBackgroundAudio = State(initialValue: initial.defaultAllowBackgroundAudio)
+            _adBlockEnabled = State(initialValue: initial.supportsYouTubeAdBlock)
+            _searchQuery = State(initialValue: envTemplateRaw == "youtubeMusic" ? "YouTube" : "")
         case .edit(let account):
             _template = State(initialValue: account.template)
             _name = State(initialValue: account.name)
@@ -72,6 +80,7 @@ struct AccountEditorSheet: View {
             _colorHex = State(initialValue: account.colorHex)
             _isMuted = State(initialValue: account.isMuted)
             _allowBackgroundAudio = State(initialValue: account.allowBackgroundAudio)
+            _adBlockEnabled = State(initialValue: account.adBlockEnabled)
         }
     }
 
@@ -199,8 +208,25 @@ struct AccountEditorSheet: View {
 
                 Toggle("Mute desktop notifications", isOn: $isMuted)
 
-                Toggle("Allow background audio when switching tabs", isOn: $allowBackgroundAudio)
-                    .help("Keep music or audio playing when leaving this tab (e.g. SoundCloud), even when Auto-Pause Inactive Media is enabled.")
+                Toggle("Allow background audio when switching tabs", isOn: Binding(
+                    get: { allowBackgroundAudio },
+                    set: {
+                        allowBackgroundAudio = $0
+                        didCustomizeBackgroundAudio = true
+                    }
+                ))
+                    .help("Keep music or audio playing when leaving this tab (enabled by default for YouTube Music & SoundCloud), even when Auto-Pause Inactive Media is enabled.")
+
+                if template.supportsYouTubeAdBlock {
+                    Toggle("Block & auto-skip YouTube ads", isOn: Binding(
+                        get: { adBlockEnabled },
+                        set: {
+                            adBlockEnabled = $0
+                            didCustomizeAdBlock = true
+                        }
+                    ))
+                        .help("Filter YouTube/YouTube Music ad requests with WebKit Content Rules, hide promoted banners, and auto-skip video ads.")
+                }
             }
             .formStyle(.grouped)
             .scrollDisabled(true)
@@ -256,6 +282,16 @@ struct AccountEditorSheet: View {
         if colorHex.caseInsensitiveCompare(oldValue.defaultColorHex) == .orderedSame {
             colorHex = newValue.defaultColorHex
         }
+        if case .add = mode, !didCustomizeBackgroundAudio {
+            allowBackgroundAudio = newValue.defaultAllowBackgroundAudio
+        }
+        if !didCustomizeAdBlock {
+            if case .add = mode {
+                adBlockEnabled = newValue.supportsYouTubeAdBlock
+            } else if !oldValue.supportsYouTubeAdBlock && newValue.supportsYouTubeAdBlock {
+                adBlockEnabled = true
+            }
+        }
     }
 
     private func submit() {
@@ -270,7 +306,8 @@ struct AccountEditorSheet: View {
             validURL.absoluteString,
             colorHex,
             isMuted,
-            allowBackgroundAudio
+            allowBackgroundAudio,
+            template.supportsYouTubeAdBlock ? adBlockEnabled : false
         )
         dismiss()
     }
