@@ -18,6 +18,12 @@ const EXTERNAL_SCHEMES = new Set([
 const SAFE_WEB_SCHEMES = new Set(['http:', 'https:']);
 const SAFE_EMBEDDED_SCHEMES = new Set(['blob:', 'data:']);
 
+/**
+ * Marketing/corporate subdomains excluded from channel-family suffix matching (e.g. `meta.com`)
+ * so promotional links still open in the user's external browser.
+ */
+const NON_APP_MARKETING_HOSTS = new Set(['about.meta.com', 'store.meta.com']);
+
 const GENERAL_AUTH_HOSTS = new Set([
   'accounts.google.com',
   'accounts.youtube.com',
@@ -127,14 +133,39 @@ export function isAuthEndpoint(url: URL): boolean {
       pathHasSegmentPrefix(path, '/accounts/confirm_phone') ||
       pathHasSegmentPrefix(path, '/accounts/confirm_email') ||
       pathHasSegmentPrefix(path, '/accounts/send_two_factor_login_sms') ||
+      pathHasSegmentPrefix(path, '/accounts/suspended') ||
+      pathHasSegmentPrefix(path, '/accounts/access_tool') ||
+      pathHasSegmentPrefix(path, '/accounts/disambiguation') ||
       pathHasSegmentPrefix(path, '/auth_platform') ||
       pathHasSegmentPrefix(path, '/fxcal') ||
       pathHasSegmentPrefix(path, '/challenge') ||
       pathHasSegmentPrefix(path, '/checkpoint') ||
+      pathHasSegmentPrefix(path, '/consent') ||
+      pathHasSegmentPrefix(path, '/verify') ||
+      pathHasSegmentPrefix(path, '/security_code') ||
       pathHasSegmentPrefix(path, '/two_factor') ||
       pathHasSegmentPrefix(path, '/two_step_verification') ||
       pathHasSegmentPrefix(path, '/oidc') ||
       pathHasSegmentPrefix(path, '/oauth')
+    ) {
+      return true;
+    }
+  }
+
+  // Meta auth / SSO / 2FA / checkpoint paths on meta.com subdomains (excluding marketing hosts)
+  if (hostMatches(host, 'meta.com') && !NON_APP_MARKETING_HOSTS.has(host)) {
+    if (
+      pathHasSegmentPrefix(path, '/auth') ||
+      pathHasSegmentPrefix(path, '/login') ||
+      pathHasSegmentPrefix(path, '/accounts') ||
+      pathHasSegmentPrefix(path, '/oidc') ||
+      pathHasSegmentPrefix(path, '/oauth') ||
+      pathHasSegmentPrefix(path, '/two_factor') ||
+      pathHasSegmentPrefix(path, '/two_step_verification') ||
+      pathHasSegmentPrefix(path, '/checkpoint') ||
+      pathHasSegmentPrefix(path, '/challenge') ||
+      pathHasSegmentPrefix(path, '/consent') ||
+      pathHasSegmentPrefix(path, '/verify')
     ) {
       return true;
     }
@@ -183,8 +214,27 @@ export function isInChannelFamily(host: string, account: ChatAccount): boolean {
     return true;
   }
 
+  if (NON_APP_MARKETING_HOSTS.has(lowerHost)) {
+    return false;
+  }
+
   const template = getChannelTemplate(account.template);
   return template.allowedHostSuffixes.some((suffix) => hostMatches(lowerHost, suffix.toLowerCase()));
+}
+
+export function isAuthUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (!SAFE_WEB_SCHEMES.has(parsed.protocol.toLowerCase()) || !parsed.hostname) {
+      return false;
+    }
+    return isAuthEndpoint(parsed);
+  } catch {
+    return false;
+  }
 }
 
 export function isTrustedChannelOrigin(rawUrl: string | null | undefined, account: ChatAccount): boolean {
@@ -200,6 +250,79 @@ export function isTrustedChannelOrigin(rawUrl: string | null | undefined, accoun
   } catch {
     return false;
   }
+}
+
+/**
+ * Allows Storage Access API (`storage-access` / `top-level-storage-access`) for trusted channel-family
+ * origins as well as known first-party/SSO auth origins (Meta, Facebook, Instagram, fbsbx, Google, etc.)
+ * while denying arbitrary third-party trackers.
+ */
+export function isStorageAccessAllowedOrigin(
+  rawUrl: string | null | undefined,
+  account: ChatAccount
+): boolean {
+  if (!rawUrl) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (!SAFE_WEB_SCHEMES.has(parsed.protocol.toLowerCase()) || !parsed.hostname) {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (isInChannelFamily(host, account)) {
+      return true;
+    }
+    if (GENERAL_AUTH_HOSTS.has(host) || hostMatches(host, 'fbsbx.com')) {
+      return true;
+    }
+    return isAuthEndpoint(parsed);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Determines whether the parent WebContentsView should reload/return to its channel URL after an OAuth
+ * popup closes (e.g., when COOP severed `window.opener` or Meta OIDC completed inside the popup).
+ */
+export function shouldReloadParentAfterPopupDismiss(options: {
+  parentUrl: string | null | undefined;
+  popupVisitedAuthFlow: boolean;
+  popupLastUrl: string | null | undefined;
+  account: ChatAccount;
+}): boolean {
+  const { parentUrl, popupVisitedAuthFlow, popupLastUrl, account } = options;
+  if (!popupVisitedAuthFlow || !parentUrl) {
+    return false;
+  }
+  if (isAuthUrl(parentUrl)) {
+    return true;
+  }
+  let parsedParent: URL;
+  try {
+    parsedParent = new URL(parentUrl);
+  } catch {
+    return false;
+  }
+  const parentHost = parsedParent.hostname.toLowerCase();
+  if (!parentHost) {
+    return false;
+  }
+  const parentPath = parsedParent.pathname.toLowerCase();
+  const isRootEntryPath = parentPath === '' || parentPath === '/';
+  const isMetaOrSocialRootEntry =
+    isRootEntryPath &&
+    (hostMatches(parentHost, 'instagram.com') ||
+      hostMatches(parentHost, 'facebook.com') ||
+      hostMatches(parentHost, 'threads.net') ||
+      hostMatches(parentHost, 'threads.com') ||
+      hostMatches(parentHost, 'tiktok.com'));
+
+  if (!isMetaOrSocialRootEntry || !popupLastUrl) {
+    return false;
+  }
+  return isTrustedChannelOrigin(popupLastUrl, account);
 }
 
 export function isSafeExternalUrl(rawUrl: string): boolean {

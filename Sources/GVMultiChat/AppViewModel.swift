@@ -64,6 +64,7 @@ final class AppViewModel {
     var autoPauseInactiveMedia: Bool
     var idleAutoSleepEnabled: Bool
     var idleSleepTimeout: IdleSleepTimeout
+    var webInspectorEnabled: Bool
     private(set) var loadedAccountIDs: Set<UUID> = []
     private(set) var manuallySleptAccountIDs: Set<UUID> = []
     private(set) var lastKnownURLs: [UUID: URL] = [:]
@@ -94,6 +95,9 @@ final class AppViewModel {
         self.autoPauseInactiveMedia = BackgroundMediaPolicy.loadAutoPauseEnabled(from: userDefaults)
         self.idleAutoSleepEnabled = IdleSleepPolicy.loadAutoSleepEnabled(from: userDefaults)
         self.idleSleepTimeout = IdleSleepPolicy.loadTimeout(from: userDefaults)
+        let inspectorEnabled = WebKitUIHelper.loadWebInspectorEnabled(from: userDefaults)
+        self.webInspectorEnabled = inspectorEnabled
+        WebKitUIHelper.isWebInspectorEnabled = inspectorEnabled
         self.webViewPool = WebViewPool()
         self.notificationBridge = NotificationBridge(
             onOpenNotification: { [weak self] payload in
@@ -576,8 +580,9 @@ final class AppViewModel {
                 continue
             }
 
+            let currentURL = webViewBeforeAwait.url ?? navigationStates[id]?.currentURL
             var isPlayingAudio = false
-            if account.allowBackgroundAudio {
+            if IdleSleepPolicy.shouldProtectPlayingAudio(for: account, currentURL: currentURL) {
                 isPlayingAudio = await webViewPool.isPlayingAudio(for: id)
                 if isPlayingAudio {
                     lastActiveDates[id] = Date()
@@ -591,10 +596,12 @@ final class AppViewModel {
                   webViewPool.existingWebView(for: id) === webViewBeforeAwait else {
                 continue
             }
+            let freshURL = webViewBeforeAwait.url ?? navigationStates[id]?.currentURL
             if IdleSleepPolicy.shouldSleepInBulkIdleAction(
                 for: freshAccount,
                 activeAccountID: selectedAccountID,
-                isPlayingAudio: isPlayingAudio
+                isPlayingAudio: isPlayingAudio,
+                currentURL: freshURL
             ) {
                 sleepAccount(id: id, manual: false)
                 sleptCount += 1
@@ -624,17 +631,22 @@ final class AppViewModel {
 
         for id in candidateIDs {
             guard let account = account(withID: id),
-                  IdleSleepPolicy.isEligibleForIdleAutoSleep(
-                    for: account,
-                    activeAccountID: selectedAccountID,
-                    idleAutoSleepEnabled: idleAutoSleepEnabled
-                  ),
                   let webViewBeforeAwait = webViewPool.existingWebView(for: id) else {
+                continue
+            }
+            let currentURL = webViewBeforeAwait.url ?? navigationStates[id]?.currentURL
+            let isInAuthFlow = currentURL.map { NavigationPolicyRouter.isAuthURL($0) } ?? false
+            guard IdleSleepPolicy.isEligibleForIdleAutoSleep(
+                for: account,
+                activeAccountID: selectedAccountID,
+                idleAutoSleepEnabled: idleAutoSleepEnabled,
+                isInAuthFlow: isInAuthFlow
+            ) else {
                 continue
             }
 
             var isPlayingAudio = false
-            if account.allowBackgroundAudio {
+            if IdleSleepPolicy.shouldProtectPlayingAudio(for: account, currentURL: currentURL) {
                 isPlayingAudio = await webViewPool.isPlayingAudio(for: id)
                 if isPlayingAudio {
                     lastActiveDates[id] = now
@@ -648,6 +660,8 @@ final class AppViewModel {
                 continue
             }
 
+            let freshURL = webViewBeforeAwait.url ?? navigationStates[id]?.currentURL
+            let freshIsInAuthFlow = freshURL.map { NavigationPolicyRouter.isAuthURL($0) } ?? false
             let lastActive = lastActiveDates[id] ?? now
             let elapsed = now.timeIntervalSince(lastActive)
             if IdleSleepPolicy.shouldAutoSleep(
@@ -656,7 +670,9 @@ final class AppViewModel {
                 idleAutoSleepEnabled: idleAutoSleepEnabled,
                 idleElapsedSeconds: elapsed,
                 timeoutSeconds: timeoutSeconds,
-                isPlayingAudio: isPlayingAudio
+                isPlayingAudio: isPlayingAudio,
+                isInAuthFlow: freshIsInAuthFlow,
+                currentURL: freshURL
             ) {
                 sleepAccount(id: id, manual: false)
                 sleptCount += 1
@@ -688,6 +704,22 @@ final class AppViewModel {
             enabled
                 ? "Auto-Pause Inactive Media enabled."
                 : "Auto-Pause Inactive Media disabled.",
+            isError: false
+        )
+    }
+
+    func setWebInspectorEnabled(_ enabled: Bool) {
+        guard webInspectorEnabled != enabled else { return }
+        webInspectorEnabled = enabled
+        WebKitUIHelper.saveWebInspectorEnabled(enabled, to: userDefaults)
+        webViewPool.applyWebInspectorEnabled(enabled)
+        for popup in popupStack {
+            popup.webView.isInspectable = enabled
+        }
+        showStatus(
+            enabled
+                ? "Web Inspector enabled (open Safari → Develop → GV MultiChat)."
+                : "Web Inspector disabled.",
             isError: false
         )
     }
@@ -748,16 +780,29 @@ final class AppViewModel {
 
     func syncBackgroundMediaState(for accountID: UUID) {
         guard let account = account(withID: accountID),
-              webViewPool.existingWebView(for: accountID) != nil else {
+              let webView = webViewPool.existingWebView(for: accountID) else {
             return
         }
+        let currentURL = webView.url ?? navigationStates[accountID]?.currentURL
         let shouldPause = BackgroundMediaPolicy.shouldPauseMedia(
             for: account,
             activeAccountID: selectedAccountID,
             autoPauseInactiveMedia: autoPauseInactiveMedia,
-            isWindowHiddenOrMiniaturized: isWindowHiddenOrMiniaturized
+            isWindowHiddenOrMiniaturized: isWindowHiddenOrMiniaturized,
+            currentURL: currentURL
         )
-        webViewPool.applyBackgroundMediaState(for: accountID, paused: shouldPause)
+        let keepPageVisible = !shouldPause
+            && BackgroundMediaPolicy.shouldKeepPageVisible(for: account, currentURL: currentURL)
+        let preventThrottling = BackgroundMediaPolicy.shouldPreventInactiveThrottling(
+            for: account,
+            currentURL: currentURL
+        )
+        webViewPool.applyBackgroundMediaState(
+            for: accountID,
+            paused: shouldPause,
+            keepPageVisible: keepPageVisible,
+            preventInactiveThrottling: preventThrottling
+        )
     }
 
     func muteAccountFromNotification(accountID: UUID) {
@@ -2338,10 +2383,9 @@ final class AppViewModel {
             try? await Task.sleep(for: .milliseconds(1200))
             let chatBgAcceptedDelta = self.notificationBridge.acceptedDeliveryRecords.filter { $0.accountID == chatAccount.id }.count - baselineAccepted
 
-            // 5. Enable Allow Background Audio on SoundCloud, play audio, switch to Zalo -> SoundCloud keeps playing!
+            // 5. SoundCloud keeps playing when switching to Zalo even with Auto-Pause ON!
             self.selectAccount(id: scAccount.id)
             try? await Task.sleep(for: .milliseconds(350))
-            self.toggleAllowBackgroundAudio(accountID: scAccount.id)
             _ = try? await scWebView.evaluateJavaScript("window.__startMedia()")
             try? await Task.sleep(for: .milliseconds(350))
             let scBeforeSwitch = (try? await scWebView.evaluateJavaScript("window.__mediaState()") as? [String: Any]) ?? [:]
@@ -2350,9 +2394,11 @@ final class AppViewModel {
             try? await Task.sleep(for: .milliseconds(450))
             let scAfterSwitchAllowed = (try? await scWebView.evaluateJavaScript("window.__mediaState()") as? [String: Any]) ?? [:]
 
-            // 6. Toggle Allow Background Audio OFF on SoundCloud while still on Zalo -> SoundCloud pauses immediately!
-            self.toggleAllowBackgroundAudio(accountID: scAccount.id)
-            try? await Task.sleep(for: .milliseconds(450))
+            // 6. SoundCloud remains protected even when allowBackgroundAudio flag is toggled OFF!
+            if self.account(withID: scAccount.id)?.allowBackgroundAudio == true {
+                self.toggleAllowBackgroundAudio(accountID: scAccount.id)
+                try? await Task.sleep(for: .milliseconds(450))
+            }
             let scAfterDisablingAllow = (try? await scWebView.evaluateJavaScript("window.__mediaState()") as? [String: Any]) ?? [:]
 
             // 7. Turn global Auto-Pause OFF, start YouTube, switch to Zalo -> YouTube keeps playing!
@@ -2382,7 +2428,7 @@ final class AppViewModel {
                 "chatBackgroundNotificationDeliveredWhileAutoPauseOn": chatBgAcceptedDelta >= 1,
                 "scPlayingBeforeSwitch": !((scBeforeSwitch["paused"] as? Bool) ?? true),
                 "scStillPlayingWhenAllowBgAudioOn": !((scAfterSwitchAllowed["paused"] as? Bool) ?? true),
-                "scPausedWhenAllowBgAudioTurnedOff": (scAfterDisablingAllow["paused"] as? Bool) ?? false,
+                "scStillPlayingWhenAllowBgAudioFlagOff": !((scAfterDisablingAllow["paused"] as? Bool) ?? true),
                 "ytStillPlayingWhenGlobalAutoPauseOff": !((ytWhenGlobalOff["paused"] as? Bool) ?? true),
                 "ytPausedWhenGlobalAutoPauseReenabled": (ytWhenGlobalReenabled["paused"] as? Bool) ?? false
             ]

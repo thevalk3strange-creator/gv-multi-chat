@@ -88,9 +88,13 @@ public enum IdleSleepPolicy {
     public static func isEligibleForIdleAutoSleep(
         for account: ChatAccount,
         activeAccountID: UUID?,
-        idleAutoSleepEnabled: Bool
+        idleAutoSleepEnabled: Bool,
+        isInAuthFlow: Bool = false
     ) -> Bool {
         guard idleAutoSleepEnabled else {
+            return false
+        }
+        if isInAuthFlow {
             return false
         }
         if account.id == activeAccountID {
@@ -102,23 +106,35 @@ public enum IdleSleepPolicy {
         return true
     }
 
-    /// Full auto-sleep decision including elapsed idle duration and active background audio playback.
+    /// Whether a tab should be probed for live audio playback and protected from idle/bulk sleep while playing.
+    /// Always protects SoundCloud (including legacy or custom SoundCloud tabs) and any account with `allowBackgroundAudio`.
+    public static func shouldProtectPlayingAudio(
+        for account: ChatAccount,
+        currentURL: URL? = nil
+    ) -> Bool {
+        BackgroundMediaPolicy.allowsBackgroundAudio(for: account, currentURL: currentURL)
+    }
+
+    /// Full auto-sleep decision including elapsed idle duration, active auth/2FA flow, and active background audio playback.
     public static func shouldAutoSleep(
         for account: ChatAccount,
         activeAccountID: UUID?,
         idleAutoSleepEnabled: Bool,
         idleElapsedSeconds: TimeInterval,
         timeoutSeconds: TimeInterval,
-        isPlayingAudio: Bool = false
+        isPlayingAudio: Bool = false,
+        isInAuthFlow: Bool = false,
+        currentURL: URL? = nil
     ) -> Bool {
         guard isEligibleForIdleAutoSleep(
             for: account,
             activeAccountID: activeAccountID,
-            idleAutoSleepEnabled: idleAutoSleepEnabled
+            idleAutoSleepEnabled: idleAutoSleepEnabled,
+            isInAuthFlow: isInAuthFlow
         ) else {
             return false
         }
-        if account.allowBackgroundAudio && isPlayingAudio {
+        if shouldProtectPlayingAudio(for: account, currentURL: currentURL) && isPlayingAudio {
             return false
         }
         guard timeoutSeconds > 0 else {
@@ -132,7 +148,8 @@ public enum IdleSleepPolicy {
     public static func shouldSleepInBulkIdleAction(
         for account: ChatAccount,
         activeAccountID: UUID?,
-        isPlayingAudio: Bool = false
+        isPlayingAudio: Bool = false,
+        currentURL: URL? = nil
     ) -> Bool {
         if account.id == activeAccountID {
             return false
@@ -140,7 +157,7 @@ public enum IdleSleepPolicy {
         if isEffectiveKeepAlive(for: account) {
             return false
         }
-        if account.allowBackgroundAudio && isPlayingAudio {
+        if shouldProtectPlayingAudio(for: account, currentURL: currentURL) && isPlayingAudio {
             return false
         }
         return true
@@ -153,11 +170,19 @@ public enum IdleSleepPolicy {
     }
 
     /// Generates idempotent JavaScript that checks whether any HTML5 media element (DOM, open Shadow DOM,
-    /// detached `new Audio()`, or same-origin iframe) is actively playing right now.
+    /// detached `new Audio()`, SoundCloud active player bar, or same-origin iframe) is actively playing right now.
     public static let isPlayingMediaScript: String = """
     (function () {
       if (typeof window.__gvIsPlayingMedia === 'function') {
         return Boolean(window.__gvIsPlayingMedia());
+      }
+      function isSoundCloudHost() {
+        try {
+          var host = String((window.location && window.location.hostname) || '').toLowerCase();
+          return host === 'soundcloud.com' || host.slice(-15) === '.soundcloud.com';
+        } catch (_) {
+          return false;
+        }
       }
       function hasPlayingInRoot(root) {
         if (!root || typeof root.querySelectorAll !== 'function') return false;
@@ -176,7 +201,17 @@ public enum IdleSleepPolicy {
         }
         return false;
       }
-      return typeof document !== 'undefined' ? hasPlayingInRoot(document) : false;
+      if (typeof document !== 'undefined' && hasPlayingInRoot(document)) {
+        return true;
+      }
+      if (isSoundCloudHost() && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+        try {
+          if (document.querySelector('.playControl.playing, button.playControl[title*="Pause" i], button.playControl[aria-label*="Pause" i]')) {
+            return true;
+          }
+        } catch (_) {}
+      }
+      return false;
     })();
     """
 

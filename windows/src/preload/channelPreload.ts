@@ -329,6 +329,116 @@ function installMainWorldNotificationBridge(): void {
         return false;
       }
 
+      if (typeof window.Audio === 'function' && !window.Audio.__gvPatched &&
+          typeof Proxy === 'function' && typeof Reflect === 'object') {
+        try {
+          var OrigAudioCtor = window.Audio;
+          var ProxiedAudio = new Proxy(OrigAudioCtor, {
+            construct: function (target, args, newTarget) {
+              var instance = Reflect.construct(target, args, newTarget);
+              trackMediaElement(instance);
+              return instance;
+            }
+          });
+          ProxiedAudio.__gvPatched = true;
+          window.Audio = ProxiedAudio;
+        } catch (_) {}
+      }
+
+      function isSoundCloudLocation() {
+        try {
+          var host = String((window.location && window.location.hostname) || '').toLowerCase();
+          return host === 'soundcloud.com' || host.slice(-15) === '.soundcloud.com';
+        } catch (_) {
+          return false;
+        }
+      }
+
+      window.__gvKeepPageVisible = Boolean(window.__gvKeepPageVisible || isSoundCloudLocation());
+
+      function installPageVisibilityGuard() {
+        if (window.__gvPageVisibilityGuardInstalled || typeof document === 'undefined') return;
+        window.__gvPageVisibilityGuardInstalled = true;
+
+        function patchDocVisibilityProp(propName, visibleValue) {
+          try {
+            var proto = (typeof Document !== 'undefined' && Document.prototype) ? Document.prototype : null;
+            var ownDesc = Object.getOwnPropertyDescriptor(document, propName);
+            var protoDesc = proto ? Object.getOwnPropertyDescriptor(proto, propName) : null;
+            var origDesc = ownDesc || protoDesc;
+            if (origDesc && origDesc.configurable === false) return;
+            var origGetter = origDesc && typeof origDesc.get === 'function' ? origDesc.get : null;
+            var fallbackVal = origDesc && !origGetter ? origDesc.value : undefined;
+            Object.defineProperty(document, propName, {
+              configurable: true,
+              enumerable: origDesc ? Boolean(origDesc.enumerable) : true,
+              get: function () {
+                if (window.__gvKeepPageVisible && !window.__gvMediaBackgroundPaused) {
+                  return visibleValue;
+                }
+                if (origGetter) {
+                  try { return origGetter.call(this); } catch (_) {}
+                }
+                return fallbackVal;
+              }
+            });
+          } catch (_) {}
+        }
+
+        patchDocVisibilityProp('hidden', false);
+        patchDocVisibilityProp('webkitHidden', false);
+        patchDocVisibilityProp('visibilityState', 'visible');
+        patchDocVisibilityProp('webkitVisibilityState', 'visible');
+
+        var blockHiddenVisibilityEvent = function (event) {
+          if (!window.__gvKeepPageVisible || window.__gvMediaBackgroundPaused) return;
+          if (event && typeof event.stopImmediatePropagation === 'function') {
+            event.stopImmediatePropagation();
+          }
+        };
+
+        try {
+          if (typeof document.addEventListener === 'function') {
+            document.addEventListener('visibilitychange', blockHiddenVisibilityEvent, true);
+            document.addEventListener('webkitvisibilitychange', blockHiddenVisibilityEvent, true);
+          }
+        } catch (_) {}
+        try {
+          if (typeof window.addEventListener === 'function') {
+            window.addEventListener('visibilitychange', blockHiddenVisibilityEvent, true);
+            window.addEventListener('webkitvisibilitychange', blockHiddenVisibilityEvent, true);
+          }
+        } catch (_) {}
+      }
+
+      window.__gvSetKeepPageVisible = function (enabled) {
+        var keep = Boolean(enabled);
+        window.__gvKeepPageVisible = keep;
+        if (keep) {
+          installPageVisibilityGuard();
+        }
+        return { keepPageVisible: keep };
+      };
+
+      if (window.__gvKeepPageVisible) {
+        installPageVisibilityGuard();
+      }
+
+      function hasSoundCloudActivePlayer() {
+        if (!isSoundCloudLocation() || typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+          return false;
+        }
+        try {
+          return Boolean(
+            document.querySelector(
+              '.playControl.playing, button.playControl[title*="Pause" i], button.playControl[aria-label*="Pause" i]'
+            )
+          );
+        } catch (_) {
+          return false;
+        }
+      }
+
       window.__gvIsPlayingMedia = function () {
         if (typeof document !== 'undefined' && hasPlayingMediaInRoot(document)) {
           return true;
@@ -345,7 +455,8 @@ function installMainWorldNotificationBridge(): void {
           }
         }
         trackedMediaElements = alive;
-        return trackedPlaying;
+        if (trackedPlaying) return true;
+        return hasSoundCloudActivePlayer();
       };
     })();
   `;
@@ -523,6 +634,8 @@ const AUTH_EXACT_HOSTS = new Set([
   'ogs.google.com',
   'signin.google.com',
   'appleid.apple.com',
+  'idmsa.apple.com',
+  'secure.soundcloud.com',
   'login.microsoftonline.com',
   'login.live.com',
   'id.zalo.me',
@@ -583,7 +696,7 @@ function isAuthOrLoginContext(): boolean {
     }
     if (host === 'instagram.com' || host.endsWith('.instagram.com')) {
       if (
-        /^\/(accounts\/(login|signupviafb|fbsignup|emailsignup|onetap|password|profile_selection|confirm_phone|confirm_email|send_two_factor_login_sms)|auth_platform|oidc|oauth|fxcal|challenge|checkpoint|two_factor|two_step_verification)(\/|$)/.test(
+        /^\/(accounts\/(login|signupviafb|fbsignup|emailsignup|onetap|password|profile_selection|confirm_phone|confirm_email|send_two_factor_login_sms|suspended|access_tool|disambiguation)|auth_platform|oidc|oauth|fxcal|challenge|checkpoint|consent|verify|security_code|two_factor|two_step_verification)(\/|$)/.test(
           path
         )
       ) {
@@ -592,6 +705,16 @@ function isAuthOrLoginContext(): boolean {
       if (typeof document.cookie === 'string' && !/(?:^|;\s*)ds_user_id=\d+/.test(document.cookie) && !/^\/direct(\/|$)/.test(path)) {
         return true;
       }
+    }
+    if (
+      (host === 'meta.com' || host.endsWith('.meta.com')) &&
+      host !== 'about.meta.com' &&
+      host !== 'store.meta.com' &&
+      /^\/(auth|login|accounts|oidc|oauth|two_factor|two_step_verification|checkpoint|challenge|consent|verify)(\/|$)/.test(
+        path
+      )
+    ) {
+      return true;
     }
     if (
       (host === 'threads.net' || host.endsWith('.threads.net') || host === 'threads.com' || host.endsWith('.threads.com')) &&

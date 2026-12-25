@@ -10,6 +10,7 @@ import {
   sanitizeIdleSleepTimeoutMinutes,
   shouldAutoSleepAccount,
   shouldPreloadOnLaunch,
+  shouldProtectPlayingAudio,
   shouldRunDomUnreadObserver,
   shouldSleepInBulkIdleAction,
   validatedRestoreUrl
@@ -166,6 +167,18 @@ describe('IdleSleepPolicy & Smart Preload (Windows parity)', () => {
         timeoutMs
       })
     ).toBe(false);
+
+    // Tab currently on an auth/2FA/OTP page never auto-sleeps while waiting for code entry
+    expect(
+      shouldAutoSleepAccount({
+        account: { id: 'ig-1', isMuted: false, keepAliveInBackground: false, allowBackgroundAudio: false },
+        activeAccountId: 'zalo-1',
+        idleAutoSleepEnabled: true,
+        idleElapsedMs: 3_600_000,
+        timeoutMs,
+        isInAuthFlow: true
+      })
+    ).toBe(false);
   });
 
   it('bulk Sleep All Idle Tabs protects active tab, keep-alive chats, and playing background audio', () => {
@@ -259,5 +272,110 @@ describe('IdleSleepPolicy & Smart Preload (Windows parity)', () => {
 
     shadowVideo.paused = true;
     expect(vm.runInContext(buildIsPlayingMediaScript(), ctx)).toBe(false);
+  });
+
+  it('protects legacy and custom SoundCloud tabs from auto-sleep and bulk sleep while playing, and detects SoundCloud player bar', () => {
+    const timeoutMs = 10 * 60_000;
+    const legacySoundCloud = {
+      id: 'sc-legacy',
+      template: 'soundcloud' as const,
+      urlString: 'https://soundcloud.com',
+      isMuted: false,
+      keepAliveInBackground: false,
+      allowBackgroundAudio: false
+    };
+    const customSoundCloud = {
+      id: 'custom-sc',
+      template: 'custom' as const,
+      urlString: 'https://m.soundcloud.com/stream',
+      isMuted: false,
+      keepAliveInBackground: false,
+      allowBackgroundAudio: false
+    };
+    const genericCustom = {
+      id: 'custom-web',
+      template: 'custom' as const,
+      urlString: 'https://example.com',
+      isMuted: false,
+      keepAliveInBackground: false,
+      allowBackgroundAudio: false
+    };
+
+    expect(shouldProtectPlayingAudio(legacySoundCloud)).toBe(true);
+    expect(shouldProtectPlayingAudio(customSoundCloud)).toBe(true);
+    expect(shouldProtectPlayingAudio(genericCustom, 'https://soundcloud.com/artist/track')).toBe(true);
+    expect(shouldProtectPlayingAudio(genericCustom)).toBe(false);
+
+    // Protected while playing audio
+    expect(
+      shouldAutoSleepAccount({
+        account: legacySoundCloud,
+        activeAccountId: 'zalo-1',
+        idleAutoSleepEnabled: true,
+        idleElapsedMs: timeoutMs * 3,
+        timeoutMs,
+        isPlayingAudio: true
+      })
+    ).toBe(false);
+    expect(
+      shouldAutoSleepAccount({
+        account: customSoundCloud,
+        activeAccountId: 'zalo-1',
+        idleAutoSleepEnabled: true,
+        idleElapsedMs: timeoutMs * 3,
+        timeoutMs,
+        isPlayingAudio: true
+      })
+    ).toBe(false);
+    expect(
+      shouldSleepInBulkIdleAction({
+        account: legacySoundCloud,
+        activeAccountId: 'zalo-1',
+        isPlayingAudio: true
+      })
+    ).toBe(false);
+    expect(
+      shouldSleepInBulkIdleAction({
+        account: genericCustom,
+        activeAccountId: 'zalo-1',
+        isPlayingAudio: true,
+        currentUrl: 'https://soundcloud.com/artist/track'
+      })
+    ).toBe(false);
+
+    // Still sleeps when paused past timeout
+    expect(
+      shouldAutoSleepAccount({
+        account: legacySoundCloud,
+        activeAccountId: 'zalo-1',
+        idleAutoSleepEnabled: true,
+        idleElapsedMs: timeoutMs,
+        timeoutMs,
+        isPlayingAudio: false
+      })
+    ).toBe(true);
+
+    // Fallback playing script detects SoundCloud active player bar on soundcloud.com host
+    let playerPlaying = false;
+    const scSandbox: Record<string, unknown> = {
+      window: {
+        location: { hostname: 'soundcloud.com' }
+      },
+      document: {
+        querySelector(sel: string) {
+          if (sel.includes('playControl')) {
+            return playerPlaying ? { className: 'playControl playing' } : null;
+          }
+          return null;
+        },
+        querySelectorAll() {
+          return [];
+        }
+      }
+    };
+    const scCtx = vm.createContext(scSandbox);
+    expect(vm.runInContext(buildIsPlayingMediaScript(), scCtx)).toBe(false);
+    playerPlaying = true;
+    expect(vm.runInContext(buildIsPlayingMediaScript(), scCtx)).toBe(true);
   });
 });

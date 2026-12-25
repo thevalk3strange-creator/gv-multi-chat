@@ -61,7 +61,7 @@ public enum SidebarLayoutHelper {
         if account.isMuted {
             parts.append("[Muted]")
         }
-        if account.allowBackgroundAudio {
+        if BackgroundMediaPolicy.allowsBackgroundAudio(for: account) {
             parts.append("[Background Audio]")
         }
         if account.template.supportsYouTubeAdBlock && account.adBlockEnabled {

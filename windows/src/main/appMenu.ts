@@ -106,6 +106,12 @@ export function buildApplicationMenu(
           click: () => onAction({ type: 'goForward' })
         },
         { type: 'separator' },
+        {
+          label: 'Toggle Channel DevTools',
+          accelerator: 'CommandOrControl+Shift+I',
+          click: () => onAction({ type: 'toggleChannelDevTools' })
+        },
+        { type: 'separator' },
         { role: 'togglefullscreen' }
       ]
     },

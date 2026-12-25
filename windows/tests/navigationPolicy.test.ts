@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isAuthUrl,
   isSafeExternalUrl,
+  isStorageAccessAllowedOrigin,
   isTrustedChannelOrigin,
   routeInPopup,
-  routeNavigation
+  routeNavigation,
+  shouldReloadParentAfterPopupDismiss
 } from '../src/shared/navigationPolicy';
 import type { ChatAccount } from '../src/shared/types';
 
@@ -168,12 +171,17 @@ describe('NavigationPolicyRouter', () => {
       'https://www.instagram.com/challenge/123/',
       'https://www.instagram.com/checkpoint/123/',
       'https://www.instagram.com/auth_platform/codeentry/',
+      'https://www.instagram.com/accounts/suspended/',
+      'https://www.instagram.com/verify/',
+      'https://www.instagram.com/security_code/',
+      'https://www.instagram.com/consent/',
       'https://www.facebook.com/oidc/?app_id=124024574287414&redirect_uri=https%3A%2F%2Fwww.instagram.com%2Faccounts%2Fsignupviafb%2F',
       'https://www.facebook.com/login.php?next=https%3A%2F%2Fwww.facebook.com%2Foidc%2F',
       'https://www.facebook.com/two_step_verification/authentication/',
       'https://www.facebook.com/checkpoint/?next',
       'https://auth.meta.com/login/',
       'https://accountscenter.meta.com/profiles/',
+      'https://www.meta.com/login/',
       'https://www.fbsbx.com/captcha/recaptcha/iframe/'
     ];
 
@@ -187,6 +195,61 @@ describe('NavigationPolicyRouter', () => {
         'openExternalBrowser'
       );
       expect(routeInPopup('https://about.meta.com/', account, true)).toBe('openExternalBrowser');
+      expect(routeNavigation('https://store.meta.com/', account, { isNewWindow: true })).toBe(
+        'openExternalBrowser'
+      );
+      expect(isTrustedChannelOrigin('https://about.meta.com/', account)).toBe(false);
     }
+
+    const instagram = accounts[0];
+    expect(isTrustedChannelOrigin('https://auth.meta.com/', instagram)).toBe(true);
+    expect(isTrustedChannelOrigin('https://accountscenter.meta.com/', instagram)).toBe(true);
+    expect(isAuthUrl('https://www.instagram.com/auth_platform/codeentry/')).toBe(true);
+    expect(isAuthUrl('https://www.instagram.com/security_code/')).toBe(true);
+    expect(isAuthUrl('https://www.meta.com/login/')).toBe(true);
+    expect(isAuthUrl('https://about.meta.com/login/')).toBe(false);
+  });
+
+  it('allows Storage Access API for Meta/channel/auth origins and denies third-party trackers', () => {
+    const instagram = makeAccount({ template: 'instagram', urlString: 'https://www.instagram.com' });
+    expect(isStorageAccessAllowedOrigin('https://www.instagram.com/', instagram)).toBe(true);
+    expect(isStorageAccessAllowedOrigin('https://www.facebook.com/', instagram)).toBe(true);
+    expect(isStorageAccessAllowedOrigin('https://www.fbsbx.com/', instagram)).toBe(true);
+    expect(isStorageAccessAllowedOrigin('https://auth.meta.com/', instagram)).toBe(true);
+    expect(isStorageAccessAllowedOrigin('https://accountscenter.meta.com/', instagram)).toBe(true);
+    expect(isStorageAccessAllowedOrigin('https://accounts.google.com/', instagram)).toBe(true);
+
+    expect(isStorageAccessAllowedOrigin('https://about.meta.com/', instagram)).toBe(false);
+    expect(isStorageAccessAllowedOrigin('https://doubleclick.net/', instagram)).toBe(false);
+    expect(isStorageAccessAllowedOrigin('https://evil.example.com/', instagram)).toBe(false);
+    expect(isStorageAccessAllowedOrigin(null, instagram)).toBe(false);
+  });
+
+  it('reloads stuck Instagram login/OIDC parent view after auth popup closes without disturbing DM inbox', () => {
+    const instagram = makeAccount({ template: 'instagram', urlString: 'https://www.instagram.com' });
+    expect(
+      shouldReloadParentAfterPopupDismiss({
+        parentUrl: 'https://www.instagram.com/accounts/login/',
+        popupVisitedAuthFlow: true,
+        popupLastUrl: 'https://www.instagram.com/',
+        account: instagram
+      })
+    ).toBe(true);
+    expect(
+      shouldReloadParentAfterPopupDismiss({
+        parentUrl: 'https://www.instagram.com/direct/inbox/',
+        popupVisitedAuthFlow: true,
+        popupLastUrl: 'https://www.instagram.com/',
+        account: instagram
+      })
+    ).toBe(false);
+    expect(
+      shouldReloadParentAfterPopupDismiss({
+        parentUrl: 'https://www.instagram.com/',
+        popupVisitedAuthFlow: false,
+        popupLastUrl: 'https://www.instagram.com/p/abc/',
+        account: instagram
+      })
+    ).toBe(false);
   });
 });

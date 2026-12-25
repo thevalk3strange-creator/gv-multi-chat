@@ -220,9 +220,12 @@ public enum YouTubeAdBlocker {
         let boolLiteral = enabled ? "true" : "false"
         return """
         (function () {
-          window.__gvYouTubeAdBlockEnabled = \(boolLiteral);
           if (typeof window.__gvSetYouTubeAdBlockEnabled === 'function') {
+            window.__gvYouTubeAdBlockEnabled = \(boolLiteral);
             return window.__gvSetYouTubeAdBlockEnabled(\(boolLiteral));
+          }
+          if (\(boolLiteral) || window.__gvYouTubeEnhancerInstalled || '__gvYouTubeAdBlockEnabled' in window) {
+            window.__gvYouTubeAdBlockEnabled = \(boolLiteral);
           }
           return { enabled: \(boolLiteral), initialized: false };
         })();

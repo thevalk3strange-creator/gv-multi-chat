@@ -98,6 +98,10 @@ final class WebViewPool {
         configuration.websiteDataStore = SessionIdentity.websiteDataStore(for: account)
         WebKitUIHelper.applyDesktopSafariDefaults(to: configuration)
         configuration.mediaTypesRequiringUserActionForPlayback = []
+        configuration.preferences.inactiveSchedulingPolicy =
+            BackgroundMediaPolicy.shouldPreventInactiveThrottling(for: account, currentURL: initialURL)
+            ? .none
+            : .throttle
 
         let userContentController = WKUserContentController()
         // Run the DOM unread observer, conversation navigation helpers, and native message handler inside
@@ -146,6 +150,7 @@ final class WebViewPool {
         configuration.userContentController = userContentController
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.isInspectable = WebKitUIHelper.isWebInspectorEnabled
         webView.allowsBackForwardNavigationGestures = true
         webView.navigationDelegate = coordinator
         webView.uiDelegate = coordinator
@@ -200,13 +205,32 @@ final class WebViewPool {
         }
     }
 
-    func applyBackgroundMediaState(for accountID: UUID, paused: Bool) {
+    func applyWebInspectorEnabled(_ enabled: Bool) {
+        for entry in entries.values {
+            entry.webView.isInspectable = enabled
+        }
+    }
+
+    func applyBackgroundMediaState(
+        for accountID: UUID,
+        paused: Bool,
+        keepPageVisible: Bool = false,
+        preventInactiveThrottling: Bool = false
+    ) {
         guard let webView = entries[accountID]?.webView else { return }
-        let script = BackgroundMediaPolicy.setPausedScript(paused: paused)
-        webView.evaluateJavaScript(script) { _, _ in }
+        webView.configuration.preferences.inactiveSchedulingPolicy = preventInactiveThrottling ? .none : .throttle
         if paused {
             webView.pauseAllMediaPlayback()
         }
+        // Never evaluate main-world JS on auth/login/2FA/checkpoint pages so Meta/Instagram/Google
+        // anti-bot checks never see injected `__gv*` globals.
+        if let currentURL = webView.url, NavigationPolicyRouter.isAuthURL(currentURL) {
+            return
+        }
+        let visibilityScript = BackgroundMediaPolicy.setKeepPageVisibleScript(keepVisible: keepPageVisible)
+        webView.evaluateJavaScript(visibilityScript) { _, _ in }
+        let script = BackgroundMediaPolicy.setPausedScript(paused: paused)
+        webView.evaluateJavaScript(script) { _, _ in }
     }
 
     func applyYouTubeAdBlockState(for account: ChatAccount) {

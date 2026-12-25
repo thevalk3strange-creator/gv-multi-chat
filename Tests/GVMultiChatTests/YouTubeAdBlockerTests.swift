@@ -298,6 +298,17 @@ struct YouTubeAdBlockerTests {
         #expect(ctx.evaluateScript("window.__gvYouTubeAdBlockEnabled").toBool() == true)
     }
 
+    @Test("setAdBlockEnabledScript(false) does not leak window.__gvYouTubeAdBlockEnabled on uninitialized non-YouTube pages")
+    func disableScriptDoesNotLeakOnNonYouTubePage() throws {
+        let ctx = try #require(JSContext())
+        var jsException: String?
+        ctx.exceptionHandler = { _, exc in jsException = exc?.toString() }
+        ctx.evaluateScript("var window = this;")
+        _ = ctx.evaluateScript(YouTubeAdBlocker.setAdBlockEnabledScript(enabled: false))
+        #expect(jsException == nil)
+        #expect(ctx.evaluateScript("'__gvYouTubeAdBlockEnabled' in window").toBool() == false)
+    }
+
     @Test("Ad-skipper stays completely inert on non-YouTube domains such as accounts.google.com")
     func adSkipperInertOnGoogleOAuthHost() throws {
         let ctx = try #require(JSContext())

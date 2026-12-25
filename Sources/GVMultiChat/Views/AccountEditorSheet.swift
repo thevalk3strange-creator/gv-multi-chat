@@ -296,8 +296,12 @@ struct AccountEditorSheet: View {
         if colorHex.caseInsensitiveCompare(oldValue.defaultColorHex) == .orderedSame {
             colorHex = newValue.defaultColorHex
         }
-        if case .add = mode, !didCustomizeBackgroundAudio {
-            allowBackgroundAudio = newValue.defaultAllowBackgroundAudio
+        if !didCustomizeBackgroundAudio {
+            if case .add = mode {
+                allowBackgroundAudio = newValue.defaultAllowBackgroundAudio
+            } else if !oldValue.defaultAllowBackgroundAudio && newValue.defaultAllowBackgroundAudio {
+                allowBackgroundAudio = true
+            }
         }
         if !didCustomizeAdBlock {
             if case .add = mode {

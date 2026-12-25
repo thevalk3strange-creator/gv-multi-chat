@@ -242,4 +242,11 @@ describe('YouTube & YouTube Music Ad-Blocker and Keep-Alive', () => {
     vm.runInContext(buildSetYouTubeAdBlockEnabledScript(true), context);
     expect(Boolean(styleNodes['__gv-yt-adblock-style'])).toBe(true);
   });
+
+  it('does not leak window.__gvYouTubeAdBlockEnabled when disabling on uninitialized non-YouTube pages', () => {
+    const winObj: Record<string, unknown> = {};
+    const sandbox: Record<string, unknown> = { window: winObj };
+    vm.runInContext(buildSetYouTubeAdBlockEnabledScript(false), vm.createContext(sandbox));
+    expect('__gvYouTubeAdBlockEnabled' in winObj).toBe(false);
+  });
 });

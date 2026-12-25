@@ -119,6 +119,7 @@ describe('Channel catalog parity & URL validation', () => {
       expect(tpl.allowedHostSuffixes).toContain('fb.com');
       expect(tpl.allowedHostSuffixes).toContain('fbsbx.com');
       expect(tpl.allowedHostSuffixes).toContain('facebook.net');
+      expect(tpl.allowedHostSuffixes).toContain('meta.com');
     }
     expect(getChannelTemplate('tiktokShop').allowedHostSuffixes).toContain('tiktokv.com');
   });

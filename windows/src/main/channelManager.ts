@@ -18,27 +18,41 @@ import {
   isEligibleForIdleAutoSleep,
   shouldAutoSleepAccount,
   shouldPreloadOnLaunch,
+  shouldProtectPlayingAudio,
   shouldRunDomUnreadObserver,
   shouldSleepInBulkIdleAction,
   validatedRestoreUrl
 } from '../shared/idleSleepPolicy';
 import {
   buildBackgroundMediaPauseScript,
+  buildKeepPageVisibleScript,
+  shouldDisableBackgroundThrottling,
+  shouldKeepPageVisibleForAccount,
   shouldPauseAccountMedia
 } from '../shared/mediaPolicy';
 import {
+  isAuthUrl,
   isSafeExternalUrl,
+  isStorageAccessAllowedOrigin,
   isTrustedChannelOrigin,
   routeInPopup,
-  routeNavigation
+  routeNavigation,
+  shouldReloadParentAfterPopupDismiss
 } from '../shared/navigationPolicy';
 import type { ConversationProbeResult } from '../shared/quickReplyGuard';
 import type { ChatAccount, IdleSleepTimeoutMinutes, WebNavigationState } from '../shared/types';
 import { effectiveUnreadCount } from '../shared/unreadParser';
-import { buildDesktopChromeUserAgent } from '../shared/userAgent';
+import {
+  applyDesktopChromeHeaders,
+  buildDesktopChromeClientHints,
+  buildDesktopChromeUserAgent,
+  type DesktopChromeClientHints
+} from '../shared/userAgent';
 import {
   buildSetYouTubeAdBlockEnabledScript,
   buildYouTubeEnhancementScript,
+  extractHostnameFromUrl,
+  isYouTubeHost,
   shouldApplyYouTubeAdBlock,
   shouldBlockYouTubeAdRequest
 } from '../shared/youtubeAdBlocker';
@@ -64,7 +78,8 @@ export type ShortcutAction =
   | { type: 'toggleAutoPauseInactiveMedia' }
   | { type: 'sleepAllIdleTabs' }
   | { type: 'toggleIdleAutoSleep' }
-  | { type: 'setIdleSleepTimeoutMinutes'; minutes: IdleSleepTimeoutMinutes };
+  | { type: 'setIdleSleepTimeoutMinutes'; minutes: IdleSleepTimeoutMinutes }
+  | { type: 'toggleChannelDevTools' };
 
 interface LayoutBounds {
   sidebarWidth: number;
@@ -99,6 +114,7 @@ export class ChannelManager {
   private readonly lastKnownUrls = new Map<string, string>();
   private readonly lastActiveAt = new Map<string, number>();
   private readonly manuallySleptAccountIds = new Set<string>();
+  private readonly youtubeEnhancerInstalledAccounts = new Set<string>();
 
   private activeAccountId: string | null = null;
   private htmlFullscreenAccountId: string | null = null;
@@ -107,10 +123,12 @@ export class ChannelManager {
   private modalOpen = false;
   private layout: LayoutBounds = { sidebarWidth: 240, toolbarHeight: 48 };
   private readonly desktopUserAgent: string;
+  private readonly desktopClientHints: DesktopChromeClientHints;
 
   constructor(callbacks: ChannelManagerCallbacks) {
     this.callbacks = callbacks;
     this.desktopUserAgent = buildDesktopChromeUserAgent(process.versions.chrome, process.platform);
+    this.desktopClientHints = buildDesktopChromeClientHints(process.versions.chrome, process.platform);
   }
 
   public getDesktopUserAgent(): string {
@@ -259,6 +277,7 @@ export class ChannelManager {
 
     const view = this.views.get(accountId);
     let sleptView = false;
+    this.youtubeEnhancerInstalledAccounts.delete(accountId);
     if (view) {
       this.views.delete(accountId);
       if (!view.webContents.isDestroyed()) {
@@ -384,8 +403,9 @@ export class ChannelManager {
         continue;
       }
 
+      const currentUrl = this.getCurrentUrl(id);
       let isPlayingAudio = false;
-      if (account.allowBackgroundAudio) {
+      if (shouldProtectPlayingAudio(account, currentUrl)) {
         isPlayingAudio = await this.isAccountPlayingAudio(id);
         if (isPlayingAudio) {
           this.lastActiveAt.set(id, Date.now());
@@ -402,7 +422,8 @@ export class ChannelManager {
         shouldSleepInBulkIdleAction({
           account: freshAccount,
           activeAccountId: this.activeAccountId,
-          isPlayingAudio
+          isPlayingAudio,
+          currentUrl: this.getCurrentUrl(id)
         })
       ) {
         if (this.sleepAccount(id, false)) {
@@ -431,18 +452,21 @@ export class ChannelManager {
       if (!account || !viewBeforeAwait) {
         continue;
       }
+      const currentUrl = this.getCurrentUrl(id);
+      const isInAuthFlow = isAuthUrl(currentUrl);
       if (
         !isEligibleForIdleAutoSleep({
           account,
           activeAccountId: this.activeAccountId,
-          idleAutoSleepEnabled: options.idleAutoSleepEnabled
+          idleAutoSleepEnabled: options.idleAutoSleepEnabled,
+          isInAuthFlow
         })
       ) {
         continue;
       }
 
       let isPlayingAudio = false;
-      if (account.allowBackgroundAudio) {
+      if (shouldProtectPlayingAudio(account, currentUrl)) {
         isPlayingAudio = await this.isAccountPlayingAudio(id);
         if (isPlayingAudio) {
           this.lastActiveAt.set(id, nowMs);
@@ -455,6 +479,8 @@ export class ChannelManager {
         continue;
       }
 
+      const freshUrl = this.getCurrentUrl(id);
+      const freshIsInAuthFlow = isAuthUrl(freshUrl);
       const lastActive = this.lastActiveAt.get(id) ?? nowMs;
       const idleElapsedMs = Math.max(0, nowMs - lastActive);
       if (
@@ -464,7 +490,9 @@ export class ChannelManager {
           idleAutoSleepEnabled: options.idleAutoSleepEnabled,
           idleElapsedMs,
           timeoutMs: options.timeoutMs,
-          isPlayingAudio
+          isPlayingAudio,
+          isInAuthFlow: freshIsInAuthFlow,
+          currentUrl: freshUrl
         })
       ) {
         if (this.sleepAccount(id, false)) {
@@ -503,31 +531,49 @@ export class ChannelManager {
       return;
     }
 
+    const currentUrl = this.getCurrentUrl(accountId);
     const paused = shouldPauseAccountMedia({
       account,
       activeAccountId: this.activeAccountId,
       autoPauseInactiveMedia: this.autoPauseInactiveMedia,
-      isWindowHiddenOrMinimized: this.isWindowHiddenOrMinimized
+      isWindowHiddenOrMinimized: this.isWindowHiddenOrMinimized,
+      currentUrl
     });
+    const keepPageVisible = !paused && shouldKeepPageVisibleForAccount(account, currentUrl);
+    const disableBackgroundThrottling = shouldDisableBackgroundThrottling(account, currentUrl);
 
     const wc = view.webContents;
     try {
+      wc.setBackgroundThrottling(!disableBackgroundThrottling);
       wc.setAudioMuted(paused);
     } catch {
       // Ignore if WebContents is tearing down.
     }
 
+    // Never evaluate main-world JS on auth/login/2FA/checkpoint pages so Meta/Instagram/Google
+    // anti-bot heuristics never observe injected `__gv*` globals.
+    if (isAuthUrl(wc.getURL())) {
+      return;
+    }
+
+    const visibilityScript = buildKeepPageVisibleScript(keepPageVisible);
     const script = buildBackgroundMediaPauseScript(paused);
     try {
       const frames = wc.mainFrame?.framesInSubtree;
       if (Array.isArray(frames) && frames.length > 0) {
         for (const frame of frames) {
+          if (isAuthUrl(frame.url)) {
+            continue;
+          }
+          void frame.executeJavaScript(visibilityScript, true).catch(() => {});
           void frame.executeJavaScript(script, true).catch(() => {});
         }
       } else {
+        void wc.executeJavaScript(visibilityScript, true).catch(() => {});
         void wc.executeJavaScript(script, true).catch(() => {});
       }
     } catch {
+      void wc.executeJavaScript(visibilityScript, true).catch(() => {});
       void wc.executeJavaScript(script, true).catch(() => {});
     }
   }
@@ -541,11 +587,43 @@ export class ChannelManager {
 
     const wc = view.webContents;
     if (supportsYouTubeAdBlock(account.template)) {
+      const currentHost = extractHostnameFromUrl(wc.getURL());
+      if (!isYouTubeHost(currentHost)) {
+        return;
+      }
+      this.youtubeEnhancerInstalledAccounts.add(accountId);
       const script = buildYouTubeEnhancementScript(account.adBlockEnabled, account.template);
       void wc.executeJavaScript(script, true).catch(() => {});
-    } else {
+    } else if (this.youtubeEnhancerInstalledAccounts.has(accountId)) {
+      this.youtubeEnhancerInstalledAccounts.delete(accountId);
       const disableScript = buildSetYouTubeAdBlockEnabledScript(false);
       void wc.executeJavaScript(disableScript, true).catch(() => {});
+    }
+  }
+
+  public toggleChannelDevTools(accountId: string): void {
+    const popups = this.popupsByAccount.get(accountId);
+    if (popups && popups.size > 0) {
+      const openPopups = Array.from(popups).filter((p) => !p.isDestroyed());
+      const targetPopup = openPopups.find((p) => p.isFocused()) ?? openPopups[openPopups.length - 1];
+      if (targetPopup && !targetPopup.webContents.isDestroyed()) {
+        if (targetPopup.webContents.isDevToolsOpened()) {
+          targetPopup.webContents.closeDevTools();
+        } else {
+          targetPopup.webContents.openDevTools({ mode: 'detach' });
+        }
+        return;
+      }
+    }
+
+    const view = this.views.get(accountId);
+    if (!view || view.webContents.isDestroyed()) {
+      return;
+    }
+    if (view.webContents.isDevToolsOpened()) {
+      view.webContents.closeDevTools();
+    } else {
+      view.webContents.openDevTools({ mode: 'detach' });
     }
   }
 
@@ -670,6 +748,7 @@ export class ChannelManager {
     this.lastKnownUrls.delete(accountId);
     this.lastActiveAt.delete(accountId);
     this.manuallySleptAccountIds.delete(accountId);
+    this.youtubeEnhancerInstalledAccounts.delete(accountId);
 
     if (clearSessionData) {
       const partition = ChannelManager.partitionForAccount(accountId);
@@ -808,6 +887,7 @@ export class ChannelManager {
     }
     this.views.clear();
     this.viewByWebContentsId.clear();
+    this.youtubeEnhancerInstalledAccounts.clear();
   }
 
   public static partitionForAccount(accountId: string): string {
@@ -819,6 +899,8 @@ export class ChannelManager {
     const ses = session.fromPartition(partition);
     this.configureSessionIfNeeded(partition, ses, account.id);
 
+    const restored = this.lastKnownUrls.get(account.id);
+    const disableBgThrottling = shouldDisableBackgroundThrottling(account, restored ?? account.urlString);
     const view = new WebContentsView({
       webPreferences: {
         partition,
@@ -826,7 +908,8 @@ export class ChannelManager {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
-        spellcheck: true
+        spellcheck: true,
+        backgroundThrottling: !disableBgThrottling
       }
     });
 
@@ -849,7 +932,6 @@ export class ChannelManager {
     this.attachNavigationAndPopupPolicy(view.webContents, account.id, partition);
     this.attachShortcutIntercept(view.webContents);
 
-    const restored = this.lastKnownUrls.get(account.id);
     const initialUrl = normalizeAccountUrl(restored ?? account.urlString);
     if (initialUrl) {
       void view.webContents.loadURL(initialUrl.toString(), { userAgent: this.desktopUserAgent });
@@ -890,11 +972,15 @@ export class ChannelManager {
       callback({ cancel: false });
     });
 
-    // Strip Electron/app tokens from User-Agent headers if any subresource overrides them.
+    // Synchronize User-Agent and Sec-CH-UA* Client Hints so Meta/Instagram/Google never see
+    // Electron tokens or a mismatch between spoofed Chrome UA and Chromium Client Hints.
     ses.webRequest.onBeforeSendHeaders((details, callback) => {
-      const headers = { ...details.requestHeaders };
-      delete headers['user-agent'];
-      headers['User-Agent'] = this.desktopUserAgent;
+      const headers = applyDesktopChromeHeaders(
+        details.requestHeaders,
+        details.url,
+        this.desktopUserAgent,
+        this.desktopClientHints
+      );
       callback({ requestHeaders: headers });
     });
 
@@ -935,6 +1021,9 @@ export class ChannelManager {
       if (!account) {
         return false;
       }
+      if (permission === 'storage-access' || permission === 'top-level-storage-access') {
+        return isStorageAccessAllowedOrigin(requestingOrigin, account);
+      }
       if (permission === 'notifications' || permission === 'fullscreen' || permission === 'mediaKeySystem') {
         return isTrustedChannelOrigin(requestingOrigin, account);
       }
@@ -948,7 +1037,17 @@ export class ChannelManager {
     ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
       const account = this.callbacks.getAccount(accountId);
       const origin = details.requestingUrl || webContents.getURL();
-      if (!account || !isTrustedChannelOrigin(origin, account)) {
+      if (!account) {
+        callback(false);
+        return;
+      }
+
+      if (permission === 'storage-access' || permission === 'top-level-storage-access') {
+        callback(isStorageAccessAllowedOrigin(origin, account));
+        return;
+      }
+
+      if (!isTrustedChannelOrigin(origin, account)) {
         callback(false);
         return;
       }
@@ -1045,6 +1144,7 @@ export class ChannelManager {
         this.lastKnownUrls.set(accountId, valid);
       }
       emitNav({ currentUrl: url, lastError: null });
+      this.syncBackgroundMediaStateForAccount(accountId);
       this.syncVisibility();
     });
 
@@ -1162,8 +1262,27 @@ export class ChannelManager {
     }
     tracked.add(popupWindow);
 
+    let popupVisitedAuthFlow = isAuthUrl(popupWindow.webContents.getURL());
+    let popupLastUrl: string | null = popupWindow.webContents.getURL() || null;
+
+    const recordPopupUrl = (url: string) => {
+      if (url && url.toLowerCase() !== 'about:blank') {
+        popupLastUrl = url;
+        if (isAuthUrl(url)) {
+          popupVisitedAuthFlow = true;
+        }
+      }
+    };
+
+    popupWindow.webContents.on('did-navigate', (_event, url) => recordPopupUrl(url));
+    popupWindow.webContents.on('did-navigate-in-page', (_event, url) => recordPopupUrl(url));
+
     popupWindow.once('closed', () => {
-      this.popupsByAccount.get(accountId)?.delete(popupWindow);
+      const remaining = this.popupsByAccount.get(accountId);
+      remaining?.delete(popupWindow);
+      if (!remaining || remaining.size === 0) {
+        this.syncParentAfterAuthPopupIfNeeded(accountId, popupVisitedAuthFlow, popupLastUrl);
+      }
     });
 
     popupWindow.webContents.on('will-navigate', (event, url) => {
@@ -1180,6 +1299,8 @@ export class ChannelManager {
         if (isSafeExternalUrl(url)) {
           void shell.openExternal(url);
         }
+      } else {
+        recordPopupUrl(url);
       }
     });
 
@@ -1223,6 +1344,35 @@ export class ChannelManager {
     popupWindow.webContents.on('did-create-window', (childPopup) => {
       this.configurePopupWindow(childPopup, accountId, partition);
     });
+  }
+
+  private syncParentAfterAuthPopupIfNeeded(
+    accountId: string,
+    popupVisitedAuthFlow: boolean,
+    popupLastUrl: string | null
+  ): void {
+    const account = this.callbacks.getAccount(accountId);
+    const view = this.views.get(accountId);
+    if (!account || !view || view.webContents.isDestroyed()) {
+      return;
+    }
+    const parentUrl = view.webContents.getURL() || this.navStates.get(accountId)?.currentUrl || null;
+    if (
+      !shouldReloadParentAfterPopupDismiss({
+        parentUrl,
+        popupVisitedAuthFlow,
+        popupLastUrl,
+        account
+      })
+    ) {
+      return;
+    }
+    const accountUrl = normalizeAccountUrl(account.urlString);
+    if (parentUrl && isAuthUrl(parentUrl) && accountUrl && isTrustedChannelOrigin(popupLastUrl, account)) {
+      void view.webContents.loadURL(accountUrl.toString(), { userAgent: this.desktopUserAgent });
+    } else {
+      view.webContents.reload();
+    }
   }
 
   private attachShortcutIntercept(wc: WebContents): void {
@@ -1279,6 +1429,11 @@ export class ChannelManager {
       if (key === 'z' && input.shift) {
         event.preventDefault();
         this.callbacks.onShortcutCommand({ type: 'sleepAllIdleTabs' });
+        return;
+      }
+      if (key === 'i' && input.shift) {
+        event.preventDefault();
+        this.callbacks.onShortcutCommand({ type: 'toggleChannelDevTools' });
       }
     });
   }

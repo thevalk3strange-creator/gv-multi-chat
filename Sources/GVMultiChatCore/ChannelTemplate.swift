@@ -265,7 +265,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .zaloOA:
             return ["oa.zalo.me", "zalo.me", "zaloapp.com"]
         case .messenger:
-            return ["messenger.com", "facebook.com", "fb.com", "fbsbx.com", "facebook.net"]
+            return ["messenger.com", "facebook.com", "fb.com", "fbsbx.com", "facebook.net", "meta.com"]
         case .lark:
             return ["larksuite.com", "feishu.cn"]
         case .pancake:
@@ -283,15 +283,15 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .gmail:
             return ["mail.google.com", "accounts.google.com"]
         case .facebook:
-            return ["facebook.com", "fb.com", "messenger.com", "fbsbx.com", "facebook.net"]
+            return ["facebook.com", "fb.com", "messenger.com", "fbsbx.com", "facebook.net", "meta.com"]
         case .instagram:
-            return ["instagram.com", "facebook.com", "fb.com", "fbsbx.com", "facebook.net"]
+            return ["instagram.com", "facebook.com", "fb.com", "fbsbx.com", "facebook.net", "meta.com"]
         case .tiktok:
             return ["tiktok.com", "tiktokcdn.com", "tiktokv.com"]
         case .tiktokShop:
             return ["tiktok.com", "tiktokglobalshop.com", "tiktokshop.com", "tiktokv.com"]
         case .threads:
-            return ["threads.net", "threads.com", "instagram.com", "facebook.com", "fb.com", "fbsbx.com", "facebook.net"]
+            return ["threads.net", "threads.com", "instagram.com", "facebook.com", "fb.com", "fbsbx.com", "facebook.net", "meta.com"]
         case .x:
             return ["x.com", "twitter.com", "t.co"]
         case .youtube:
@@ -301,7 +301,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .soundcloud:
             return ["soundcloud.com", "sndcdn.com", "accounts.google.com"]
         case .metaBusiness:
-            return ["business.facebook.com", "facebook.com", "fb.com", "instagram.com", "fbsbx.com", "facebook.net"]
+            return ["business.facebook.com", "facebook.com", "fb.com", "instagram.com", "fbsbx.com", "facebook.net", "meta.com"]
         case .shopeeSeller:
             return ["banhang.shopee.vn", "shopee.vn", "shopee.com"]
         case .lazadaSeller:

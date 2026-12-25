@@ -69,6 +69,13 @@ public enum NavigationPolicyRouter {
         "blob", "data"
     ]
 
+    /// Marketing/corporate subdomains excluded from channel-family suffix matching (e.g., `meta.com`)
+    /// so promotional links still open in the user's default external browser.
+    private static let nonAppMarketingHosts: Set<String> = [
+        "about.meta.com",
+        "store.meta.com"
+    ]
+
     public static func route(
         url: URL,
         for account: ChatAccount,
@@ -255,14 +262,36 @@ public enum NavigationPolicyRouter {
                 || pathHasSegmentPrefix(path, "/accounts/confirm_phone")
                 || pathHasSegmentPrefix(path, "/accounts/confirm_email")
                 || pathHasSegmentPrefix(path, "/accounts/send_two_factor_login_sms")
+                || pathHasSegmentPrefix(path, "/accounts/suspended")
+                || pathHasSegmentPrefix(path, "/accounts/access_tool")
+                || pathHasSegmentPrefix(path, "/accounts/disambiguation")
                 || pathHasSegmentPrefix(path, "/auth_platform")
                 || pathHasSegmentPrefix(path, "/fxcal")
                 || pathHasSegmentPrefix(path, "/challenge")
                 || pathHasSegmentPrefix(path, "/checkpoint")
+                || pathHasSegmentPrefix(path, "/consent")
+                || pathHasSegmentPrefix(path, "/verify")
+                || pathHasSegmentPrefix(path, "/security_code")
                 || pathHasSegmentPrefix(path, "/two_factor")
                 || pathHasSegmentPrefix(path, "/two_step_verification")
                 || pathHasSegmentPrefix(path, "/oidc")
                 || pathHasSegmentPrefix(path, "/oauth") {
+                return true
+            }
+        }
+        // Meta auth / SSO / 2FA / checkpoint paths on meta.com subdomains (excluding marketing hosts).
+        if hostMatches(host, suffix: "meta.com"), !nonAppMarketingHosts.contains(host) {
+            if pathHasSegmentPrefix(path, "/auth")
+                || pathHasSegmentPrefix(path, "/login")
+                || pathHasSegmentPrefix(path, "/accounts")
+                || pathHasSegmentPrefix(path, "/oidc")
+                || pathHasSegmentPrefix(path, "/oauth")
+                || pathHasSegmentPrefix(path, "/two_factor")
+                || pathHasSegmentPrefix(path, "/two_step_verification")
+                || pathHasSegmentPrefix(path, "/checkpoint")
+                || pathHasSegmentPrefix(path, "/challenge")
+                || pathHasSegmentPrefix(path, "/consent")
+                || pathHasSegmentPrefix(path, "/verify") {
                 return true
             }
         }
@@ -285,6 +314,9 @@ public enum NavigationPolicyRouter {
     private static func isInChannelFamily(host: String, account: ChatAccount) -> Bool {
         if let accountHost = account.url?.host?.lowercased(), hostMatches(host, suffix: accountHost) {
             return true
+        }
+        if nonAppMarketingHosts.contains(host) {
+            return false
         }
         for suffix in account.template.allowedHostSuffixes where hostMatches(host, suffix: suffix) {
             return true

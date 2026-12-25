@@ -112,13 +112,14 @@ struct ChannelTemplateTests {
         #expect(!ChannelTemplate.lark.isMediaChannel)
     }
 
-    @Test("Meta channel templates include Facebook/Instagram/fbsbx/facebook.net SSO family")
+    @Test("Meta channel templates include Facebook/Instagram/fbsbx/facebook.net/meta.com SSO family")
     func metaChannelHostFamilies() {
         for template in [ChannelTemplate.instagram, .facebook, .messenger, .metaBusiness, .threads] {
             #expect(template.allowedHostSuffixes.contains("facebook.com"))
             #expect(template.allowedHostSuffixes.contains("fb.com"))
             #expect(template.allowedHostSuffixes.contains("fbsbx.com"))
             #expect(template.allowedHostSuffixes.contains("facebook.net"))
+            #expect(template.allowedHostSuffixes.contains("meta.com"))
         }
         #expect(ChannelTemplate.instagram.allowedHostSuffixes.contains("instagram.com"))
         #expect(ChannelTemplate.threads.allowedHostSuffixes.contains("instagram.com"))

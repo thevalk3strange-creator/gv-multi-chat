@@ -171,6 +171,23 @@ struct IdleSleepPolicyTests {
             idleElapsedSeconds: 3600,
             timeoutSeconds: 600
         ))
+
+        // 7. Tabs actively in an auth/2FA/OTP flow NEVER auto-sleep while waiting for a code
+        let instagram = ChatAccount(name: "Instagram", template: .instagram)
+        #expect(!IdleSleepPolicy.isEligibleForIdleAutoSleep(
+            for: instagram,
+            activeAccountID: zalo.id,
+            idleAutoSleepEnabled: true,
+            isInAuthFlow: true
+        ))
+        #expect(!IdleSleepPolicy.shouldAutoSleep(
+            for: instagram,
+            activeAccountID: zalo.id,
+            idleAutoSleepEnabled: true,
+            idleElapsedSeconds: 3600,
+            timeoutSeconds: 600,
+            isInAuthFlow: true
+        ))
     }
 
     @Test("Bulk Sleep All Idle Tabs protects active tab, keep-alive chats, and playing allowed background audio")
@@ -366,6 +383,121 @@ struct IdleSleepPolicyTests {
         // DOM audio ends -> no longer playing
         ctx.evaluateScript("domAudio.ended = true;")
         #expect(ctx.evaluateScript(IdleSleepPolicy.isPlayingMediaScript).toBool() == false)
+    }
+
+    @Test("SoundCloud tabs are protected from auto-sleep and bulk sleep while playing, including legacy/custom tabs and SoundCloud player bar detection")
+    func soundCloudIdleSleepProtectionAndPlayerDetection() throws {
+        let zalo = ChatAccount(name: "Zalo", template: .zalo)
+        let legacySoundCloud = ChatAccount(name: "SoundCloud Legacy", template: .soundcloud, allowBackgroundAudio: false)
+        let customSoundCloud = ChatAccount(
+            name: "SoundCloud Custom",
+            template: .custom,
+            urlString: "https://soundcloud.com/stream",
+            allowBackgroundAudio: false
+        )
+        let genericCustom = ChatAccount(
+            name: "Browser Tab",
+            template: .custom,
+            urlString: "https://example.com",
+            allowBackgroundAudio: false
+        )
+        let scURL = URL(string: "https://soundcloud.com/artist/mix")!
+
+        // Legacy and custom SoundCloud tabs must always be probed & protected while playing
+        #expect(IdleSleepPolicy.shouldProtectPlayingAudio(for: legacySoundCloud))
+        #expect(IdleSleepPolicy.shouldProtectPlayingAudio(for: customSoundCloud))
+        #expect(IdleSleepPolicy.shouldProtectPlayingAudio(for: genericCustom, currentURL: scURL))
+        #expect(!IdleSleepPolicy.shouldProtectPlayingAudio(for: genericCustom))
+
+        #expect(!IdleSleepPolicy.shouldAutoSleep(
+            for: legacySoundCloud,
+            activeAccountID: zalo.id,
+            idleAutoSleepEnabled: true,
+            idleElapsedSeconds: 1800,
+            timeoutSeconds: 600,
+            isPlayingAudio: true
+        ))
+        #expect(!IdleSleepPolicy.shouldAutoSleep(
+            for: customSoundCloud,
+            activeAccountID: zalo.id,
+            idleAutoSleepEnabled: true,
+            idleElapsedSeconds: 1800,
+            timeoutSeconds: 600,
+            isPlayingAudio: true
+        ))
+        #expect(!IdleSleepPolicy.shouldSleepInBulkIdleAction(
+            for: legacySoundCloud,
+            activeAccountID: zalo.id,
+            isPlayingAudio: true
+        ))
+        #expect(!IdleSleepPolicy.shouldSleepInBulkIdleAction(
+            for: genericCustom,
+            activeAccountID: zalo.id,
+            isPlayingAudio: true,
+            currentURL: scURL
+        ))
+
+        // Once SoundCloud is NOT playing past idle timeout, it can still sleep to save RAM
+        #expect(IdleSleepPolicy.shouldAutoSleep(
+            for: legacySoundCloud,
+            activeAccountID: zalo.id,
+            idleAutoSleepEnabled: true,
+            idleElapsedSeconds: 600,
+            timeoutSeconds: 600,
+            isPlayingAudio: false
+        ))
+
+        // Verify JSContext detects new Audio() constructor and SoundCloud .playControl.playing state
+        let ctx = try #require(JSContext())
+        var jsException: String?
+        ctx.exceptionHandler = { _, exc in jsException = exc?.toString() }
+
+        ctx.evaluateScript("""
+        var window = this;
+        window.top = window;
+        window.frames = [];
+        window.location = { href: 'https://soundcloud.com/stream', protocol: 'https:', hostname: 'soundcloud.com', pathname: '/stream' };
+        var navigator = {};
+        window.webkit = { messageHandlers: { gvMultiChatBridge: { postMessage: function() {} } } };
+        window.addEventListener = function() {};
+        window.removeEventListener = function() {};
+        function setTimeout(fn) { return 1; }
+        function setInterval(fn) { return 1; }
+        function Audio() {
+          this.paused = true;
+          this.ended = false;
+          this.readyState = 4;
+        }
+        window.Audio = Audio;
+        var scPlayerPlaying = false;
+        var document = {
+          readyState: 'complete',
+          title: 'SoundCloud',
+          querySelector: function(sel) {
+            if (sel && sel.indexOf('playControl') !== -1) {
+              return scPlayerPlaying ? { className: 'playControl playing' } : null;
+            }
+            return null;
+          },
+          querySelectorAll: function() { return []; }
+        };
+        """)
+
+        ctx.evaluateScript(WebViewScripts.bridgeScript(for: .soundcloud))
+        #expect(jsException == nil)
+        #expect(ctx.evaluateScript(IdleSleepPolicy.isPlayingMediaScript).toBool() == false)
+
+        // Detached new Audio() starts playing without calling patched HTMLMediaElement.prototype.play
+        ctx.evaluateScript("var scAudio = new Audio(); scAudio.paused = false;")
+        #expect(ctx.evaluateScript(IdleSleepPolicy.isPlayingMediaScript).toBool() == true)
+
+        // Pause detached audio -> returns false
+        ctx.evaluateScript("scAudio.paused = true;")
+        #expect(ctx.evaluateScript(IdleSleepPolicy.isPlayingMediaScript).toBool() == false)
+
+        // Active SoundCloud player bar (e.g. during track transition / buffering) -> returns true
+        ctx.evaluateScript("scPlayerPlaying = true;")
+        #expect(ctx.evaluateScript(IdleSleepPolicy.isPlayingMediaScript).toBool() == true)
     }
 
     @Test("Restore URL validator accepts safe HTTP(S) URLs and rejects blank or unsafe schemes, and tooltip marks Sleeping")

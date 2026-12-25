@@ -34,6 +34,18 @@ function isMusicDefaultBgTemplate(id: ChannelTemplateId): boolean {
   return id === 'youtubeMusic' || id === 'soundcloud';
 }
 
+function allowsBackgroundAudioInUI(account: ChatAccount): boolean {
+  if (account.allowBackgroundAudio || account.template === 'soundcloud') {
+    return true;
+  }
+  try {
+    const host = new URL(account.urlString).hostname.toLowerCase();
+    return host === 'soundcloud.com' || host.endsWith('.soundcloud.com');
+  } catch {
+    return false;
+  }
+}
+
 function isYouTubeAdBlockTemplate(id: ChannelTemplateId): boolean {
   return id === 'youtube' || id === 'youtubeMusic';
 }
@@ -163,7 +175,8 @@ function renderSidebar(): void {
     row.setAttribute('aria-selected', isSelected ? 'true' : 'false');
     const shortcutText = index < 9 ? ` (Ctrl+${index + 1})` : '';
     const unreadTooltip = unread > 0 ? ` • ${unread} unread` : '';
-    const bgAudioTooltip = account.allowBackgroundAudio ? ' • [Background Audio]' : '';
+    const allowsBgAudio = allowsBackgroundAudioInUI(account);
+    const bgAudioTooltip = allowsBgAudio ? ' • [Background Audio]' : '';
     const adBlockTooltip = isYouTubeAdBlockTemplate(account.template) && account.adBlockEnabled ? ' • [Ad-Free]' : '';
     const sleepTooltip = isSleeping ? ' • [Sleeping]' : '';
     row.title = `${account.name} — ${template.displayName}${shortcutText}${unreadTooltip}${bgAudioTooltip}${adBlockTooltip}${sleepTooltip}`;
@@ -212,7 +225,7 @@ function renderSidebar(): void {
       nameLine.appendChild(muted);
     }
 
-    if (account.allowBackgroundAudio) {
+    if (allowsBgAudio) {
       const bgAudio = document.createElement('span');
       bgAudio.className = 'bg-audio-glyph';
       bgAudio.textContent = '♫';
@@ -590,8 +603,12 @@ function selectTemplateInEditor(nextTemplate: ChannelTemplate): void {
     editorState.colorHex = nextTemplate.defaultColorHex;
   }
 
-  if (editorState.mode === 'add' && !editorState.didCustomizeBackgroundAudio) {
-    editorState.allowBackgroundAudio = isMusicDefaultBgTemplate(nextTemplate.id);
+  if (!editorState.didCustomizeBackgroundAudio) {
+    if (editorState.mode === 'add') {
+      editorState.allowBackgroundAudio = isMusicDefaultBgTemplate(nextTemplate.id);
+    } else if (!isMusicDefaultBgTemplate(prevTemplate.id) && isMusicDefaultBgTemplate(nextTemplate.id)) {
+      editorState.allowBackgroundAudio = true;
+    }
     el<HTMLInputElement>('account-allow-bg-audio').checked = editorState.allowBackgroundAudio;
   }
 

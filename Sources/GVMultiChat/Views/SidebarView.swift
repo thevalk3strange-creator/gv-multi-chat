@@ -226,7 +226,7 @@ private struct AccountRowView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    if account.allowBackgroundAudio {
+                    if BackgroundMediaPolicy.allowsBackgroundAudio(for: account) {
                         Image(systemName: "waveform")
                             .font(.system(size: 10))
                             .foregroundStyle(.tint)

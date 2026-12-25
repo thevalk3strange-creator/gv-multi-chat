@@ -1,4 +1,8 @@
 import { getChannelTemplate, normalizeAccountUrl } from './channels';
+import {
+  allowsBackgroundAudioForAccount,
+  type BackgroundAudioAccountLike
+} from './mediaPolicy';
 import type {
   ChannelTemplateId,
   ChatAccount,
@@ -85,10 +89,14 @@ export interface IdleAutoSleepEligibilityInput {
   account: Pick<ChatAccount, 'id' | 'isMuted' | 'keepAliveInBackground'>;
   activeAccountId: string | null;
   idleAutoSleepEnabled: boolean;
+  isInAuthFlow?: boolean;
 }
 
 export function isEligibleForIdleAutoSleep(input: IdleAutoSleepEligibilityInput): boolean {
   if (!input.idleAutoSleepEnabled) {
+    return false;
+  }
+  if (input.isInAuthFlow) {
     return false;
   }
   if (input.account.id === input.activeAccountId) {
@@ -100,18 +108,31 @@ export function isEligibleForIdleAutoSleep(input: IdleAutoSleepEligibilityInput)
   return true;
 }
 
+/**
+ * Whether an account should be probed for live audio playback and protected from idle/bulk sleep while playing.
+ * Always covers SoundCloud (including legacy or custom SoundCloud tabs) and any account with `allowBackgroundAudio`.
+ */
+export function shouldProtectPlayingAudio(
+  account: BackgroundAudioAccountLike,
+  currentUrl?: string | null
+): boolean {
+  return allowsBackgroundAudioForAccount(account, currentUrl);
+}
+
 export interface IdleAutoSleepDecisionInput extends IdleAutoSleepEligibilityInput {
-  account: Pick<ChatAccount, 'id' | 'isMuted' | 'keepAliveInBackground' | 'allowBackgroundAudio'>;
+  account: Pick<ChatAccount, 'id' | 'isMuted' | 'keepAliveInBackground' | 'allowBackgroundAudio'> &
+    Pick<Partial<ChatAccount>, 'template' | 'urlString'>;
   idleElapsedMs: number;
   timeoutMs: number;
   isPlayingAudio?: boolean;
+  currentUrl?: string | null;
 }
 
 export function shouldAutoSleepAccount(input: IdleAutoSleepDecisionInput): boolean {
   if (!isEligibleForIdleAutoSleep(input)) {
     return false;
   }
-  if (input.account.allowBackgroundAudio && input.isPlayingAudio) {
+  if (shouldProtectPlayingAudio(input.account, input.currentUrl) && input.isPlayingAudio) {
     return false;
   }
   if (!Number.isFinite(input.timeoutMs) || input.timeoutMs <= 0) {
@@ -121,9 +142,11 @@ export function shouldAutoSleepAccount(input: IdleAutoSleepDecisionInput): boole
 }
 
 export interface BulkIdleSleepInput {
-  account: Pick<ChatAccount, 'id' | 'isMuted' | 'keepAliveInBackground' | 'allowBackgroundAudio'>;
+  account: Pick<ChatAccount, 'id' | 'isMuted' | 'keepAliveInBackground' | 'allowBackgroundAudio'> &
+    Pick<Partial<ChatAccount>, 'template' | 'urlString'>;
   activeAccountId: string | null;
   isPlayingAudio?: boolean;
+  currentUrl?: string | null;
 }
 
 /**
@@ -137,7 +160,7 @@ export function shouldSleepInBulkIdleAction(input: BulkIdleSleepInput): boolean 
   if (isEffectiveKeepAlive(input.account)) {
     return false;
   }
-  if (input.account.allowBackgroundAudio && input.isPlayingAudio) {
+  if (shouldProtectPlayingAudio(input.account, input.currentUrl) && input.isPlayingAudio) {
     return false;
   }
   return true;
@@ -152,13 +175,21 @@ export function validatedRestoreUrl(rawUrl: string | null | undefined): string |
 }
 
 /**
- * Generates idempotent JS to detect active HTML5 media playback (including open Shadow DOM
- * and detached Audio elements tracked by the channel preload controller).
+ * Generates idempotent JS to detect active HTML5 media playback (including open Shadow DOM,
+ * detached Audio elements tracked by the channel preload controller, and SoundCloud active player).
  */
 export function buildIsPlayingMediaScript(): string {
   return `(() => {
     if (typeof window.__gvIsPlayingMedia === 'function') {
       return Boolean(window.__gvIsPlayingMedia());
+    }
+    function isSoundCloudHost() {
+      try {
+        var host = String((window.location && window.location.hostname) || '').toLowerCase();
+        return host === 'soundcloud.com' || host.slice(-15) === '.soundcloud.com';
+      } catch (_) {
+        return false;
+      }
     }
     function hasPlayingInRoot(root) {
       if (!root || typeof root.querySelectorAll !== 'function') return false;
@@ -177,6 +208,16 @@ export function buildIsPlayingMediaScript(): string {
       }
       return false;
     }
-    return typeof document !== 'undefined' ? hasPlayingInRoot(document) : false;
+    if (typeof document !== 'undefined' && hasPlayingInRoot(document)) {
+      return true;
+    }
+    if (isSoundCloudHost() && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+      try {
+        if (document.querySelector('.playControl.playing, button.playControl[title*="Pause" i], button.playControl[aria-label*="Pause" i]')) {
+          return true;
+        }
+      } catch (_) {}
+    }
+    return false;
   })();`;
 }

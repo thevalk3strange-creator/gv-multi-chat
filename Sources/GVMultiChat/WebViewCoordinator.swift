@@ -25,6 +25,30 @@ final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 @MainActor
 enum WebKitUIHelper {
     static let defaultPopupSize = CGSize(width: 580, height: 720)
+    static let webInspectorDefaultsKey = "gvMultiChat.webInspectorEnabled"
+    static var isWebInspectorEnabled: Bool = loadWebInspectorEnabled()
+
+    static func loadWebInspectorEnabled(from defaults: UserDefaults = .standard) -> Bool {
+        if let rawEnv = ProcessInfo.processInfo.environment["GVMULTICHAT_WEBVIEW_INSPECTABLE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !rawEnv.isEmpty {
+            return rawEnv == "1" || rawEnv == "true" || rawEnv == "yes"
+        }
+        if defaults.object(forKey: webInspectorDefaultsKey) != nil {
+            return defaults.bool(forKey: webInspectorDefaultsKey)
+        }
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    static func saveWebInspectorEnabled(_ enabled: Bool, to defaults: UserDefaults = .standard) {
+        isWebInspectorEnabled = enabled
+        defaults.set(enabled, forKey: webInspectorDefaultsKey)
+    }
 
     static func applyDesktopSafariDefaults(to configuration: WKWebViewConfiguration) {
         if configuration.applicationNameForUserAgent?.isEmpty ?? true {
@@ -71,6 +95,7 @@ enum WebKitUIHelper {
                 frame: NSRect(origin: .zero, size: popupSize),
                 configuration: configuration
             )
+            popupWebView.isInspectable = isWebInspectorEnabled
             onOpenPopup(account.id, popupWebView, popupSize)
             return popupWebView
         case .openExternalBrowser:

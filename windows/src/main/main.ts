@@ -277,6 +277,12 @@ function handleShortcutCommand(action: ShortcutAction): void {
       setIdleSleepTimeoutMinutes(action.minutes);
       break;
     }
+    case 'toggleChannelDevTools': {
+      if (appConfig.selectedAccountId) {
+        channelManager.toggleChannelDevTools(appConfig.selectedAccountId);
+      }
+      break;
+    }
   }
 }
 
@@ -1080,6 +1086,9 @@ function createMainWindow(): void {
 
 if (gotSingleInstanceLock) {
   app.setAppUserModelId('com.gv.multichat');
+  // Allow seamless next-track transitions and background audio playback (e.g. SoundCloud, YouTube Music)
+  // while mediaPolicy still enforces Auto-Pause Inactive Media for non-background-audio tabs.
+  app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
   app.on('second-instance', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {

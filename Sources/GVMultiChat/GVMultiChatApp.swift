@@ -234,6 +234,13 @@ struct GVMultiChatApp: App {
                 .disabled(viewModel.selectedAccount == nil)
 
                 Divider()
+                Toggle(
+                    "Web Inspector (Safari Develop)",
+                    isOn: Binding(
+                        get: { viewModel.webInspectorEnabled },
+                        set: { viewModel.setWebInspectorEnabled($0) }
+                    )
+                )
                 Button("Send Test Notification") {
                     viewModel.sendTestNotification()
                 }

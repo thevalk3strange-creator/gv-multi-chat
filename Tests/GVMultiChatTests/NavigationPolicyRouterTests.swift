@@ -218,6 +218,10 @@ struct NavigationPolicyRouterTests {
             URL(string: "https://www.instagram.com/challenge/123/")!,
             URL(string: "https://www.instagram.com/checkpoint/123/")!,
             URL(string: "https://www.instagram.com/auth_platform/codeentry/")!,
+            URL(string: "https://www.instagram.com/accounts/suspended/")!,
+            URL(string: "https://www.instagram.com/verify/")!,
+            URL(string: "https://www.instagram.com/security_code/")!,
+            URL(string: "https://www.instagram.com/consent/")!,
             URL(string: "https://www.instagram.com/two_factor/")!,
             URL(string: "https://accounts.instagram.com/accounts/login/")!,
             URL(string: "https://accountscenter.instagram.com/profiles/")!,
@@ -232,6 +236,7 @@ struct NavigationPolicyRouterTests {
             URL(string: "https://accountscenter.facebook.com/")!,
             URL(string: "https://auth.meta.com/login/")!,
             URL(string: "https://accountscenter.meta.com/profiles/")!,
+            URL(string: "https://www.meta.com/login/")!,
             URL(string: "https://www.fbsbx.com/captcha/recaptcha/iframe/")!,
             URL(string: "https://connect.facebook.net/en_US/sdk.js")!
         ]
@@ -245,13 +250,23 @@ struct NavigationPolicyRouterTests {
 
             // Non-auth Meta marketing/external links must still open in external browser
             let aboutMeta = URL(string: "https://about.meta.com/")!
+            let storeMeta = URL(string: "https://store.meta.com/")!
             let metaAI = URL(string: "https://www.meta.ai/")!
             let unrelated = URL(string: "https://evil.example.com/phish")!
             #expect(NavigationPolicyRouter.route(url: aboutMeta, for: account, isNewWindow: true) == .openExternalBrowser)
             #expect(NavigationPolicyRouter.routeInPopup(url: aboutMeta, for: account, isMainFrame: true) == .openExternalBrowser)
+            #expect(NavigationPolicyRouter.route(url: storeMeta, for: account, isNewWindow: true) == .openExternalBrowser)
+            #expect(NavigationPolicyRouter.routeInPopup(url: storeMeta, for: account, isMainFrame: true) == .openExternalBrowser)
             #expect(NavigationPolicyRouter.route(url: metaAI, for: account, isNewWindow: true) == .openExternalBrowser)
             #expect(NavigationPolicyRouter.routeInPopup(url: unrelated, for: account, isMainFrame: true) == .openExternalBrowser)
+            #expect(!NavigationPolicyRouter.isTrustedChannelOrigin(host: "about.meta.com", for: account))
+            #expect(!NavigationPolicyRouter.isTrustedChannelOrigin(host: "store.meta.com", for: account))
         }
+        #expect(NavigationPolicyRouter.isTrustedChannelOrigin(host: "auth.meta.com", for: instagram))
+        #expect(NavigationPolicyRouter.isTrustedChannelOrigin(host: "accountscenter.meta.com", for: instagram))
+        #expect(NavigationPolicyRouter.isAuthURL(URL(string: "https://www.meta.com/login/")!))
+        #expect(NavigationPolicyRouter.isAuthURL(URL(string: "https://www.instagram.com/security_code/")!))
+        #expect(!NavigationPolicyRouter.isAuthURL(URL(string: "https://about.meta.com/login/")!))
     }
 
     @Test("Popup dismiss reload helper refreshes stuck login tabs without disturbing active chat pages")
