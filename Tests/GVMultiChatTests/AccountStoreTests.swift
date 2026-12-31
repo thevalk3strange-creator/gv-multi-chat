@@ -277,4 +277,31 @@ struct AccountStoreTests {
         #expect(reloaded[2].allowBackgroundAudio == false)
         #expect(reloaded[2].adBlockEnabled == true)
     }
+
+    @Test("Muse account persists cleanly with isolated URL, default keepAlive, and muted override")
+    func museAccountPersistenceAndDefaults() throws {
+        let url = makeTempStoreURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let store = AccountStore(storageURL: url)
+        let museActive = ChatAccount(name: "Muse", template: .muse, sortOrder: 0)
+        let museMuted = ChatAccount(name: "Muse Muted", template: .muse, isMuted: true, sortOrder: 1)
+
+        #expect(museActive.urlString == "https://muse.ai")
+        #expect(museActive.keepAliveInBackground == true)
+        #expect(museActive.allowBackgroundAudio == false)
+        #expect(museActive.adBlockEnabled == false)
+        #expect(museMuted.isMuted == true)
+        #expect(museMuted.keepAliveInBackground == false)
+
+        try store.save([museActive, museMuted])
+        let reloaded = try store.load()
+        #expect(reloaded.count == 2)
+        #expect(reloaded[0].template == .muse)
+        #expect(reloaded[0].urlString == "https://muse.ai")
+        #expect(reloaded[0].keepAliveInBackground == true)
+        #expect(reloaded[1].template == .muse)
+        #expect(reloaded[1].isMuted == true)
+        #expect(reloaded[1].keepAliveInBackground == false)
+    }
 }

@@ -252,4 +252,68 @@ describe('NavigationPolicyRouter', () => {
       })
     ).toBe(false);
   });
+
+  it('routes Muse AYMH and Meta OAuth flows in-app while isolating external and preview origins', () => {
+    const muse = makeAccount({
+      template: 'muse',
+      urlString: 'https://muse.ai',
+      colorHex: '#0081FB',
+      keepAliveInBackground: true
+    });
+    const inFamilyAndAuthUrls = [
+      'https://muse.ai/',
+      'https://muse.ai/chat',
+      'https://agent.meta.ai/',
+      'https://auth.muse.ai/aymh/?origin=https%3A%2F%2Fmuse.ai',
+      'https://www.facebook.com/aymh/redirect-cycle/?t=6',
+      'https://www.instagram.com/aymh/redirect-cycle/?t=6',
+      'https://auth.meta.com/aymh/redirect-cycle/?t=6',
+      'https://accountscenter.meta.com/profiles/',
+      'https://muse.ai/login'
+    ];
+    for (const url of inFamilyAndAuthUrls) {
+      expect(routeNavigation(url, muse, { isNewWindow: false })).toBe('allowInApp');
+      expect(routeNavigation(url, muse, { isNewWindow: true })).toBe('openPopup');
+      expect(routeInPopup(url, muse, true)).toBe('allowInApp');
+    }
+
+    expect(isAuthUrl('https://auth.muse.ai/aymh/?origin=https%3A%2F%2Fmuse.ai')).toBe(true);
+    expect(isAuthUrl('https://www.facebook.com/aymh/redirect-cycle/?t=6')).toBe(true);
+    expect(isAuthUrl('https://www.instagram.com/aymh/redirect-cycle/?t=6')).toBe(true);
+    expect(isAuthUrl('https://auth.meta.com/aymh/redirect-cycle/?t=6')).toBe(true);
+    expect(isAuthUrl('https://muse.ai/login')).toBe(true);
+    expect(isAuthUrl('https://muse.ai/chat')).toBe(false);
+
+    expect(isStorageAccessAllowedOrigin('https://muse.ai/', muse)).toBe(true);
+    expect(isStorageAccessAllowedOrigin('https://auth.muse.ai/', muse)).toBe(true);
+    expect(isStorageAccessAllowedOrigin('https://sandbox.s.metaaiusercontent.com/', muse)).toBe(false);
+
+    expect(
+      shouldReloadParentAfterPopupDismiss({
+        parentUrl: 'https://muse.ai/',
+        popupVisitedAuthFlow: true,
+        popupLastUrl: 'https://muse.ai/chat',
+        account: muse
+      })
+    ).toBe(true);
+    expect(
+      shouldReloadParentAfterPopupDismiss({
+        parentUrl: 'https://muse.ai/chat',
+        popupVisitedAuthFlow: true,
+        popupLastUrl: 'https://muse.ai/chat',
+        account: muse
+      })
+    ).toBe(false);
+
+    for (const external of [
+      'https://about.meta.com/',
+      'https://store.meta.com/',
+      'https://evil.example.com/phish',
+      'https://sandbox.s.metaaiusercontent.com/preview'
+    ]) {
+      expect(routeNavigation(external, muse, { isNewWindow: true })).toBe('openExternalBrowser');
+      expect(routeInPopup(external, muse, true)).toBe('openExternalBrowser');
+      expect(isTrustedChannelOrigin(external, muse)).toBe(false);
+    }
+  });
 });

@@ -5,7 +5,7 @@ Clean-room native macOS (15.0+) multi-account chat & sales channel wrapper built
 ## Features
 
 - **Built-in messaging, work, social & seller presets (with bundled official brand logos):**
-  - **Messaging & Work (default 5 seeded on first launch + addable presets):** Zalo, Zalo OA, Messenger, Lark, Pancake, Telegram, WhatsApp, Discord, Slack, Microsoft Teams, Gmail
+  - **Messaging & Work (default 5 seeded on first launch + addable presets):** Zalo, Zalo OA, Messenger, Lark, Pancake, Telegram, WhatsApp, Discord, Slack, Microsoft Teams, Gmail, Muse
   - **Popular Socials & Seller Hubs:** Facebook, Instagram, TikTok, TikTok Shop, Threads, X, YouTube, Meta Business, Shopee Seller, Lazada Seller
   - **Custom Website:** any `http://` or `https://` URL (automatically fetches site favicon with colored monogram fallback)
 - **Multi-account session isolation:** Add multiple accounts for the same service (e.g., 2 Zalo accounts, 2 Messenger accounts). Each account uses an isolated persistent `WKWebsiteDataStore(forIdentifier: account.id)` so cookies and logins never collide.

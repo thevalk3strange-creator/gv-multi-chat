@@ -12,6 +12,7 @@ export type ChannelTemplateId =
   | 'slack'
   | 'teams'
   | 'gmail'
+  | 'muse'
   | 'facebook'
   | 'instagram'
   | 'tiktok'

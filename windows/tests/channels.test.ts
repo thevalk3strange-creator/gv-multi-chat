@@ -14,10 +14,10 @@ import {
 } from '../src/shared/channels';
 
 describe('Channel catalog parity & URL validation', () => {
-  it('includes exactly 23 non-AI built-in channels plus custom', () => {
+  it('includes exactly 24 built-in channels plus custom', () => {
     const nonCustom = CHANNEL_TEMPLATES.filter((t) => t.id !== 'custom');
-    expect(nonCustom).toHaveLength(23);
-    expect(CHANNEL_TEMPLATES).toHaveLength(24);
+    expect(nonCustom).toHaveLength(24);
+    expect(CHANNEL_TEMPLATES).toHaveLength(25);
 
     const ids = new Set(CHANNEL_TEMPLATES.map((t) => t.id));
     expect(ids.has('chatgpt' as never)).toBe(false);
@@ -31,18 +31,18 @@ describe('Channel catalog parity & URL validation', () => {
     expect(lark.defaultUrl).toBe('https://www.larksuite.com/messenger');
   });
 
-  it('groups channels into Messaging & Work (11), Popular Socials & Seller Hubs (12), and Custom (1)', () => {
+  it('groups channels into Messaging & Work (12), Popular Socials & Seller Hubs (12), and Custom (1)', () => {
     expect(CHANNEL_CATEGORIES.map((c) => c.id)).toEqual([
       'messagingAndWork',
       'socialAndSeller',
       'custom'
     ]);
-    expect(templatesInCategory('messagingAndWork')).toHaveLength(11);
+    expect(templatesInCategory('messagingAndWork')).toHaveLength(12);
     expect(templatesInCategory('socialAndSeller')).toHaveLength(12);
     expect(templatesInCategory('custom')).toHaveLength(1);
   });
 
-  it('bundles all 23 real PNG brand logos in windows/assets/icons', () => {
+  it('bundles all 24 real PNG brand logos in windows/assets/icons', () => {
     const iconsDir = path.resolve(__dirname, '..', 'assets', 'icons');
     for (const template of CHANNEL_TEMPLATES) {
       if (template.id === 'custom') {
@@ -62,6 +62,7 @@ describe('Channel catalog parity & URL validation', () => {
     expect(filterChannelTemplates('larksuite.com').map((t) => t.id)).toEqual(['lark']);
     expect(filterChannelTemplates('sound').map((t) => t.id)).toEqual(['soundcloud']);
     expect(filterChannelTemplates('youtube music').map((t) => t.id)).toEqual(['youtubeMusic']);
+    expect(filterChannelTemplates('muse').map((t) => t.id)).toEqual(['muse']);
   });
 
   it('includes SoundCloud, YouTube, and YouTube Music media metadata and defaults', () => {
@@ -113,7 +114,7 @@ describe('Channel catalog parity & URL validation', () => {
   });
 
   it('includes Meta SSO and sandboxed auth host suffixes across Meta channel families', () => {
-    for (const id of ['instagram', 'facebook', 'messenger', 'metaBusiness', 'threads'] as const) {
+    for (const id of ['instagram', 'facebook', 'messenger', 'metaBusiness', 'threads', 'muse'] as const) {
       const tpl = getChannelTemplate(id);
       expect(tpl.allowedHostSuffixes).toContain('facebook.com');
       expect(tpl.allowedHostSuffixes).toContain('fb.com');
@@ -121,6 +122,15 @@ describe('Channel catalog parity & URL validation', () => {
       expect(tpl.allowedHostSuffixes).toContain('facebook.net');
       expect(tpl.allowedHostSuffixes).toContain('meta.com');
     }
+    const muse = getChannelTemplate('muse');
+    expect(muse.displayName).toBe('Muse');
+    expect(muse.defaultUrl).toBe('https://muse.ai');
+    expect(muse.shortBadgeText).toBe('MU');
+    expect(muse.iconResourceName).toBe('muse');
+    expect(muse.allowedHostSuffixes).toContain('muse.ai');
+    expect(muse.allowedHostSuffixes).toContain('meta.ai');
+    expect(muse.allowedHostSuffixes).toContain('instagram.com');
+    expect(muse.allowedHostSuffixes).not.toContain('metaaiusercontent.com');
     expect(getChannelTemplate('tiktokShop').allowedHostSuffixes).toContain('tiktokv.com');
   });
 });

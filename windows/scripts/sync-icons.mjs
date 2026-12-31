@@ -18,6 +18,7 @@ const EXPECTED_ICONS = [
   'lazadaSeller.png',
   'messenger.png',
   'metaBusiness.png',
+  'muse.png',
   'pancake.png',
   'shopeeSeller.png',
   'slack.png',

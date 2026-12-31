@@ -17,7 +17,7 @@ public enum ChannelCategory: String, CaseIterable, Sendable, Identifiable {
     }
 }
 
-/// Built-in chat, social, and seller channel presets for GV MultiChat (strictly non-AI channels).
+/// Built-in chat, work, social, media, and seller channel presets for GV MultiChat.
 public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiable {
     // Messaging & Work
     case zalo
@@ -31,6 +31,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
     case slack
     case teams
     case gmail
+    case muse
 
     // Popular Socials & Seller Hubs
     case facebook
@@ -67,7 +68,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
     public var category: ChannelCategory {
         switch self {
         case .zalo, .zaloOA, .messenger, .lark, .pancake,
-             .telegram, .whatsapp, .discord, .slack, .teams, .gmail:
+             .telegram, .whatsapp, .discord, .slack, .teams, .gmail, .muse:
             return .messagingAndWork
         case .facebook, .instagram, .tiktok, .tiktokShop, .threads,
              .x, .youtube, .youtubeMusic, .soundcloud, .metaBusiness, .shopeeSeller, .lazadaSeller:
@@ -90,6 +91,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .slack: return "Slack"
         case .teams: return "Microsoft Teams"
         case .gmail: return "Gmail"
+        case .muse: return "Muse"
         case .facebook: return "Facebook"
         case .instagram: return "Instagram"
         case .tiktok: return "TikTok"
@@ -119,6 +121,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .slack: return URL(string: "https://app.slack.com")!
         case .teams: return URL(string: "https://teams.microsoft.com")!
         case .gmail: return URL(string: "https://mail.google.com")!
+        case .muse: return URL(string: "https://muse.ai")!
         case .facebook: return URL(string: "https://www.facebook.com")!
         case .instagram: return URL(string: "https://www.instagram.com")!
         case .tiktok: return URL(string: "https://www.tiktok.com")!
@@ -148,6 +151,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .slack: return "#4A154B"
         case .teams: return "#6264A7"
         case .gmail: return "#EA4335"
+        case .muse: return "#0081FB"
         case .facebook: return "#1877F2"
         case .instagram: return "#E4405F"
         case .tiktok: return "#0F0F0F"
@@ -177,6 +181,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .slack: return "SL"
         case .teams: return "TM"
         case .gmail: return "GM"
+        case .muse: return "MU"
         case .facebook: return "FB"
         case .instagram: return "IG"
         case .tiktok: return "TT"
@@ -200,6 +205,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
         case .lark, .slack, .teams: return "paperplane.fill"
         case .pancake, .tiktokShop, .shopeeSeller, .lazadaSeller: return "bag.fill"
         case .gmail: return "envelope.fill"
+        case .muse: return "sparkles"
         case .facebook, .instagram, .threads, .x: return "at"
         case .tiktok, .youtube: return "play.rectangle.fill"
         case .youtubeMusic: return "music.note"
@@ -239,7 +245,7 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
              .telegram, .whatsapp, .discord, .slack, .teams,
              .tiktokShop, .metaBusiness, .shopeeSeller, .lazadaSeller:
             return true
-        case .gmail, .facebook, .instagram, .tiktok, .threads,
+        case .gmail, .muse, .facebook, .instagram, .tiktok, .threads,
              .x, .youtube, .youtubeMusic, .soundcloud, .custom:
             return false
         }
@@ -282,6 +288,8 @@ public enum ChannelTemplate: String, Codable, CaseIterable, Sendable, Identifiab
             return ["teams.microsoft.com", "teams.live.com", "cloud.microsoft", "microsoft.com", "live.com", "office.com", "microsoftonline.com"]
         case .gmail:
             return ["mail.google.com", "accounts.google.com"]
+        case .muse:
+            return ["muse.ai", "meta.ai", "meta.com", "facebook.com", "fb.com", "fbsbx.com", "facebook.net", "instagram.com"]
         case .facebook:
             return ["facebook.com", "fb.com", "messenger.com", "fbsbx.com", "facebook.net", "meta.com"]
         case .instagram:

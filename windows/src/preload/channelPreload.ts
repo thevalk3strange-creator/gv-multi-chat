@@ -490,7 +490,8 @@ function isNonChatHeavyHost(): boolean {
       'threads.com',
       'x.com',
       'twitter.com',
-      'mail.google.com'
+      'mail.google.com',
+      'muse.ai'
     ];
     for (const suffix of heavySuffixes) {
       if (host === suffix || host.endsWith(`.${suffix}`)) {
@@ -616,6 +617,7 @@ const AUTH_EXACT_HOSTS = new Set([
   'accounts.meta.com',
   'login.meta.com',
   'accountscenter.meta.com',
+  'auth.muse.ai',
   'accountscenter.facebook.com',
   'accountscenter.instagram.com',
   'accounts.instagram.com',
@@ -683,7 +685,7 @@ function isAuthOrLoginContext(): boolean {
     }
     if (host === 'facebook.com' || host.endsWith('.facebook.com')) {
       if (
-        /^\/(login(\.php)?|oidc|oauth|checkpoint|two_step_verification|two_factor|auth_platform|privacy\/consent|fxcal|confirmemail\.php|recover)(\/|$)/.test(
+        /^\/(login(\.php)?|aymh|oidc|oauth|checkpoint|two_step_verification|two_factor|auth_platform|privacy\/consent|fxcal|confirmemail\.php|recover)(\/|$)/.test(
           path
         ) ||
         path.includes('/dialog/oauth')
@@ -696,7 +698,7 @@ function isAuthOrLoginContext(): boolean {
     }
     if (host === 'instagram.com' || host.endsWith('.instagram.com')) {
       if (
-        /^\/(accounts\/(login|signupviafb|fbsignup|emailsignup|onetap|password|profile_selection|confirm_phone|confirm_email|send_two_factor_login_sms|suspended|access_tool|disambiguation)|auth_platform|oidc|oauth|fxcal|challenge|checkpoint|consent|verify|security_code|two_factor|two_step_verification)(\/|$)/.test(
+        /^\/(aymh|accounts\/(login|signupviafb|fbsignup|emailsignup|onetap|password|profile_selection|confirm_phone|confirm_email|send_two_factor_login_sms|suspended|access_tool|disambiguation)|auth_platform|oidc|oauth|fxcal|challenge|checkpoint|consent|verify|security_code|two_factor|two_step_verification)(\/|$)/.test(
           path
         )
       ) {
@@ -710,7 +712,15 @@ function isAuthOrLoginContext(): boolean {
       (host === 'meta.com' || host.endsWith('.meta.com')) &&
       host !== 'about.meta.com' &&
       host !== 'store.meta.com' &&
-      /^\/(auth|login|accounts|oidc|oauth|two_factor|two_step_verification|checkpoint|challenge|consent|verify)(\/|$)/.test(
+      /^\/(auth|aymh|login|accounts|oidc|oauth|two_factor|two_step_verification|checkpoint|challenge|consent|verify)(\/|$)/.test(
+        path
+      )
+    ) {
+      return true;
+    }
+    if (
+      (host === 'muse.ai' || host.endsWith('.muse.ai')) &&
+      /^\/(aymh|login|auth|oauth|oidc|two_factor|two_step_verification|checkpoint|challenge|verify|consent)(\/|$)/.test(
         path
       )
     ) {

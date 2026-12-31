@@ -45,6 +45,7 @@ public enum NavigationPolicyRouter {
         "accounts.meta.com",
         "login.meta.com",
         "accountscenter.meta.com",
+        "auth.muse.ai",
         "www.fbsbx.com",
         "fbsbx.com",
         "connect.facebook.net",
@@ -196,6 +197,7 @@ public enum NavigationPolicyRouter {
                 || hostMatches(parentHost, suffix: "facebook.com")
                 || hostMatches(parentHost, suffix: "threads.net")
                 || hostMatches(parentHost, suffix: "threads.com")
+                || hostMatches(parentHost, suffix: "muse.ai")
                 || hostMatches(parentHost, suffix: "tiktok.com")
         )
         guard isMetaOrSocialRootEntry else { return false }
@@ -236,6 +238,7 @@ public enum NavigationPolicyRouter {
         if host == "www.facebook.com" || host == "facebook.com" || host == "l.facebook.com" {
             if pathHasSegmentPrefix(path, "/login")
                 || path == "/login.php"
+                || pathHasSegmentPrefix(path, "/aymh")
                 || pathHasSegmentPrefix(path, "/oidc")
                 || pathHasSegmentPrefix(path, "/oauth")
                 || pathHasSegmentPrefix(path, "/checkpoint")
@@ -253,6 +256,7 @@ public enum NavigationPolicyRouter {
         // Instagram login, Facebook OIDC callback (signupviafb), FXCAL, challenge, checkpoint, and 2FA/SMS paths.
         if hostMatches(host, suffix: "instagram.com") {
             if pathHasSegmentPrefix(path, "/accounts/login")
+                || pathHasSegmentPrefix(path, "/aymh")
                 || pathHasSegmentPrefix(path, "/accounts/signupviafb")
                 || pathHasSegmentPrefix(path, "/accounts/fbsignup")
                 || pathHasSegmentPrefix(path, "/accounts/emailsignup")
@@ -282,10 +286,27 @@ public enum NavigationPolicyRouter {
         // Meta auth / SSO / 2FA / checkpoint paths on meta.com subdomains (excluding marketing hosts).
         if hostMatches(host, suffix: "meta.com"), !nonAppMarketingHosts.contains(host) {
             if pathHasSegmentPrefix(path, "/auth")
+                || pathHasSegmentPrefix(path, "/aymh")
                 || pathHasSegmentPrefix(path, "/login")
                 || pathHasSegmentPrefix(path, "/accounts")
                 || pathHasSegmentPrefix(path, "/oidc")
                 || pathHasSegmentPrefix(path, "/oauth")
+                || pathHasSegmentPrefix(path, "/two_factor")
+                || pathHasSegmentPrefix(path, "/two_step_verification")
+                || pathHasSegmentPrefix(path, "/checkpoint")
+                || pathHasSegmentPrefix(path, "/challenge")
+                || pathHasSegmentPrefix(path, "/consent")
+                || pathHasSegmentPrefix(path, "/verify") {
+                return true
+            }
+        }
+        // Muse (Meta Personal AI Agent) auth, AYMH redirect cycle, OAuth/OIDC, 2FA, and checkpoint paths.
+        if hostMatches(host, suffix: "muse.ai") {
+            if pathHasSegmentPrefix(path, "/aymh")
+                || pathHasSegmentPrefix(path, "/login")
+                || pathHasSegmentPrefix(path, "/auth")
+                || pathHasSegmentPrefix(path, "/oauth")
+                || pathHasSegmentPrefix(path, "/oidc")
                 || pathHasSegmentPrefix(path, "/two_factor")
                 || pathHasSegmentPrefix(path, "/two_step_verification")
                 || pathHasSegmentPrefix(path, "/checkpoint")

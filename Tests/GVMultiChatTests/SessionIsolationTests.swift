@@ -28,5 +28,15 @@ struct SessionIsolationTests {
         #expect(storeA.identifier == accountA.id)
         #expect(storeB.identifier == accountB.id)
         #expect(storeA.identifier != storeB.identifier)
+
+        let museA = ChatAccount(name: "Muse Personal", template: .muse)
+        let museB = ChatAccount(name: "Muse Work", template: .muse)
+        let museStoreA = SessionIdentity.websiteDataStore(for: museA)
+        let museStoreB = SessionIdentity.websiteDataStore(for: museB)
+        #expect(museStoreA.isPersistent)
+        #expect(museStoreB.isPersistent)
+        #expect(museStoreA.identifier == museA.id)
+        #expect(museStoreB.identifier == museB.id)
+        #expect(museStoreA.identifier != museStoreB.identifier)
     }
 }

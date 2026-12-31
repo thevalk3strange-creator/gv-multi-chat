@@ -51,6 +51,7 @@ const GENERAL_AUTH_HOSTS = new Set([
   'accounts.meta.com',
   'login.meta.com',
   'accountscenter.meta.com',
+  'auth.muse.ai',
   'www.fbsbx.com',
   'fbsbx.com',
   'connect.facebook.net',
@@ -104,6 +105,7 @@ export function isAuthEndpoint(url: URL): boolean {
     if (
       pathHasSegmentPrefix(path, '/login') ||
       path === '/login.php' ||
+      pathHasSegmentPrefix(path, '/aymh') ||
       pathHasSegmentPrefix(path, '/oidc') ||
       pathHasSegmentPrefix(path, '/oauth') ||
       pathHasSegmentPrefix(path, '/checkpoint') ||
@@ -124,6 +126,7 @@ export function isAuthEndpoint(url: URL): boolean {
   if (hostMatches(host, 'instagram.com')) {
     if (
       pathHasSegmentPrefix(path, '/accounts/login') ||
+      pathHasSegmentPrefix(path, '/aymh') ||
       pathHasSegmentPrefix(path, '/accounts/signupviafb') ||
       pathHasSegmentPrefix(path, '/accounts/fbsignup') ||
       pathHasSegmentPrefix(path, '/accounts/emailsignup') ||
@@ -156,10 +159,30 @@ export function isAuthEndpoint(url: URL): boolean {
   if (hostMatches(host, 'meta.com') && !NON_APP_MARKETING_HOSTS.has(host)) {
     if (
       pathHasSegmentPrefix(path, '/auth') ||
+      pathHasSegmentPrefix(path, '/aymh') ||
       pathHasSegmentPrefix(path, '/login') ||
       pathHasSegmentPrefix(path, '/accounts') ||
       pathHasSegmentPrefix(path, '/oidc') ||
       pathHasSegmentPrefix(path, '/oauth') ||
+      pathHasSegmentPrefix(path, '/two_factor') ||
+      pathHasSegmentPrefix(path, '/two_step_verification') ||
+      pathHasSegmentPrefix(path, '/checkpoint') ||
+      pathHasSegmentPrefix(path, '/challenge') ||
+      pathHasSegmentPrefix(path, '/consent') ||
+      pathHasSegmentPrefix(path, '/verify')
+    ) {
+      return true;
+    }
+  }
+
+  // Muse (Meta Personal AI Agent) auth, AYMH redirect cycle, OAuth/OIDC, 2FA, and checkpoint paths
+  if (hostMatches(host, 'muse.ai')) {
+    if (
+      pathHasSegmentPrefix(path, '/aymh') ||
+      pathHasSegmentPrefix(path, '/login') ||
+      pathHasSegmentPrefix(path, '/auth') ||
+      pathHasSegmentPrefix(path, '/oauth') ||
+      pathHasSegmentPrefix(path, '/oidc') ||
       pathHasSegmentPrefix(path, '/two_factor') ||
       pathHasSegmentPrefix(path, '/two_step_verification') ||
       pathHasSegmentPrefix(path, '/checkpoint') ||
@@ -317,6 +340,7 @@ export function shouldReloadParentAfterPopupDismiss(options: {
       hostMatches(parentHost, 'facebook.com') ||
       hostMatches(parentHost, 'threads.net') ||
       hostMatches(parentHost, 'threads.com') ||
+      hostMatches(parentHost, 'muse.ai') ||
       hostMatches(parentHost, 'tiktok.com'));
 
   if (!isMetaOrSocialRootEntry || !popupLastUrl) {
