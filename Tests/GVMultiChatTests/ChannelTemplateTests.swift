@@ -26,12 +26,12 @@ struct ChannelTemplateTests {
         }
     }
 
-    @Test("All 23 built-in channels bundle valid PNG brand logos and categories cover all cases")
+    @Test("All 24 built-in channels bundle valid PNG brand logos and categories cover all cases")
     func bundledChannelIconsAndCategories() throws {
         let categorized = ChannelCategory.allCases.flatMap { ChannelTemplate.templates(in: $0) }
         #expect(categorized.count == ChannelTemplate.allCases.count)
         #expect(Set(categorized) == Set(ChannelTemplate.allCases))
-        #expect(ChannelTemplate.allCases.count == 24)
+        #expect(ChannelTemplate.allCases.count == 25)
 
         let pngSignature = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
         for template in ChannelTemplate.allCases {
@@ -114,7 +114,7 @@ struct ChannelTemplateTests {
 
     @Test("Meta channel templates include Facebook/Instagram/fbsbx/facebook.net/meta.com SSO family")
     func metaChannelHostFamilies() {
-        for template in [ChannelTemplate.instagram, .facebook, .messenger, .metaBusiness, .threads] {
+        for template in [ChannelTemplate.instagram, .facebook, .messenger, .metaBusiness, .threads, .muse] {
             #expect(template.allowedHostSuffixes.contains("facebook.com"))
             #expect(template.allowedHostSuffixes.contains("fb.com"))
             #expect(template.allowedHostSuffixes.contains("fbsbx.com"))
@@ -123,5 +123,26 @@ struct ChannelTemplateTests {
         }
         #expect(ChannelTemplate.instagram.allowedHostSuffixes.contains("instagram.com"))
         #expect(ChannelTemplate.threads.allowedHostSuffixes.contains("instagram.com"))
+        #expect(ChannelTemplate.muse.allowedHostSuffixes.contains("instagram.com"))
+        #expect(ChannelTemplate.muse.allowedHostSuffixes.contains("muse.ai"))
+        #expect(ChannelTemplate.muse.allowedHostSuffixes.contains("meta.ai"))
+    }
+
+    @Test("Muse template exposes official web URL, clean-room icon, and lightweight notification defaults")
+    func museTemplateMetadataAndDefaults() {
+        #expect(ChannelTemplate.muse.displayName == "Muse")
+        #expect(ChannelTemplate.muse.defaultURL.absoluteString == "https://muse.ai")
+        #expect(ChannelTemplate.muse.category == .messagingAndWork)
+        #expect(ChannelTemplate.muse.defaultColorHex == "#0081FB")
+        #expect(ChannelTemplate.muse.shortBadgeText == "MU")
+        #expect(ChannelTemplate.muse.symbolName == "sparkles")
+        #expect(ChannelTemplate.muse.iconResourceName == "muse")
+        #expect(ChannelTemplate.muse.defaultKeepAliveInBackground == true)
+        #expect(ChannelTemplate.muse.needsDomUnreadObserver == false)
+        #expect(!ChannelTemplate.muse.isMediaChannel)
+        #expect(!ChannelTemplate.muse.defaultAllowBackgroundAudio)
+        #expect(!ChannelTemplate.muse.supportsYouTubeAdBlock)
+        #expect(!ChannelTemplate.muse.allowedHostSuffixes.contains("metaaiusercontent.com"))
+        #expect(!ChannelTemplate.muse.allowedHostSuffixes.contains("ecto1usercontent.com"))
     }
 }

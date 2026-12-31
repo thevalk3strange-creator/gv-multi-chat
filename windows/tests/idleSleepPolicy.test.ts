@@ -45,7 +45,8 @@ describe('IdleSleepPolicy & Smart Preload (Windows parity)', () => {
       'discord',
       'slack',
       'teams',
-      'gmail'
+      'gmail',
+      'muse'
     ];
     for (const id of keepAliveTemplates) {
       expect(defaultKeepAliveForTemplate(id)).toBe(true);
@@ -227,11 +228,13 @@ describe('IdleSleepPolicy & Smart Preload (Windows parity)', () => {
     expect(needsDomUnreadObserverForTemplate('instagram')).toBe(false);
     expect(needsDomUnreadObserverForTemplate('threads')).toBe(false);
     expect(needsDomUnreadObserverForTemplate('x')).toBe(false);
+    expect(needsDomUnreadObserverForTemplate('muse')).toBe(false);
 
     expect(shouldRunDomUnreadObserver({ template: 'zalo', isMuted: false })).toBe(true);
     expect(shouldRunDomUnreadObserver({ template: 'zalo', isMuted: true })).toBe(false);
     expect(shouldRunDomUnreadObserver({ template: 'youtube', isMuted: false })).toBe(false);
     expect(shouldRunDomUnreadObserver({ template: 'youtubeMusic', isMuted: false })).toBe(false);
+    expect(shouldRunDomUnreadObserver({ template: 'muse', isMuted: false })).toBe(false);
   });
 
   it('validates restore URLs and detects playing HTML5/ShadowDOM media in VM', () => {

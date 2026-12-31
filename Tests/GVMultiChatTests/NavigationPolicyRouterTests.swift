@@ -317,4 +317,67 @@ struct NavigationPolicyRouterTests {
             )
         )
     }
+
+    @Test("Muse routes Meta/Muse AYMH and OAuth flows in-app while isolating untrusted and marketing links")
+    func museAuthAYMHAndIsolationRouting() {
+        let muse = ChatAccount(name: "Muse", template: .muse)
+        let inFamilyAndAuthURLs = [
+            URL(string: "https://muse.ai/")!,
+            URL(string: "https://muse.ai/chat")!,
+            URL(string: "https://agent.meta.ai/")!,
+            URL(string: "https://auth.muse.ai/aymh/?origin=https%3A%2F%2Fmuse.ai")!,
+            URL(string: "https://www.facebook.com/aymh/redirect-cycle/?t=6")!,
+            URL(string: "https://www.instagram.com/aymh/redirect-cycle/?t=6")!,
+            URL(string: "https://auth.meta.com/aymh/redirect-cycle/?t=6")!,
+            URL(string: "https://accountscenter.meta.com/profiles/")!,
+            URL(string: "https://www.facebook.com/login.php")!,
+            URL(string: "https://muse.ai/login")!,
+            URL(string: "https://muse.ai/two_factor")!
+        ]
+
+        for url in inFamilyAndAuthURLs {
+            #expect(NavigationPolicyRouter.route(url: url, for: muse, isNewWindow: false) == .allowInApp)
+            #expect(NavigationPolicyRouter.route(url: url, for: muse, isNewWindow: true) == .openPopup)
+            #expect(NavigationPolicyRouter.routeInPopup(url: url, for: muse, isMainFrame: true) == .allowInApp)
+        }
+
+        // Auth URL detection protects login/AYMH cycles from main-world JS injection and idle sleep
+        #expect(NavigationPolicyRouter.isAuthURL(URL(string: "https://auth.muse.ai/aymh/?origin=https%3A%2F%2Fmuse.ai")!))
+        #expect(NavigationPolicyRouter.isAuthURL(URL(string: "https://www.facebook.com/aymh/redirect-cycle/?t=6")!))
+        #expect(NavigationPolicyRouter.isAuthURL(URL(string: "https://www.instagram.com/aymh/redirect-cycle/?t=6")!))
+        #expect(NavigationPolicyRouter.isAuthURL(URL(string: "https://auth.meta.com/aymh/redirect-cycle/?t=6")!))
+        #expect(NavigationPolicyRouter.isAuthURL(URL(string: "https://muse.ai/login")!))
+        #expect(!NavigationPolicyRouter.isAuthURL(URL(string: "https://muse.ai/chat")!))
+
+        // Popup dismiss refreshes root Muse landing page after OAuth without disturbing /chat
+        #expect(
+            NavigationPolicyRouter.shouldReloadParentAfterPopupDismiss(
+                parentURL: URL(string: "https://muse.ai/")!,
+                popupVisitedAuthFlow: true,
+                popupLastURL: URL(string: "https://muse.ai/chat")!,
+                for: muse
+            )
+        )
+        #expect(
+            !NavigationPolicyRouter.shouldReloadParentAfterPopupDismiss(
+                parentURL: URL(string: "https://muse.ai/chat")!,
+                popupVisitedAuthFlow: true,
+                popupLastURL: URL(string: "https://muse.ai/chat")!,
+                for: muse
+            )
+        )
+
+        // External, marketing, and untrusted user-content preview origins must escape to external browser
+        let externalURLs = [
+            URL(string: "https://about.meta.com/")!,
+            URL(string: "https://store.meta.com/")!,
+            URL(string: "https://evil.example.com/phish")!,
+            URL(string: "https://sandbox.s.metaaiusercontent.com/preview")!
+        ]
+        for url in externalURLs {
+            #expect(NavigationPolicyRouter.route(url: url, for: muse, isNewWindow: true) == .openExternalBrowser)
+            #expect(NavigationPolicyRouter.routeInPopup(url: url, for: muse, isMainFrame: true) == .openExternalBrowser)
+            #expect(!NavigationPolicyRouter.isTrustedChannelOrigin(host: url.host, for: muse))
+        }
+    }
 }

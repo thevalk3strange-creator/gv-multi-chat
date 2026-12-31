@@ -38,7 +38,7 @@ struct IdleSleepPolicyTests {
     func smartPreloadPolicyMatrix() {
         let messagingTemplates: [ChannelTemplate] = [
             .zalo, .zaloOA, .messenger, .lark, .pancake,
-            .telegram, .whatsapp, .discord, .slack, .teams, .gmail
+            .telegram, .whatsapp, .discord, .slack, .teams, .gmail, .muse
         ]
         for template in messagingTemplates {
             let account = ChatAccount(name: template.displayName, template: template)
@@ -218,6 +218,7 @@ struct IdleSleepPolicyTests {
         let facebook = ChatAccount(name: "Facebook", template: .facebook)
         let tiktok = ChatAccount(name: "TikTok", template: .tiktok)
         let soundcloud = ChatAccount(name: "SoundCloud", template: .soundcloud)
+        let muse = ChatAccount(name: "Muse", template: .muse)
 
         #expect(IdleSleepPolicy.shouldRunDomUnreadObserver(for: zalo) == true)
         #expect(IdleSleepPolicy.shouldRunDomUnreadObserver(for: mutedZalo) == false)
@@ -226,6 +227,7 @@ struct IdleSleepPolicyTests {
         #expect(IdleSleepPolicy.shouldRunDomUnreadObserver(for: facebook) == false)
         #expect(IdleSleepPolicy.shouldRunDomUnreadObserver(for: tiktok) == false)
         #expect(IdleSleepPolicy.shouldRunDomUnreadObserver(for: soundcloud) == false)
+        #expect(IdleSleepPolicy.shouldRunDomUnreadObserver(for: muse) == false)
 
         // Verify in JSContext that Facebook & muted Zalo do NOT attach body MutationObserver or polling interval
         func runBridgeObserverCheck(for account: ChatAccount) throws -> (bodyObserved: Bool, intervalCount: Int32, ctx: JSContext) {

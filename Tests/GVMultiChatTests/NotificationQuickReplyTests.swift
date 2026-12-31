@@ -628,4 +628,84 @@ struct NotificationQuickReplyTests {
         )
         #expect(uncertainResult == .uncertain(reason: .missingConversationHeader))
     }
+
+    @Test("Muse notifications enforce mute silence, exactly-once deduplication, and skip main-world injection on AYMH/auth pages")
+    @MainActor
+    func museNotificationMuteDedupAndAuthIsolation() async throws {
+        let muse = ChatAccount(name: "Muse", template: .muse)
+        let mutedMuse = ChatAccount(name: "Muse Muted", template: .muse, isMuted: true)
+
+        // 1. Muted Muse NEVER delivers notifications (background or foreground)
+        #expect(!NotificationDeliveryPolicy.shouldDeliver(
+            isAccountMuted: mutedMuse.isMuted,
+            isAppActive: false,
+            isSelectedAccount: false,
+            hasSpecificSender: true
+        ))
+        #expect(!NotificationDeliveryPolicy.shouldDeliver(
+            isAccountMuted: mutedMuse.isMuted,
+            isAppActive: true,
+            isSelectedAccount: false,
+            hasSpecificSender: true
+        ))
+
+        // 2. Unmuted background Muse delivers a new message exactly ONCE (duplicate suppressed)
+        #expect(NotificationDeliveryPolicy.shouldDeliver(
+            isAccountMuted: muse.isMuted,
+            isAppActive: true,
+            isSelectedAccount: false,
+            hasSpecificSender: true
+        ))
+        var gate = UnreadNotificationGate()
+        let first = gate.shouldDeliverWebNotification(
+            accountID: muse.id,
+            title: "Muse",
+            body: "Your travel itinerary is ready.",
+            conversationKey: "muse-task-1"
+        )
+        let duplicate = gate.shouldDeliverWebNotification(
+            accountID: muse.id,
+            title: "Muse",
+            body: "Your travel itinerary is ready.",
+            conversationKey: "muse-task-1"
+        )
+        #expect(first == true)
+        #expect(duplicate == false)
+
+        // 3. Real WKWebView verifies AYMH/auth pages never receive __gv* page shim while /chat does
+        let authConfig = WKWebViewConfiguration()
+        authConfig.websiteDataStore = .nonPersistent()
+        let authController = WKUserContentController()
+        authController.addUserScript(WKUserScript(
+            source: WebViewScripts.pageNotificationShimScript(for: .muse),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false,
+            in: .page
+        ))
+        authConfig.userContentController = authController
+        let authWebView = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300), configuration: authConfig)
+        authWebView.loadHTMLString(
+            "<!doctype html><html><head><title>Auth</title></head><body>Auth</body></html>",
+            baseURL: URL(string: "https://auth.muse.ai/aymh/?origin=https%3A%2F%2Fmuse.ai")!
+        )
+        try await Task.sleep(for: .milliseconds(350))
+        let hasShimOnAuth = (try? await authWebView.evaluateJavaScript(
+            "Boolean(window.__gvMultiChatPageShimInstalled)",
+            in: nil,
+            contentWorld: .page
+        ) as? Bool) ?? true
+        #expect(hasShimOnAuth == false)
+
+        authWebView.loadHTMLString(
+            "<!doctype html><html><head><title>Muse Chat</title></head><body>Chat</body></html>",
+            baseURL: URL(string: "https://muse.ai/chat")!
+        )
+        try await Task.sleep(for: .milliseconds(350))
+        let hasShimOnChat = (try? await authWebView.evaluateJavaScript(
+            "Boolean(window.__gvMultiChatPageShimInstalled)",
+            in: nil,
+            contentWorld: .page
+        ) as? Bool) ?? false
+        #expect(hasShimOnChat == true)
+    }
 }

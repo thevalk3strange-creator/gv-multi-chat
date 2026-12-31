@@ -13,11 +13,11 @@ export const CHANNEL_CATEGORIES: ChannelCategoryInfo[] = [
 ];
 
 /**
- * Built-in 23 non-AI messaging, work, social, media, and seller channels + custom website preset.
+ * Built-in 24 messaging, work, social, media, and seller channels + custom website preset.
  * Lark intentionally uses the public `https://www.larksuite.com/messenger` entry point.
  */
 export const CHANNEL_TEMPLATES: ChannelTemplate[] = [
-  // Messaging & Work (11)
+  // Messaging & Work (12)
   {
     id: 'zalo',
     category: 'messagingAndWork',
@@ -135,6 +135,25 @@ export const CHANNEL_TEMPLATES: ChannelTemplate[] = [
     shortBadgeText: 'GM',
     iconResourceName: 'gmail',
     allowedHostSuffixes: ['mail.google.com', 'accounts.google.com']
+  },
+  {
+    id: 'muse',
+    category: 'messagingAndWork',
+    displayName: 'Muse',
+    defaultUrl: 'https://muse.ai',
+    defaultColorHex: '#0081FB',
+    shortBadgeText: 'MU',
+    iconResourceName: 'muse',
+    allowedHostSuffixes: [
+      'muse.ai',
+      'meta.ai',
+      'meta.com',
+      'facebook.com',
+      'fb.com',
+      'fbsbx.com',
+      'facebook.net',
+      'instagram.com'
+    ]
   },
 
   // Popular Socials & Seller Hubs (12)

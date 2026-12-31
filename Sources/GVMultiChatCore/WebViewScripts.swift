@@ -85,6 +85,7 @@ public enum WebViewScripts {
             'accounts.meta.com': true,
             'login.meta.com': true,
             'accountscenter.meta.com': true,
+            'auth.muse.ai': true,
             'accountscenter.facebook.com': true,
             'accountscenter.instagram.com': true,
             'accounts.instagram.com': true,
@@ -135,7 +136,7 @@ public enum WebViewScripts {
           }
 
           if (host === 'facebook.com' || host.slice(-13) === '.facebook.com') {
-            if (/^\/(login(\.php)?|oidc|oauth|checkpoint|two_step_verification|two_factor|auth_platform|privacy\/consent|fxcal|confirmemail\.php|recover)(\/|$)/.test(path) ||
+            if (/^\/(login(\.php)?|aymh|oidc|oauth|checkpoint|two_step_verification|two_factor|auth_platform|privacy\/consent|fxcal|confirmemail\.php|recover)(\/|$)/.test(path) ||
                 path.indexOf('/dialog/oauth') !== -1) {
               return true;
             }
@@ -147,7 +148,7 @@ public enum WebViewScripts {
           }
 
           if (host === 'instagram.com' || host.slice(-14) === '.instagram.com') {
-            if (/^\/(accounts\/(login|signupviafb|fbsignup|emailsignup|onetap|password|profile_selection|confirm_phone|confirm_email|send_two_factor_login_sms|suspended|access_tool|disambiguation)|auth_platform|oidc|oauth|fxcal|challenge|checkpoint|consent|verify|security_code|two_factor|two_step_verification)(\/|$)/.test(path)) {
+            if (/^\/(aymh|accounts\/(login|signupviafb|fbsignup|emailsignup|onetap|password|profile_selection|confirm_phone|confirm_email|send_two_factor_login_sms|suspended|access_tool|disambiguation)|auth_platform|oidc|oauth|fxcal|challenge|checkpoint|consent|verify|security_code|two_factor|two_step_verification)(\/|$)/.test(path)) {
               return true;
             }
             if (typeof document !== 'undefined' && typeof document.cookie === 'string' &&
@@ -159,7 +160,12 @@ public enum WebViewScripts {
 
           if ((host === 'meta.com' || host.slice(-9) === '.meta.com') &&
               host !== 'about.meta.com' && host !== 'store.meta.com' &&
-              /^\/(auth|login|accounts|oidc|oauth|two_factor|two_step_verification|checkpoint|challenge|consent|verify)(\/|$)/.test(path)) {
+              /^\/(auth|aymh|login|accounts|oidc|oauth|two_factor|two_step_verification|checkpoint|challenge|consent|verify)(\/|$)/.test(path)) {
+            return true;
+          }
+
+          if ((host === 'muse.ai' || host.slice(-8) === '.muse.ai') &&
+              /^\/(aymh|login|auth|oauth|oidc|two_factor|two_step_verification|checkpoint|challenge|verify|consent)(\/|$)/.test(path)) {
             return true;
           }
 
@@ -1991,6 +1997,7 @@ public enum WebViewScripts {
         threads: true,
         x: true,
         gmail: true,
+        muse: true,
         custom: true
       };
 
