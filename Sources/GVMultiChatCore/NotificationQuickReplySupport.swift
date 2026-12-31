@@ -1047,7 +1047,12 @@ public enum ConversationMatcher {
         "new message", "new messages", "unread message", "unread messages",
         "message", "messages", "chat", "chats", "inbox", "home", "notifications",
         "notification", "tin nhắn", "tin nhắn mới", "thông báo", "trang chủ",
-        "direct messages", "all messages", "tất cả tin nhắn"
+        "direct messages", "all messages", "tất cả tin nhắn",
+        "chat info", "conversation information", "conversation details",
+        "đoạn chat", "thông tin về đoạn chat", "thông tin đoạn chat",
+        "end-to-end encrypted", "được mã hóa đầu cuối", "mã hóa đầu cuối",
+        "message requests", "tin nhắn đang chờ", "archived chats", "đoạn chat đã lưu trữ",
+        "people", "marketplace", "requests", "archive", "active now", "đang hoạt động"
     ]
 
     private static let leadingTitlePrefixes: [String] = [
@@ -1405,11 +1410,18 @@ public enum QuickReplyScriptBuilder {
           function isVisible(el) {
             if (!el) return false;
             if (el.closest && el.closest('[aria-hidden="true"]')) return false;
-            if (el.getClientRects().length === 0) return false;
-            var rect = el.getBoundingClientRect();
-            if (rect.width < 2 || rect.height < 2) return false;
-            var style = window.getComputedStyle(el);
-            return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+            if (el.getClientRects && el.getClientRects().length === 0) return false;
+            if (typeof el.getBoundingClientRect === 'function') {
+              var rect = el.getBoundingClientRect();
+              if (rect.width < 2 || rect.height < 2) return false;
+            }
+            if (typeof window.getComputedStyle === 'function') {
+              var style = window.getComputedStyle(el);
+              if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+                return false;
+              }
+            }
+            return true;
           }
 
           function isSearchInput(el) {
@@ -1435,27 +1447,11 @@ public enum QuickReplyScriptBuilder {
             return false;
           }
 
-          var siteHeaderSelectors = {
-            zalo: ['#header .header-title', '[data-id="div_Header_Title"]', '.chat-header .title', 'header .truncate', 'header h1', 'header h2'],
-            zaloOA: ['.conv-header .name', '.chat-header .name', '.header-title', 'header h1', 'header h2'],
-            messenger: ['[role="main"] h1', '[role="main"] h2', '[role="main"] [role="heading"]', '[role="main"] header [role="heading"]', '[role="main"] header a[role="link"] span'],
-            lark: ['[class*="chat-header"] [class*="name"]', '[class*="chatWindow_header"] [class*="name"]', '[data-testid*="chat-header"] [class*="name"]', '.header-title'],
-            pancake: ['.conversation-header [class*="name"]', '[class*="customer-name"]', '[class*="chat-header"] [class*="name"]', 'header .title'],
-            telegram: ['.ChatInfo .title', '.top .peer-title', '#MiddleColumn .top .title', '.chat-info .user-title'],
-            whatsapp: ['#main header span[title]', '#main header [data-testid="conversation-info-header-chat-title"]'],
-            discord: ['main header h1', 'h1[class*="title"]', '[aria-label*="Channel header" i] h1'],
-            slack: ['[data-qa="channel_name"]', '.p-view_header__channel_title', '[data-qa="view_header"] [data-qa*="name"]'],
-            instagram: ['[role="main"] header h1', '[role="main"] header a span', 'main header a'],
-            tiktok: ['[data-e2e="chat-header"] h1', '[data-e2e="chat-header"] span', '[class*="ChatHeader"] [class*="name"]'],
-            tiktokShop: ['[class*="chat-header"] [class*="name"]', '[class*="customer-name"]', 'header h2'],
-            threads: ['main header h1', 'main header span'],
-            teams: ['[data-tid="chat-title"]', '[data-tid="channel-header"] h2', 'h2[data-tid]']
-          };
-
           var siteComposerSelectors = {
             zalo: ['#richInput', '#input_line_0', '[data-id="div_Input_Msg"] [contenteditable="true"]', 'div[contenteditable="true"]'],
             zaloOA: ['textarea', 'div[contenteditable="true"]', '[role="textbox"]'],
             messenger: ['[role="main"] div[role="textbox"][contenteditable="true"]', 'div[aria-label*="Message" i][contenteditable="true"]', 'div[aria-label*="Tin nhắn" i][contenteditable="true"]'],
+            facebook: ['[role="main"] div[role="textbox"][contenteditable="true"]', 'div[aria-label*="Message" i][contenteditable="true"]', 'div[aria-label*="Tin nhắn" i][contenteditable="true"]'],
             lark: ['.lark-editor [contenteditable="true"]', 'div[contenteditable="true"][class*="editor"]', 'div[role="textbox"][contenteditable="true"]'],
             pancake: ['textarea', 'div[contenteditable="true"]', '[role="textbox"]'],
             telegram: ['#editable-message-text', '.input-message-input[contenteditable="true"]', 'div[contenteditable="true"][data-placeholder]'],
@@ -1468,33 +1464,6 @@ public enum QuickReplyScriptBuilder {
             threads: ['div[role="textbox"][contenteditable="true"]', 'textarea'],
             teams: ['div[role="textbox"][contenteditable="true"]', 'div[data-tid="ckeditor"] [contenteditable="true"]']
           };
-
-          var genericHeaders = [
-            '[role="main"] header h1',
-            '[role="main"] header h2',
-            '[role="main"] header [role="heading"]',
-            '#main header h1',
-            '#main header h2',
-            'main header h1',
-            'main header h2',
-            'header h1',
-            'header h2'
-          ];
-
-          var headerSelectors = (siteHeaderSelectors[template] || []).concat(genericHeaders);
-          var seen = Object.create(null);
-          var headerCandidates = [];
-          for (var i = 0; i < headerSelectors.length; i++) {
-            var nodes = document.querySelectorAll(headerSelectors[i]);
-            for (var j = 0; j < nodes.length && j < 10; j++) {
-              var node = nodes[j];
-              if (!isVisible(node)) continue;
-              var text = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
-              if (!text || text.length > 140 || seen[text]) continue;
-              seen[text] = true;
-              headerCandidates.push(text);
-            }
-          }
 
           var composerSelectors = (siteComposerSelectors[template] || []).concat([
             '[role="main"] div[role="textbox"][contenteditable="true"]',
@@ -1518,6 +1487,240 @@ public enum QuickReplyScriptBuilder {
               }
             }
             if (composer) break;
+          }
+
+          var siteHeaderSelectors = {
+            zalo: ['#header .header-title', '[data-id="div_Header_Title"]', '.chat-header .title', 'header .truncate', 'header h1', 'header h2'],
+            zaloOA: ['.conv-header .name', '.chat-header .name', '.header-title', 'header h1', 'header h2'],
+            messenger: [
+              '[role="main"] header [role="heading"]',
+              '[role="main"] header h1',
+              '[role="main"] header h2',
+              '[role="main"] header a[role="link"] span',
+              '[role="main"] h1',
+              '[role="main"] h2',
+              '[role="main"] [role="heading"]'
+            ],
+            facebook: [
+              '[role="main"] header [role="heading"]',
+              '[role="main"] header h1',
+              '[role="main"] header h2',
+              '[role="main"] header a[role="link"] span',
+              '[role="main"] h1',
+              '[role="main"] h2',
+              '[role="main"] [role="heading"]'
+            ],
+            lark: ['[class*="chat-header"] [class*="name"]', '[class*="chatWindow_header"] [class*="name"]', '[data-testid*="chat-header"] [class*="name"]', '.header-title'],
+            pancake: ['.conversation-header [class*="name"]', '[class*="customer-name"]', '[class*="chat-header"] [class*="name"]', 'header .title'],
+            telegram: ['.ChatInfo .title', '.top .peer-title', '#MiddleColumn .top .title', '.chat-info .user-title'],
+            whatsapp: ['#main header span[title]', '#main header [data-testid="conversation-info-header-chat-title"]'],
+            discord: ['main header h1', 'h1[class*="title"]', '[aria-label*="Channel header" i] h1'],
+            slack: ['[data-qa="channel_name"]', '.p-view_header__channel_title', '[data-qa="view_header"] [data-qa*="name"]'],
+            instagram: ['[role="main"] header h1', '[role="main"] header a span', 'main header a'],
+            tiktok: ['[data-e2e="chat-header"] h1', '[data-e2e="chat-header"] span', '[class*="ChatHeader"] [class*="name"]'],
+            tiktokShop: ['[class*="chat-header"] [class*="name"]', '[class*="customer-name"]', 'header h2'],
+            threads: ['main header h1', 'main header span'],
+            teams: ['[data-tid="chat-title"]', '[data-tid="channel-header"] h2', 'h2[data-tid]']
+          };
+
+          var genericHeaders = [
+            '[role="main"] header h1',
+            '[role="main"] header h2',
+            '[role="main"] header [role="heading"]',
+            '#main header h1',
+            '#main header h2',
+            'main header h1',
+            'main header h2',
+            'header h1',
+            'header h2'
+          ];
+
+          var seen = Object.create(null);
+          var headerCandidates = [];
+          var statusOrActionNoiseRegex = /^(?:messenger|facebook|facebook messenger|chats?|messages?|đoạn chat|tin nhắn|active now|active\\s+\\d+\\s*[smhdw]\\s*ago|online|offline|typing\\.{0,3}|end-to-end encrypted|đang hoạt động|hoạt động\\s+\\d+\\s*(?:giây|phút|giờ|ngày)\\s*trước|được mã hóa đầu cuối|mã hóa đầu cuối|start a (?:voice|audio|video) call|voice call|video call|call|conversation information|chat info|open profile|view profile|search in conversation|bắt đầu gọi(?:\\s+(?:thoại|video))?|gọi thoại|gọi video|thông tin về đoạn chat|thông tin đoạn chat|tìm kiếm trong cuộc trò chuyện|xem trang cá nhân|close|đóng|back|quay lại|more options|tùy chọn khác)$/i;
+
+          function pushCandidate(rawText) {
+            if (!rawText) return;
+            var rawStr = String(rawText);
+            var lines = rawStr.split(/\\r?\\n/);
+            for (var li = 0; li < lines.length && li < 2; li++) {
+              var line = lines[li].replace(/\\s+/g, ' ').trim();
+              if (line && line.length <= 140 && !statusOrActionNoiseRegex.test(line) && !seen[line]) {
+                seen[line] = true;
+                headerCandidates.push(line);
+              }
+            }
+            var collapsed = rawStr.replace(/\\s+/g, ' ').trim();
+            if (collapsed && collapsed.length <= 140 && !statusOrActionNoiseRegex.test(collapsed) && !seen[collapsed]) {
+              seen[collapsed] = true;
+              headerCandidates.push(collapsed);
+            }
+          }
+
+          function isInsideMessageLog(el) {
+            if (!el || typeof el.closest !== 'function') return false;
+            return Boolean(
+              el.closest('[role="log"]') ||
+              el.closest('[role="grid"][aria-label*="Messages in conversation" i]') ||
+              el.closest('[role="grid"][aria-label*="Tin nhắn trong cuộc trò chuyện" i]') ||
+              el.closest('[aria-label*="Messages in conversation" i]') ||
+              el.closest('[aria-label*="Tin nhắn trong cuộc trò chuyện" i]') ||
+              el.closest('[data-testid*="message-container" i]')
+            );
+          }
+
+          function extractMessengerAriaTitle(label) {
+            if (!label) return '';
+            var s = String(label).replace(/\\s+/g, ' ').trim();
+            var patterns = [
+              /^(?:messages in\\s+)?conversation titled\\s+(.+)$/i,
+              /^(?:messages in\\s+)?conversation with\\s+(.+)$/i,
+              /^(?:tin nhắn trong\\s+)?cuộc trò chuyện có tiêu đề\\s+(.+)$/i,
+              /^(?:tin nhắn trong\\s+)?cuộc trò chuyện với\\s+(.+)$/i,
+              /^(?:đoạn chat với|chat with)\\s+(.+)$/i
+            ];
+            for (var p = 0; p < patterns.length; p++) {
+              var m = s.match(patterns[p]);
+              if (m && m[1]) {
+                return m[1].trim();
+              }
+            }
+            return '';
+          }
+
+          function extractMessengerThreadToken(urlOrHref) {
+            if (!urlOrHref) return '';
+            var m = String(urlOrHref).match(/\\/(?:messages\\/)?(?:e2ee\\/)?t\\/([^/?#]+)/i);
+            return (m && m[1]) ? m[1] : '';
+          }
+
+          var isMessengerLike = (template === 'messenger' || template === 'facebook');
+          var activeMain = null;
+          if (composer && typeof composer.closest === 'function') {
+            activeMain = composer.closest('[role="main"]') || composer.closest('main');
+          }
+          if (!activeMain) {
+            var mains = document.querySelectorAll('[role="main"], main');
+            for (var mi = 0; mi < mains.length; mi++) {
+              if (isVisible(mains[mi])) {
+                activeMain = mains[mi];
+                break;
+              }
+            }
+          }
+
+          if (isMessengerLike) {
+            // 1. Messenger conversation aria-label on main pane or its message grid (works for 1:1, group, & E2EE chats)
+            var ariaScope = activeMain || document;
+            if (activeMain && activeMain.getAttribute) {
+              var mainAriaTitle = extractMessengerAriaTitle(activeMain.getAttribute('aria-label'));
+              if (mainAriaTitle) pushCandidate(mainAriaTitle);
+            }
+            if (ariaScope && typeof ariaScope.querySelectorAll === 'function') {
+              var ariaNodes = ariaScope.querySelectorAll('[aria-label]');
+              for (var ai = 0; ai < ariaNodes.length && ai < 80; ai++) {
+                var aEl = ariaNodes[ai];
+                var extracted = extractMessengerAriaTitle(aEl.getAttribute('aria-label'));
+                if (extracted) {
+                  pushCandidate(extracted);
+                  break;
+                }
+              }
+            }
+
+            // 2. Top header bar of active [role="main"] (modern Messenger Comet UI renders the thread title
+            //    as <a>/<div role="button">/<span dir="auto"> inside the top ~115px strip without a <header> tag).
+            if (activeMain && typeof activeMain.getBoundingClientRect === 'function' && typeof activeMain.querySelectorAll === 'function') {
+              var mainRect = activeMain.getBoundingClientRect();
+              if (mainRect && mainRect.width >= 120 && mainRect.height >= 120) {
+                var headerMaxBottom = mainRect.top + 125;
+                var headerRightCutoff = mainRect.left + Math.max(mainRect.width * 0.78, mainRect.width - 140);
+                var topBandSelectors = [
+                  'h1, h2, h3, [role="heading"]',
+                  'a[role="link"] span[dir="auto"], a[href] span[dir="auto"], [role="button"] span[dir="auto"], a[role="link"] span, a[href] span, [role="button"] span',
+                  'a[role="link"], a[href]',
+                  'span[dir="auto"]'
+                ];
+                for (var ts = 0; ts < topBandSelectors.length; ts++) {
+                  var bandNodes = activeMain.querySelectorAll(topBandSelectors[ts]);
+                  for (var bi = 0; bi < bandNodes.length && bi < 40; bi++) {
+                    var bNode = bandNodes[bi];
+                    if (!isVisible(bNode) || isInsideMessageLog(bNode)) continue;
+                    if (composer && (bNode === composer || (typeof bNode.contains === 'function' && bNode.contains(composer)))) continue;
+                    var bRect = bNode.getBoundingClientRect();
+                    if (!bRect || bRect.top < mainRect.top - 4 || bRect.bottom > headerMaxBottom) continue;
+                    if (bRect.left > headerRightCutoff) continue;
+                    var bRole = bNode.getAttribute ? bNode.getAttribute('role') : '';
+                    var bAria = bNode.getAttribute ? (bNode.getAttribute('aria-label') || '') : '';
+                    if ((bRole === 'button' || bNode.tagName === 'BUTTON') && statusOrActionNoiseRegex.test(bAria.trim())) {
+                      continue;
+                    }
+                    var bText = (bNode.innerText || bNode.textContent || '').trim();
+                    if (bText) {
+                      pushCandidate(bText);
+                    }
+                    if (!bText && bAria && !statusOrActionNoiseRegex.test(bAria.trim())) {
+                      pushCandidate(bAria);
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          var headerSelectors = (siteHeaderSelectors[template] || []).concat(genericHeaders);
+          for (var i = 0; i < headerSelectors.length; i++) {
+            var nodes = document.querySelectorAll(headerSelectors[i]);
+            var addedForSelector = 0;
+            for (var j = 0; j < nodes.length && j < 40 && addedForSelector < 10; j++) {
+              var node = nodes[j];
+              if (!isVisible(node)) continue;
+              if (isMessengerLike && isInsideMessageLog(node)) continue;
+              var text = (node.innerText || node.textContent || '').trim();
+              if (!text || text.length > 140) continue;
+              var beforeCount = headerCandidates.length;
+              pushCandidate(text);
+              if (headerCandidates.length > beforeCount) {
+                addedForSelector += 1;
+              }
+            }
+          }
+
+          // 3. Messenger URL-token-matched sidebar fallback ONLY when a composer is open and
+          //    main-pane header extraction yielded nothing (keeps strict thread identity via URL token).
+          if (isMessengerLike && composer && headerCandidates.length === 0) {
+            var activeToken = extractMessengerThreadToken(window.location ? window.location.pathname : '');
+            if (activeToken) {
+              var navLinks = document.querySelectorAll('a[href*="/t/"], a[href*="/messages/t/"]');
+              for (var ni = 0; ni < navLinks.length && ni < 60; ni++) {
+                var link = navLinks[ni];
+                if (!isVisible(link)) continue;
+                var href = link.getAttribute ? (link.getAttribute('href') || '') : '';
+                if (extractMessengerThreadToken(href) !== activeToken) continue;
+                var linkAria = link.getAttribute ? (link.getAttribute('aria-label') || '') : '';
+                var linkSpan = link.querySelector ? link.querySelector('span[dir="auto"], span') : null;
+                var linkTitle = (linkSpan && (linkSpan.innerText || linkSpan.textContent))
+                  || (link.innerText || link.textContent || '').split(/\\r?\\n/)[0]
+                  || linkAria;
+                if (linkTitle) {
+                  pushCandidate(linkTitle);
+                  break;
+                }
+              }
+            }
+          }
+
+          // 4. Last-resort Messenger page-title fallback ONLY for explicit "<Thread> | Messenger"
+          //    format (never transient "<Name> sent a message" alerts) when composer is visible.
+          if (isMessengerLike && composer && headerCandidates.length === 0 && document.title) {
+            var rawDocTitle = String(document.title).replace(/^\\s*[\\(\\[]\\s*[0-9][0-9,]*\\+?\\s*[\\)\\]]\\s*/, '').trim();
+            if (rawDocTitle && !/(sent|messaged|replied|mentioned|new message|đã gửi|đã nhắn|đã trả lời|đã nhắc|tin nhắn mới)/i.test(rawDocTitle)) {
+              var titleMatch = rawDocTitle.match(/^(.+?)\\s*\\|\\s*(?:Facebook\\s+)?Messenger$/i)
+                || rawDocTitle.match(/^(?:Facebook\\s+)?Messenger\\s*\\|\\s*(.+?)$/i);
+              if (titleMatch && titleMatch[1]) {
+                pushCandidate(titleMatch[1]);
+              }
+            }
           }
 
           var composerKind = 'none';
@@ -1578,6 +1781,7 @@ public enum QuickReplyScriptBuilder {
       zalo: ['#richInput', '#input_line_0', '[data-id="div_Input_Msg"] [contenteditable="true"]', 'div[contenteditable="true"]'],
       zaloOA: ['textarea', 'div[contenteditable="true"]', '[role="textbox"]'],
       messenger: ['[role="main"] div[role="textbox"][contenteditable="true"]', 'div[aria-label*="Message" i][contenteditable="true"]', 'div[aria-label*="Tin nhắn" i][contenteditable="true"]'],
+      facebook: ['[role="main"] div[role="textbox"][contenteditable="true"]', 'div[aria-label*="Message" i][contenteditable="true"]', 'div[aria-label*="Tin nhắn" i][contenteditable="true"]'],
       lark: ['.lark-editor [contenteditable="true"]', 'div[contenteditable="true"][class*="editor"]', 'div[role="textbox"][contenteditable="true"]'],
       pancake: ['textarea', 'div[contenteditable="true"]', '[role="textbox"]'],
       telegram: ['#editable-message-text', '.input-message-input[contenteditable="true"]', 'div[contenteditable="true"][data-placeholder]'],
@@ -1695,7 +1899,22 @@ public enum QuickReplyScriptBuilder {
     var siteSendSelectors = {
       zalo: ['[data-id="btn_Send_Msg"]', '.send-msg-btn', 'button[title*="Gửi" i]', 'button[title*="Send" i]'],
       zaloOA: ['button[type="submit"]', 'button[aria-label*="Gửi" i]', 'button[aria-label*="Send" i]'],
-      messenger: ['[role="main"] div[aria-label*="Press enter to send" i][role="button"]', '[role="main"] div[aria-label*="Send" i][role="button"]', '[role="main"] button[aria-label*="Send" i]'],
+      messenger: [
+        '[role="main"] div[aria-label*="Press enter to send" i][role="button"]',
+        '[role="main"] div[aria-label*="Nhấn Enter để gửi" i][role="button"]',
+        '[role="main"] [role="button"][aria-label*="Press enter to send" i]',
+        '[role="main"] [role="button"][aria-label*="Nhấn Enter để gửi" i]',
+        '[role="main"] div[aria-label*="Send" i][role="button"]',
+        '[role="main"] div[aria-label*="Gửi" i][role="button"]',
+        '[role="main"] button[aria-label*="Send" i]',
+        '[role="main"] button[aria-label*="Gửi" i]'
+      ],
+      facebook: [
+        '[role="main"] div[aria-label*="Press enter to send" i][role="button"]',
+        '[role="main"] div[aria-label*="Nhấn Enter để gửi" i][role="button"]',
+        '[role="main"] div[aria-label*="Send" i][role="button"]',
+        '[role="main"] div[aria-label*="Gửi" i][role="button"]'
+      ],
       telegram: ['button.btn-send', 'button[aria-label*="Send" i]'],
       whatsapp: ['#main footer button[data-testid="compose-btn-send"]', '#main footer button[aria-label="Send"]'],
       slack: ['[data-qa="texty_send_button"]'],
@@ -1718,7 +1937,7 @@ public enum QuickReplyScriptBuilder {
         btn.getAttribute('title'),
         btn.textContent
       ].filter(Boolean).join(' ').toLowerCase();
-      if (/(like|thumb|emoji|sticker|attach|file|image|photo|voice|mic|record|cancel|close)/.test(label)) {
+      if (/(like|thumb|emoji|sticker|gif|attach|file|image|photo|voice|mic|record|cancel|close|lượt thích|thích|biểu tượng cảm xúc|nhãn dán|đính kèm|tệp|ảnh|ghi âm|thoại|hủy|đóng)/.test(label)) {
         return false;
       }
       return true;

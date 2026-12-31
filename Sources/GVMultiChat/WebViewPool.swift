@@ -12,6 +12,7 @@ final class WebViewPool {
         var hasYouTubeEnhancerScript: Bool
         var hasYouTubeRuleList: Bool
         var desiredYouTubeAdBlockEnabled: Bool
+        var lastAppliedBackgroundMediaPaused: Bool?
     }
 
     private var entries: [UUID: Entry] = [:]
@@ -106,7 +107,7 @@ final class WebViewPool {
         let clientBridgeScript = WKUserScript(
             source: WebViewScripts.bridgeScript(for: account),
             injectionTime: .atDocumentStart,
-            forMainFrameOnly: false,
+            forMainFrameOnly: account.template.isMediaChannel,
             in: .defaultClient
         )
         let pageNotificationShim = WKUserScript(
@@ -157,7 +158,8 @@ final class WebViewPool {
             loadedURLString: account.urlString,
             hasYouTubeEnhancerScript: hasYouTubeEnhancerScript,
             hasYouTubeRuleList: hasYouTubeRuleList,
-            desiredYouTubeAdBlockEnabled: shouldAttachRuleList
+            desiredYouTubeAdBlockEnabled: shouldAttachRuleList,
+            lastAppliedBackgroundMediaPaused: nil
         )
 
         if let url = initialURL ?? account.url {
@@ -200,8 +202,18 @@ final class WebViewPool {
         }
     }
 
-    func applyBackgroundMediaState(for accountID: UUID, paused: Bool) {
-        guard let webView = entries[accountID]?.webView else { return }
+    func invalidateCachedBackgroundMediaState(for accountID: UUID) {
+        entries[accountID]?.lastAppliedBackgroundMediaPaused = nil
+    }
+
+    func applyBackgroundMediaState(for accountID: UUID, paused: Bool, force: Bool = false) {
+        guard var entry = entries[accountID] else { return }
+        if !force, entry.lastAppliedBackgroundMediaPaused == paused {
+            return
+        }
+        entry.lastAppliedBackgroundMediaPaused = paused
+        entries[accountID] = entry
+        let webView = entry.webView
         let script = BackgroundMediaPolicy.setPausedScript(paused: paused)
         webView.evaluateJavaScript(script) { _, _ in }
         if paused {
@@ -223,7 +235,7 @@ final class WebViewPool {
             WKUserScript(
                 source: WebViewScripts.bridgeScript(for: account),
                 injectionTime: .atDocumentStart,
-                forMainFrameOnly: false,
+                forMainFrameOnly: account.template.isMediaChannel,
                 in: .defaultClient
             )
         )
@@ -306,12 +318,14 @@ final class WebViewPool {
     func isPlayingAudio(for accountID: UUID) async -> Bool {
         guard let webView = entries[accountID]?.webView else { return false }
 
-        if await evaluateBoolScript(IdleSleepPolicy.isPlayingMediaScript, in: webView, timeoutSeconds: 1.5) {
+        // Check native WebKit playback state first so active background music (YouTube Music / SoundCloud)
+        // avoids periodic JS main-thread evaluation during 30s idle-sleep sweeps.
+        if await requestNativePlaybackIsPlaying(in: webView, timeoutSeconds: 1.0) {
             return true
         }
         guard entries[accountID]?.webView === webView else { return false }
 
-        return await requestNativePlaybackIsPlaying(in: webView, timeoutSeconds: 1.5)
+        return await evaluateBoolScript(IdleSleepPolicy.isPlayingMediaScript, in: webView, timeoutSeconds: 1.5)
     }
 
     private func evaluateBoolScript(

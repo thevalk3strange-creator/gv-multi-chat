@@ -292,8 +292,11 @@ final class AppViewModel {
             },
             onNavigationStateChange: { [weak self] id, state in
                 guard let self else { return }
-                let wasLoading = self.navigationStates[id]?.isLoading ?? false
-                self.navigationStates[id] = state
+                let previousState = self.navigationStates[id]
+                let wasLoading = previousState?.isLoading ?? false
+                if previousState != state {
+                    self.navigationStates[id] = state
+                }
                 if let validURL = IdleSleepPolicy.validatedRestoreURL(from: state.currentURL),
                    self.lastKnownURLs[id] != validURL {
                     self.lastKnownURLs[id] = validURL
@@ -304,6 +307,7 @@ final class AppViewModel {
                 }
             },
             onPageNavigationReady: { [weak self] id in
+                self?.webViewPool.invalidateCachedBackgroundMediaState(for: id)
                 self?.syncBackgroundMediaState(for: id)
                 self?.syncDomObserverState(for: id)
             }
@@ -746,7 +750,7 @@ final class AppViewModel {
         }
     }
 
-    func syncBackgroundMediaState(for accountID: UUID) {
+    func syncBackgroundMediaState(for accountID: UUID, force: Bool = false) {
         guard let account = account(withID: accountID),
               webViewPool.existingWebView(for: accountID) != nil else {
             return
@@ -757,7 +761,7 @@ final class AppViewModel {
             autoPauseInactiveMedia: autoPauseInactiveMedia,
             isWindowHiddenOrMiniaturized: isWindowHiddenOrMiniaturized
         )
-        webViewPool.applyBackgroundMediaState(for: accountID, paused: shouldPause)
+        webViewPool.applyBackgroundMediaState(for: accountID, paused: shouldPause, force: force)
     }
 
     func muteAccountFromNotification(accountID: UUID) {

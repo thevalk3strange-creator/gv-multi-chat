@@ -276,10 +276,19 @@ public enum YouTubeAdBlocker {
           var lastAdSignature = '';
           var fastForwardAttemptsForAd = 0;
           var lastKeepAliveConfirmAt = 0;
+          var lastOverlaySweepAt = 0;
           var skipClicksCount = 0;
           var fastForwardsCount = 0;
           var keepAliveConfirmsCount = 0;
+          var sweepsCount = 0;
           var scheduledSweep = false;
+          var cachedPlayer = null;
+          var cachedVideo = null;
+          var playerClassObserver = null;
+          var observedPlayerNode = null;
+          var adBurstIntervalId = null;
+          var popupObserver = null;
+          var observedPopupNode = null;
 
           function isYouTubeDomain() {
             try {
@@ -292,10 +301,11 @@ public enum YouTubeAdBlocker {
 
           function isVisibleNode(el) {
             if (!el) return false;
-            if (el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) {
+            if (el.hidden === true) return false;
+            if (el.disabled || (el.getAttribute && (el.getAttribute('aria-disabled') === 'true' || el.getAttribute('aria-hidden') === 'true' || el.getAttribute('hidden') !== null))) {
               return false;
             }
-            if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') {
+            if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden' || el.style.opacity === '0')) {
               return false;
             }
             if (typeof el.closest === 'function' && el.closest('[aria-hidden="true"], [hidden]')) {
@@ -356,25 +366,60 @@ public enum YouTubeAdBlocker {
             return false;
           }
 
-          function findPrimaryVideo() {
-            if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return null;
-            return document.querySelector('video.html5-main-video')
-              || document.querySelector('.html5-video-player video')
-              || document.querySelector('video');
+          function getPlayerNode() {
+            if (cachedPlayer && cachedPlayer.isConnected === true) {
+              return cachedPlayer;
+            }
+            if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+              cachedPlayer = null;
+              return null;
+            }
+            var found = document.querySelector('.html5-video-player');
+            cachedPlayer = (found && found.isConnected === true) ? found : null;
+            return found;
           }
 
-          function isPlayerShowingAd() {
-            if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return false;
-            var player = document.querySelector('.html5-video-player');
-            if (!player) return false;
-            if (player.classList && typeof player.classList.contains === 'function') {
-              return player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting');
+          function findPrimaryVideo() {
+            if (cachedVideo && cachedVideo.isConnected === true) {
+              return cachedVideo;
             }
-            var cls = String(player.className || '');
+            if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+              cachedVideo = null;
+              return null;
+            }
+            var found = document.querySelector('video.html5-main-video')
+              || document.querySelector('.html5-video-player video')
+              || document.querySelector('video');
+            cachedVideo = (found && found.isConnected === true) ? found : null;
+            return found;
+          }
+
+          function isPlayerShowingAd(player) {
+            var p = player || getPlayerNode();
+            if (!p) return false;
+            if (p.classList && typeof p.classList.contains === 'function') {
+              return p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting');
+            }
+            var cls = String(p.className || '');
             return /\b(ad-showing|ad-interrupting)\b/.test(cls);
           }
 
+          function stopAdBurstTimer() {
+            if (adBurstIntervalId !== null) {
+              try { clearInterval(adBurstIntervalId); } catch (_) {}
+              adBurstIntervalId = null;
+            }
+          }
+
+          function ensureAdBurstTimer() {
+            if (adBurstIntervalId !== null) return;
+            adBurstIntervalId = setInterval(function () {
+              handleYouTubeAds();
+            }, 300);
+          }
+
           function restorePreAdMuteState(video) {
+            stopAdBurstTimer();
             if (savedPreAdMuted === null) return;
             if (video) {
               try {
@@ -388,27 +433,54 @@ public enum YouTubeAdBlocker {
 
           function handleYouTubeAds() {
             if (!window.__gvYouTubeAdBlockEnabled || !isYouTubeDomain()) {
-              restorePreAdMuteState(findPrimaryVideo());
+              restorePreAdMuteState(savedPreAdMuted !== null ? findPrimaryVideo() : null);
               return;
             }
-            ensureCosmeticStyle();
 
             var now = Date.now();
+            var player = getPlayerNode();
+            var adActive = isPlayerShowingAd(player);
 
-            // Close overlay ad banners if any slip past CSS.
-            if (typeof document.querySelector === 'function') {
-              for (var o = 0; o < OVERLAY_CLOSE_SELECTORS.length; o++) {
-                var closeBtn = document.querySelector(OVERLAY_CLOSE_SELECTORS[o]);
-                if (closeBtn && clickTarget(closeBtn)) {
+            if (!adActive) {
+              if (savedPreAdMuted !== null) {
+                restorePreAdMuteState(findPrimaryVideo());
+              } else {
+                stopAdBurstTimer();
+              }
+              // Only check occasional non-interrupting overlay close buttons on regular YouTube watch pages
+              // (throttled to avoid DOM scans during normal music playback).
+              if (player && now - lastOverlaySweepAt >= 4000 && typeof player.querySelector === 'function') {
+                lastOverlaySweepAt = now;
+                for (var o = 0; o < OVERLAY_CLOSE_SELECTORS.length; o++) {
+                  var closeBtn = player.querySelector(OVERLAY_CLOSE_SELECTORS[o]);
+                  if (closeBtn && clickTarget(closeBtn)) {
+                    break;
+                  }
+                }
+              }
+              return;
+            }
+
+            ensureAdBurstTimer();
+
+            // Close overlay ad banners if any slip past CSS while an ad is active.
+            var queryScope = (player && typeof player.querySelector === 'function') ? player : document;
+            if (queryScope && typeof queryScope.querySelector === 'function') {
+              for (var o2 = 0; o2 < OVERLAY_CLOSE_SELECTORS.length; o2++) {
+                var activeCloseBtn = queryScope.querySelector(OVERLAY_CLOSE_SELECTORS[o2]);
+                if (activeCloseBtn && clickTarget(activeCloseBtn)) {
                   break;
                 }
               }
             }
 
             // Click Skip Ad button immediately whenever visible (with short cooldown to avoid loops).
-            if (now - lastSkipClickAt >= 250 && typeof document.querySelector === 'function') {
+            if (now - lastSkipClickAt >= 250 && queryScope && typeof queryScope.querySelector === 'function') {
               for (var i = 0; i < SKIP_SELECTORS.length; i++) {
-                var skipEl = document.querySelector(SKIP_SELECTORS[i]);
+                var skipEl = queryScope.querySelector(SKIP_SELECTORS[i]);
+                if (!skipEl && queryScope !== document && typeof document.querySelector === 'function') {
+                  skipEl = document.querySelector(SKIP_SELECTORS[i]);
+                }
                 if (skipEl && clickTarget(skipEl)) {
                   lastSkipClickAt = now;
                   skipClicksCount += 1;
@@ -418,12 +490,6 @@ public enum YouTubeAdBlocker {
             }
 
             var video = findPrimaryVideo();
-            var adActive = isPlayerShowingAd();
-            if (!adActive) {
-              restorePreAdMuteState(video);
-              return;
-            }
-
             if (!video) return;
 
             // Preserve user's prior mute state before muting the ad clip.
@@ -528,8 +594,59 @@ public enum YouTubeAdBlocker {
             }
           }
 
+          function attachTargetedObservers() {
+            if (typeof MutationObserver !== 'function' || !isYouTubeDomain()) return;
+
+            // 1. Observe ONLY the player element's `class` attribute (NO subtree, NO `style`) so
+            //    progress-bar animations, hover ripples, and scrolling cause ZERO observer wakeups.
+            var player = getPlayerNode();
+            if (player && player !== observedPlayerNode) {
+              if (playerClassObserver) {
+                try { playerClassObserver.disconnect(); } catch (_) {}
+                playerClassObserver = null;
+              }
+              try {
+                playerClassObserver = new MutationObserver(function () {
+                  handleYouTubeAds();
+                });
+                playerClassObserver.observe(player, {
+                  attributes: true,
+                  attributeFilter: ['class']
+                });
+                observedPlayerNode = player;
+              } catch (_) {
+                observedPlayerNode = null;
+              }
+            }
+
+            // 2. Observe ONLY the popup container's childList (shallow, NO `style`) to detect
+            //    "Still listening?" / "Continue watching?" dialogs without polling or full-doc observation.
+            if (!(observedPopupNode && observedPopupNode.isConnected === true) &&
+                typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+              var popupRoot = document.querySelector('ytmusic-popup-container') || document.querySelector('ytd-popup-container');
+              if (popupRoot && popupRoot !== observedPopupNode) {
+                if (popupObserver) {
+                  try { popupObserver.disconnect(); } catch (_) {}
+                  popupObserver = null;
+                }
+                try {
+                  popupObserver = new MutationObserver(scheduleSweep);
+                  popupObserver.observe(popupRoot, {
+                    childList: true,
+                    subtree: false
+                  });
+                  observedPopupNode = popupRoot;
+                } catch (_) {
+                  observedPopupNode = null;
+                }
+              }
+            }
+          }
+
           function runSweep() {
             scheduledSweep = false;
+            sweepsCount += 1;
+            attachTargetedObservers();
             handleYouTubeAds();
             handleIdleContinuePrompt();
           }
@@ -537,7 +654,7 @@ public enum YouTubeAdBlocker {
           function scheduleSweep() {
             if (scheduledSweep) return;
             scheduledSweep = true;
-            setTimeout(runSweep, 120);
+            setTimeout(runSweep, 180);
           }
 
           window.__gvSetYouTubeAdBlockEnabled = function (enabled) {
@@ -563,29 +680,23 @@ public enum YouTubeAdBlocker {
               skipClicksCount: skipClicksCount,
               fastForwardsCount: fastForwardsCount,
               keepAliveConfirmsCount: keepAliveConfirmsCount,
+              sweepsCount: sweepsCount,
+              observerScope: observedPlayerNode ? 'targeted-player-and-popup' : 'deferred-targeted',
               savedPreAdMuted: savedPreAdMuted
             };
           };
 
           function boot() {
             ensureCosmeticStyle();
-            runSweep();
-            if (typeof MutationObserver === 'function' && document.documentElement) {
-              try {
-                var observer = new MutationObserver(scheduleSweep);
-                observer.observe(document.documentElement, {
-                  childList: true,
-                  subtree: true,
-                  attributes: true,
-                  attributeFilter: ['class', 'hidden', 'style']
-                });
-              } catch (_) {}
-            }
+            // Gentle 4s safety timer (instead of 900ms + global documentElement style observer):
+            // re-binds targeted observers after SPA swaps and catches any idle prompts with zero jank.
             setInterval(function () {
+              attachTargetedObservers();
               handleYouTubeAds();
               handleIdleContinuePrompt();
-            }, 900);
+            }, 4000);
             setInterval(refreshYouTubeActivityTimestamp, 45000);
+            runSweep();
             refreshYouTubeActivityTimestamp();
           }
 
@@ -595,7 +706,12 @@ public enum YouTubeAdBlocker {
           } else {
             boot();
           }
-          window.addEventListener('yt-navigate-finish', scheduleSweep);
+          window.addEventListener('yt-navigate-finish', function () {
+            cachedPlayer = null;
+            cachedVideo = null;
+            ensureCosmeticStyle();
+            scheduleSweep();
+          });
         })();
         """#
         .replacingOccurrences(of: "__ADBLOCK_ENABLED__", with: enabledLiteral)

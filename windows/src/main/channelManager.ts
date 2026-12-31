@@ -704,23 +704,50 @@ export class ChannelManager {
     try {
       const probe = (await view.webContents.executeJavaScript(
         `(() => {
+          let activeTitle = null;
+          const ariaPatterns = [
+            /^(?:messages in\\s+)?conversation titled\\s+(.+)$/i,
+            /^(?:messages in\\s+)?conversation with\\s+(.+)$/i,
+            /^(?:tin nhắn trong\\s+)?cuộc trò chuyện có tiêu đề\\s+(.+)$/i,
+            /^(?:tin nhắn trong\\s+)?cuộc trò chuyện với\\s+(.+)$/i
+          ];
+          const mainEl = document.querySelector('[role="main"]') || document.querySelector('main');
+          if (mainEl) {
+            const ariaEls = [mainEl, ...Array.from(mainEl.querySelectorAll('[aria-label]')).slice(0, 60)];
+            for (const el of ariaEls) {
+              const label = (el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+              for (const pattern of ariaPatterns) {
+                const match = label.match(pattern);
+                if (match && match[1]) {
+                  activeTitle = match[1].trim().slice(0, 160);
+                  break;
+                }
+              }
+              if (activeTitle) break;
+            }
+          }
           const selectors = [
             '[data-testid="conversation-header"] h1',
             '[data-testid="conversation-header"] h2',
             '[role="main"] header h1',
             '[role="main"] header h2',
+            '[role="main"] h1',
+            '[role="main"] h2',
+            '[role="main"] a[role="link"] span[dir="auto"]',
+            '[role="main"] [role="button"] span[dir="auto"]',
             'header .header-title',
             'header .chat-title',
             '.chat-header .title',
             '#conversationTitle',
             '[role="main"] header [dir="auto"]'
           ];
-          let activeTitle = null;
-          for (const sel of selectors) {
-            const el = document.querySelector(sel);
-            if (el && el.textContent && el.textContent.trim()) {
-              activeTitle = el.textContent.trim().slice(0, 160);
-              break;
+          if (!activeTitle) {
+            for (const sel of selectors) {
+              const el = document.querySelector(sel);
+              if (el && el.textContent && el.textContent.trim()) {
+                activeTitle = el.textContent.trim().slice(0, 160);
+                break;
+              }
             }
           }
           const composers = document.querySelectorAll(

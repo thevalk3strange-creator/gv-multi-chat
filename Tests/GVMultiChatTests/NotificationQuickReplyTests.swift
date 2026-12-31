@@ -2,6 +2,7 @@ import Foundation
 import JavaScriptCore
 import Testing
 import UserNotifications
+import WebKit
 @testable import GVMultiChatCore
 
 @Suite("Notification Quick Reply & Delivery")
@@ -487,5 +488,144 @@ struct NotificationQuickReplyTests {
         let clickedFlag = context.evaluateScript("clicked")?.toBool()
         #expect(clickResult == true)
         #expect(clickedFlag == true)
+    }
+
+    @Test("Messenger inspectActiveConversationJS reads modern headerless/E2EE/group DOM, ignores message log headings, and submits safely via WKWebView")
+    @MainActor
+    func messengerModernDomQuickReplyAndSafetyGuards() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1100, height: 720))
+
+        // 1. Modern Messenger group chat ("highkey taxpert") with NO <header> and NO h1/h2/[role="heading"] in top bar,
+        //    plus distracting <h3> headings inside message log and a Vietnamese Like button ("Gửi lượt thích").
+        let groupHTML = """
+        <!doctype html>
+        <html>
+        <head><title>Messenger</title></head>
+        <body style="margin:0;display:flex;height:720px;font-family:-apple-system,sans-serif;">
+          <nav role="navigation" style="width:280px;height:720px;">
+            <h1>Chats</h1>
+            <a href="/e2ee/t/555111/" role="link" aria-current="page" style="display:block;padding:8px;">
+              <span dir="auto">highkey taxpert</span>
+            </a>
+            <a href="/t/999222/" role="link" style="display:block;padding:8px;">
+              <span dir="auto">Người Khác</span>
+            </a>
+          </nav>
+          <div role="main" style="flex:1;display:flex;flex-direction:column;height:720px;">
+            <div id="top-bar" style="height:64px;display:flex;align-items:center;justify-content:space-between;padding:0 16px;">
+              <div role="button" style="display:flex;flex-direction:column;">
+                <span dir="auto">highkey taxpert</span>
+                <span dir="auto">Active 2m ago</span>
+              </div>
+              <div style="display:flex;gap:8px;">
+                <div role="button" aria-label="Start a voice call" style="width:32px;height:32px;">Call</div>
+                <div role="button" aria-label="Conversation information" style="width:32px;height:32px;">Info</div>
+              </div>
+            </div>
+            <div role="grid" aria-label="Messages in conversation titled highkey taxpert" style="flex:1;overflow:auto;">
+              <h3>Yesterday 14:20</h3>
+              <div role="heading">Old Sender Inside Log</div>
+              <div>Chiều nay đi nhé</div>
+            </div>
+            <div id="composer-bar" style="height:56px;display:flex;align-items:center;gap:8px;padding:0 12px;">
+              <div id="sent-log"></div>
+              <div id="like-log"></div>
+              <div id="msg-composer" role="textbox" contenteditable="true" aria-label="Tin nhắn" style="flex:1;min-height:32px;border:1px solid #ccc;"></div>
+              <div role="button" aria-label="Gửi lượt thích" style="width:32px;height:32px;" onclick="document.getElementById('like-log').textContent='LIKED';">👍</div>
+              <div role="button" aria-label="Nhấn Enter để gửi" style="width:60px;height:32px;" onclick="var c=document.getElementById('msg-composer'); var l=document.getElementById('sent-log'); var d=document.createElement('div'); d.textContent=c.textContent; l.appendChild(d); c.textContent='';">Gửi</div>
+            </div>
+          </div>
+        </body>
+        </html>
+        """
+
+        webView.loadHTMLString(groupHTML, baseURL: URL(string: "https://www.messenger.com/e2ee/t/555111/")!)
+        try await Task.sleep(for: .milliseconds(450))
+
+        let inspectJS = QuickReplyScriptBuilder.inspectActiveConversationJS(for: .messenger)
+        let raw = try #require(try await webView.evaluateJavaScript(inspectJS) as? [String: Any])
+        let snapshot = try #require(ActiveConversationSnapshot(dictionary: raw))
+
+        #expect(snapshot.hasVisibleComposer == true)
+        #expect(snapshot.isListOrHomeOnly == false)
+        #expect(snapshot.headerCandidates.contains("highkey taxpert"))
+        #expect(!snapshot.headerCandidates.contains("Old Sender Inside Log"))
+        #expect(!snapshot.headerCandidates.contains("Yesterday 14:20"))
+
+        let accountID = UUID()
+        let matchingPayload = NotificationPayload(
+            accountID: accountID,
+            notificationTitle: "highkey taxpert",
+            channelTemplate: ChannelTemplate.messenger.rawValue
+        )
+        let matchResult = ConversationMatcher.evaluate(
+            payload: matchingPayload,
+            snapshot: snapshot,
+            accountName: "Messenger",
+            templateDisplayName: "Messenger"
+        )
+        #expect(matchResult.isMatched == true)
+
+        // Mismatched notification MUST be blocked (never sent to highkey taxpert)
+        let mismatchPayload = NotificationPayload(
+            accountID: accountID,
+            notificationTitle: "Người Khác",
+            channelTemplate: ChannelTemplate.messenger.rawValue
+        )
+        let mismatchResult = ConversationMatcher.evaluate(
+            payload: mismatchPayload,
+            snapshot: snapshot,
+            accountName: "Messenger",
+            templateDisplayName: "Messenger"
+        )
+        if case .mismatch = mismatchResult {
+            // expected
+        } else {
+            Issue.record("Expected .mismatch for Người Khác while highkey taxpert is open, got \(mismatchResult)")
+        }
+
+        // Submit reply via insertAndSubmitReplyAsyncScript -> sends "hnao lên đó" and NEVER clicks "Gửi lượt thích"
+        let execRaw = try await webView.callAsyncJavaScript(
+            QuickReplyScriptBuilder.insertAndSubmitReplyAsyncScript,
+            arguments: ["replyText": "hnao lên đó", "template": ChannelTemplate.messenger.rawValue],
+            in: nil,
+            contentWorld: .page
+        )
+        let execDict = try #require(execRaw as? [String: Any])
+        let execResult = try #require(QuickReplyExecutionResult(dictionary: execDict))
+        #expect(execResult.ok == true)
+        #expect(execResult.method == "send_button")
+
+        let sentText = (try? await webView.evaluateJavaScript("document.getElementById('sent-log').textContent") as? String) ?? ""
+        let likeText = (try? await webView.evaluateJavaScript("document.getElementById('like-log').textContent") as? String) ?? ""
+        #expect(sentText == "hnao lên đó")
+        #expect(likeText == "")
+
+        // 2. Truly unreadable header (only generic UI labels) -> MUST still return .uncertain(.missingConversationHeader)
+        let unreadableHTML = """
+        <!doctype html>
+        <html>
+        <head><title>Messenger</title></head>
+        <body style="margin:0;height:600px;">
+          <div role="main" style="width:800px;height:600px;">
+            <div style="height:60px;"><span>Chat info</span><span>End-to-end encrypted</span></div>
+            <div role="textbox" contenteditable="true" aria-label="Message" style="width:400px;height:40px;"></div>
+          </div>
+        </body>
+        </html>
+        """
+        webView.loadHTMLString(unreadableHTML, baseURL: URL(string: "https://www.messenger.com/")!)
+        try await Task.sleep(for: .milliseconds(400))
+
+        let unreadableRaw = try #require(try await webView.evaluateJavaScript(inspectJS) as? [String: Any])
+        let unreadableSnapshot = try #require(ActiveConversationSnapshot(dictionary: unreadableRaw))
+        #expect(unreadableSnapshot.hasVisibleComposer == true)
+        let uncertainResult = ConversationMatcher.evaluate(
+            payload: matchingPayload,
+            snapshot: unreadableSnapshot,
+            accountName: "Messenger",
+            templateDisplayName: "Messenger"
+        )
+        #expect(uncertainResult == .uncertain(reason: .missingConversationHeader))
     }
 }

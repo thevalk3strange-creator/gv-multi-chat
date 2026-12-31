@@ -62,6 +62,36 @@ final class WebViewHostNSView: NSView {
     }
 
     func display(activeWebView: WKWebView?, allWebViews: [WKWebView]) {
+        // Fast-path no-op when the active WebView and attached subviews are already in exact order.
+        if self.activeWebView === activeWebView,
+           backdropView.superview === self,
+           subviews.count == allWebViews.count + 1 {
+            let orderValid: Bool
+            if let activeWebView {
+                orderValid = subviews.last === activeWebView
+                    && subviews.count >= 2
+                    && subviews[subviews.count - 2] === backdropView
+                    && !activeWebView.isHidden
+            } else {
+                orderValid = subviews.last === backdropView
+            }
+            if orderValid {
+                var allAttached = true
+                for candidate in allWebViews {
+                    if candidate.superview !== self || candidate.isHidden {
+                        allAttached = false
+                        break
+                    }
+                }
+                if allAttached {
+                    if let activeWebView {
+                        focusIfNeeded(for: activeWebView)
+                    }
+                    return
+                }
+            }
+        }
+
         self.activeWebView = activeWebView
 
         if backdropView.superview !== self {
