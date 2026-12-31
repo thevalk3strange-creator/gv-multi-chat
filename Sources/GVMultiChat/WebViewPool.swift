@@ -5,6 +5,12 @@ import WebKit
 /// Keeps one isolated, cached `WKWebView` alive per account for instant switching without reloading.
 @MainActor
 final class WebViewPool {
+    private struct AppliedBackgroundMediaState: Equatable {
+        let paused: Bool
+        let keepPageVisible: Bool
+        let preventInactiveThrottling: Bool
+    }
+
     private struct Entry {
         let webView: WKWebView
         let coordinator: WebViewCoordinator
@@ -12,6 +18,7 @@ final class WebViewPool {
         var hasYouTubeEnhancerScript: Bool
         var hasYouTubeRuleList: Bool
         var desiredYouTubeAdBlockEnabled: Bool
+        var lastAppliedBackgroundMediaState: AppliedBackgroundMediaState?
     }
 
     private var entries: [UUID: Entry] = [:]
@@ -110,7 +117,7 @@ final class WebViewPool {
         let clientBridgeScript = WKUserScript(
             source: WebViewScripts.bridgeScript(for: account),
             injectionTime: .atDocumentStart,
-            forMainFrameOnly: false,
+            forMainFrameOnly: account.template.isMediaChannel,
             in: .defaultClient
         )
         let pageNotificationShim = WKUserScript(
@@ -162,7 +169,8 @@ final class WebViewPool {
             loadedURLString: account.urlString,
             hasYouTubeEnhancerScript: hasYouTubeEnhancerScript,
             hasYouTubeRuleList: hasYouTubeRuleList,
-            desiredYouTubeAdBlockEnabled: shouldAttachRuleList
+            desiredYouTubeAdBlockEnabled: shouldAttachRuleList,
+            lastAppliedBackgroundMediaState: nil
         )
 
         if let url = initialURL ?? account.url {
@@ -211,13 +219,29 @@ final class WebViewPool {
         }
     }
 
+    func invalidateCachedBackgroundMediaState(for accountID: UUID) {
+        entries[accountID]?.lastAppliedBackgroundMediaState = nil
+    }
+
     func applyBackgroundMediaState(
         for accountID: UUID,
         paused: Bool,
         keepPageVisible: Bool = false,
-        preventInactiveThrottling: Bool = false
+        preventInactiveThrottling: Bool = false,
+        force: Bool = false
     ) {
-        guard let webView = entries[accountID]?.webView else { return }
+        guard var entry = entries[accountID] else { return }
+        let nextState = AppliedBackgroundMediaState(
+            paused: paused,
+            keepPageVisible: keepPageVisible,
+            preventInactiveThrottling: preventInactiveThrottling
+        )
+        if !force, entry.lastAppliedBackgroundMediaState == nextState {
+            return
+        }
+        entry.lastAppliedBackgroundMediaState = nextState
+        entries[accountID] = entry
+        let webView = entry.webView
         webView.configuration.preferences.inactiveSchedulingPolicy = preventInactiveThrottling ? .none : .throttle
         if paused {
             webView.pauseAllMediaPlayback()
@@ -247,7 +271,7 @@ final class WebViewPool {
             WKUserScript(
                 source: WebViewScripts.bridgeScript(for: account),
                 injectionTime: .atDocumentStart,
-                forMainFrameOnly: false,
+                forMainFrameOnly: account.template.isMediaChannel,
                 in: .defaultClient
             )
         )
@@ -330,12 +354,14 @@ final class WebViewPool {
     func isPlayingAudio(for accountID: UUID) async -> Bool {
         guard let webView = entries[accountID]?.webView else { return false }
 
-        if await evaluateBoolScript(IdleSleepPolicy.isPlayingMediaScript, in: webView, timeoutSeconds: 1.5) {
+        // Check native WebKit playback state first so active background music (YouTube Music / SoundCloud)
+        // avoids periodic JS main-thread evaluation during 30s idle-sleep sweeps.
+        if await requestNativePlaybackIsPlaying(in: webView, timeoutSeconds: 1.0) {
             return true
         }
         guard entries[accountID]?.webView === webView else { return false }
 
-        return await requestNativePlaybackIsPlaying(in: webView, timeoutSeconds: 1.5)
+        return await evaluateBoolScript(IdleSleepPolicy.isPlayingMediaScript, in: webView, timeoutSeconds: 1.5)
     }
 
     private func evaluateBoolScript(

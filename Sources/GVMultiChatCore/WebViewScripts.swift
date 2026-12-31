@@ -354,6 +354,32 @@ public enum WebViewScripts {
           } catch (_) {}
         }
 
+        function forEachShadowRoot(root, visitor) {
+          if (!root) return;
+          if (typeof document !== 'undefined' && typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
+            try {
+              var walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+              var cur = walker.nextNode();
+              while (cur) {
+                if (cur.shadowRoot) {
+                  if (visitor(cur.shadowRoot) === true) return true;
+                }
+                cur = walker.nextNode();
+              }
+              return false;
+            } catch (_) {}
+          }
+          if (typeof root.querySelectorAll === 'function') {
+            var allEls = root.querySelectorAll('*');
+            for (var j = 0; j < allEls.length; j++) {
+              if (allEls[j].shadowRoot) {
+                if (visitor(allEls[j].shadowRoot) === true) return true;
+              }
+            }
+          }
+          return false;
+        }
+
         function pauseMediaElementsInRoot(root, stats) {
           if (!root || typeof root.querySelectorAll !== 'function') return;
           var mediaNodes = root.querySelectorAll('video, audio');
@@ -367,12 +393,10 @@ public enum WebViewScripts {
               }
             } catch (_) {}
           }
-          var allEls = root.querySelectorAll('*');
-          for (var j = 0; j < allEls.length; j++) {
-            if (allEls[j].shadowRoot) {
-              pauseMediaElementsInRoot(allEls[j].shadowRoot, stats);
-            }
-          }
+          forEachShadowRoot(root, function (sr) {
+            pauseMediaElementsInRoot(sr, stats);
+            return false;
+          });
         }
 
         window.__gvSetBackgroundMediaPaused = function (shouldPause) {
@@ -438,13 +462,9 @@ public enum WebViewScripts {
               return true;
             }
           }
-          var allEls = root.querySelectorAll('*');
-          for (var j = 0; j < allEls.length; j++) {
-            if (allEls[j].shadowRoot && hasPlayingMediaInRoot(allEls[j].shadowRoot)) {
-              return true;
-            }
-          }
-          return false;
+          return forEachShadowRoot(root, function (sr) {
+            return hasPlayingMediaInRoot(sr);
+          });
         }
 
         if (typeof window.Audio === 'function' && !window.Audio.__gvPatched &&
@@ -568,9 +588,7 @@ public enum WebViewScripts {
         }
 
         window.__gvIsPlayingMedia = function () {
-          if (typeof document !== 'undefined' && hasPlayingMediaInRoot(document)) {
-            return true;
-          }
+          // Fast-path O(1): check tracked active media elements first (zero DOM traversal while playing).
           var alive = [];
           var trackedPlaying = false;
           for (var i = 0; i < trackedMediaElements.length; i++) {
@@ -585,6 +603,10 @@ public enum WebViewScripts {
           trackedMediaElements = alive;
           if (trackedPlaying) return true;
           if (hasSoundCloudActivePlayer()) return true;
+
+          if (typeof document !== 'undefined' && hasPlayingMediaInRoot(document)) {
+            return true;
+          }
 
           try {
             for (var f = 0; f < window.frames.length; f++) {
@@ -1788,7 +1810,7 @@ public enum WebViewScripts {
       function extractThreadToken(href) {
         if (!href) return '';
         var cleaned = String(href).trim();
-        var m = cleaned.match(/\/(?:t|messages\/t|direct\/t|thread|chat)\/([^/?#]+)/i);
+        var m = cleaned.match(/\/(?:messages\/)?(?:e2ee\/)?(?:t|direct\/t|thread|chat)\/([^/?#]+)/i);
         if (m && m[1]) return m[1];
         return '';
       }
@@ -2078,6 +2100,11 @@ public enum WebViewScripts {
 
       function startUnreadMonitor() {
         monitorStarted = true;
+        if (isMediaOnlyChannel()) {
+          // Media channels (YouTube, YouTube Music, SoundCloud) have no chat unread badges and
+          // WebViewCoordinator already observes WKWebView.title via native KVO — skip DOM/head observers.
+          return;
+        }
         if (typeof MutationObserver === 'function' && typeof document.querySelector === 'function') {
           var titleEl = document.querySelector('title');
           if (titleEl) {
@@ -2352,7 +2379,7 @@ public enum WebViewScripts {
           };
         } catch (_) {}
       }
-    """# + "\n" + backgroundMediaControllerJS + "\n" + #"""
+
       if (navigator.permissions && typeof navigator.permissions.query === 'function') {
         try {
           var originalPermissionsQuery = navigator.permissions.query.bind(navigator.permissions);

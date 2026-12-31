@@ -249,4 +249,92 @@ describe('YouTube & YouTube Music Ad-Blocker and Keep-Alive', () => {
     vm.runInContext(buildSetYouTubeAdBlockEnabledScript(false), vm.createContext(sandbox));
     expect('__gvYouTubeAdBlockEnabled' in winObj).toBe(false);
   });
+
+  it('uses targeted player/popup MutationObservers instead of global documentElement style observation', () => {
+    let fakeNow = 10_000;
+    const intervals: Array<{ fn: () => void; ms: number }> = [];
+    const observed: Array<{ target: unknown; opts: Record<string, unknown> }> = [];
+    let reflows = 0;
+
+    const docEl = { id: 'html', isConnected: true };
+    const player = {
+      id: 'movie_player',
+      isConnected: true,
+      classList: { contains: () => false },
+      querySelector: () => null
+    };
+    const popupContainer = { id: 'ytmusic-popup-container', isConnected: true };
+    const hiddenDialog = {
+      hidden: true,
+      style: { display: 'none' },
+      getAttribute: (name: string) => (name === 'hidden' ? '' : null),
+      getBoundingClientRect: () => {
+        reflows += 1;
+        return { width: 0, height: 0 };
+      }
+    };
+    const mainVideo = { isConnected: true, muted: false, paused: false, duration: 180, currentTime: 25 };
+
+    class MockMutationObserver {
+      observe(target: unknown, opts: Record<string, unknown>) {
+        observed.push({ target, opts });
+      }
+      disconnect() {}
+    }
+
+    const windowObj: Record<string, unknown> = {
+      location: { hostname: 'music.youtube.com', href: 'https://music.youtube.com/watch?v=1' },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      __gvMediaBackgroundPaused: false,
+      getComputedStyle: () => {
+        reflows += 1;
+        return { display: 'none', visibility: 'hidden', opacity: '0' };
+      }
+    };
+    windowObj.top = windowObj;
+
+    const sandbox: Record<string, unknown> = {
+      window: windowObj,
+      MutationObserver: MockMutationObserver,
+      Date: { now: () => fakeNow },
+      setTimeout: (fn: () => void) => {
+        fn();
+        return 1;
+      },
+      setInterval: (fn: () => void, ms: number) => {
+        intervals.push({ fn, ms });
+        return intervals.length;
+      },
+      clearInterval: () => {},
+      document: {
+        readyState: 'complete',
+        head: { appendChild: () => {}, removeChild: () => {} },
+        documentElement: docEl,
+        createElement: () => ({ id: '', textContent: '' }),
+        getElementById: () => null,
+        querySelector: (sel: string) => {
+          if (sel === '.html5-video-player') return player;
+          if (sel === 'video.html5-main-video') return mainVideo;
+          if (sel === 'ytmusic-popup-container') return popupContainer;
+          return null;
+        },
+        querySelectorAll: (sel: string) => (sel === 'yt-confirm-dialog-renderer' ? [hiddenDialog] : [])
+      }
+    };
+
+    const context = vm.createContext(sandbox);
+    vm.runInContext(buildYouTubeEnhancementScript(true, 'youtubeMusic'), context);
+
+    expect(observed.some((r) => r.target === docEl)).toBe(false);
+    expect(
+      observed.some(
+        (r) => Array.isArray(r.opts.attributeFilter) && r.opts.attributeFilter.includes('style')
+      )
+    ).toBe(false);
+    expect(observed.some((r) => r.target === player && r.opts.attributes === true && !r.opts.subtree)).toBe(true);
+    expect(observed.some((r) => r.target === popupContainer && r.opts.childList === true && r.opts.subtree === false)).toBe(true);
+    expect(intervals[0].ms).toBeGreaterThanOrEqual(3000);
+    expect(reflows).toBe(0);
+  });
 });

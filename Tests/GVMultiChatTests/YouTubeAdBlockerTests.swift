@@ -341,4 +341,138 @@ struct YouTubeAdBlockerTests {
         #expect(ctx.evaluateScript("appended").toInt32() == 0)
         #expect(ctx.evaluateScript("window.__gvYouTubeAdBlockerDebugState().isYouTubeDomain").toBool() == false)
     }
+
+    @Test("YouTube Music enhancer uses targeted player/popup observers instead of documentElement style observation and avoids reflows during normal playback")
+    func targetedObserversAndZeroIdleReflows() throws {
+        let ctx = try #require(JSContext())
+        var jsException: String?
+        ctx.exceptionHandler = { _, exception in
+            jsException = exception?.toString()
+        }
+
+        ctx.evaluateScript("""
+        var window = this;
+        window.top = window;
+        window.location = { hostname: 'music.youtube.com', href: 'https://music.youtube.com/watch?v=song1' };
+        window.addEventListener = function() {};
+        window.removeEventListener = function() {};
+        window.__gvMediaBackgroundPaused = false;
+
+        var fakeNow = 10000;
+        Date.now = function() { return fakeNow; };
+        var intervals = [];
+        var clearedIntervals = [];
+        function setTimeout(fn) { fn(); return 1; }
+        function setInterval(fn, ms) {
+          intervals.push({ id: intervals.length + 1, fn: fn, ms: ms });
+          return intervals.length;
+        }
+        function clearInterval(id) { clearedIntervals.push(id); }
+
+        var observedRegistrations = [];
+        function MutationObserver(cb) { this.cb = cb; }
+        MutationObserver.prototype.observe = function(target, opts) {
+          observedRegistrations.push({ target: target, opts: opts, cb: this.cb });
+        };
+        MutationObserver.prototype.disconnect = function() {};
+
+        var reflowCalls = 0;
+        window.getComputedStyle = function() {
+          reflowCalls += 1;
+          return { display: 'none', visibility: 'hidden', opacity: '0' };
+        };
+
+        var playerClasses = new Set(['html5-video-player']);
+        var player = {
+          id: 'movie_player',
+          isConnected: true,
+          classList: { contains: function(c) { return playerClasses.has(c); } },
+          querySelector: function() { return null; }
+        };
+        var popupContainer = { id: 'ytmusic-popup-container', isConnected: true };
+        var hiddenDialog = {
+          hidden: true,
+          style: { display: 'none' },
+          getAttribute: function(name) { return name === 'hidden' ? '' : null; },
+          getBoundingClientRect: function() { reflowCalls += 1; return { width: 0, height: 0 }; }
+        };
+        var mainVideo = { isConnected: true, muted: false, paused: false, duration: 180, currentTime: 20 };
+        var head = { id: 'head', appendChild: function(el) { el.parentNode = head; }, removeChild: function() {} };
+        var docEl = { id: 'html', isConnected: true };
+        var querySelectorCalls = 0;
+
+        var document = {
+          readyState: 'complete',
+          head: head,
+          documentElement: docEl,
+          createElement: function() { return { id: '', textContent: '' }; },
+          getElementById: function() { return null; },
+          querySelector: function(sel) {
+            querySelectorCalls += 1;
+            if (sel === '.html5-video-player') return player;
+            if (sel === 'video.html5-main-video') return mainVideo;
+            if (sel === 'ytmusic-popup-container') return popupContainer;
+            return null;
+          },
+          querySelectorAll: function(sel) {
+            if (sel === 'yt-confirm-dialog-renderer') return [hiddenDialog];
+            return [];
+          }
+        };
+        """)
+
+        ctx.evaluateScript(YouTubeAdBlocker.enhancementScript(adBlockEnabled: true, template: .youtubeMusic))
+        #expect(jsException == nil)
+
+        // 1. Must NEVER observe documentElement or style attributes globally!
+        let observesDocumentElement = ctx.evaluateScript(
+            "observedRegistrations.some(function(r) { return r.target === docEl; })"
+        ).toBool()
+        let observesStyleAttr = ctx.evaluateScript(
+            "observedRegistrations.some(function(r) { return r.opts && r.opts.attributeFilter && r.opts.attributeFilter.indexOf('style') !== -1; })"
+        ).toBool()
+        let observesPlayerClass = ctx.evaluateScript(
+            "observedRegistrations.some(function(r) { return r.target === player && r.opts && r.opts.attributes === true && !r.opts.subtree; })"
+        ).toBool()
+        let observesPopupShallow = ctx.evaluateScript(
+            "observedRegistrations.some(function(r) { return r.target === popupContainer && r.opts && r.opts.childList === true && r.opts.subtree === false; })"
+        ).toBool()
+
+        #expect(observesDocumentElement == false)
+        #expect(observesStyleAttr == false)
+        #expect(observesPlayerClass == true)
+        #expect(observesPopupShallow == true)
+
+        // 2. Safety interval must be >= 3000ms (4000ms) instead of 900ms, and zero forced reflows on hidden dialogs
+        let mainIntervalMs = ctx.evaluateScript("intervals[0].ms").toInt32()
+        #expect(mainIntervalMs >= 3000)
+        #expect(ctx.evaluateScript("reflowCalls").toInt32() == 0)
+
+        // 3. Normal playback sweep uses cached player & skips all 6 skip-button queries (very low DOM query count)
+        ctx.evaluateScript("""
+        querySelectorCalls = 0;
+        fakeNow += 4000;
+        intervals[0].fn();
+        """)
+        let normalSweepQueries = ctx.evaluateScript("querySelectorCalls").toInt32()
+        #expect(normalSweepQueries <= 2)
+        #expect(ctx.evaluateScript("reflowCalls").toInt32() == 0)
+        #expect(ctx.evaluateScript("window.__gvYouTubeAdBlockerDebugState().observerScope").toString() == "targeted-player-and-popup")
+
+        // 4. When ad-showing activates via player class mutation, burst timer starts; when ad ends, burst timer stops!
+        ctx.evaluateScript("""
+        playerClasses.add('ad-showing');
+        var playerObs = observedRegistrations.filter(function(r) { return r.target === player; })[0];
+        playerObs.cb();
+        """)
+        let intervalsDuringAd = ctx.evaluateScript("intervals.length").toInt32()
+        #expect(intervalsDuringAd == 3)
+
+        ctx.evaluateScript("""
+        playerClasses.delete('ad-showing');
+        playerObs.cb();
+        """)
+        let clearedCount = ctx.evaluateScript("clearedIntervals.length").toInt32()
+        #expect(clearedCount >= 1)
+    }
 }
