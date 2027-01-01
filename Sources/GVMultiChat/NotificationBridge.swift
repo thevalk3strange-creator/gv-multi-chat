@@ -19,7 +19,8 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
     private let onDeliveryStatus: @MainActor (String, Bool) -> Void
     private let onSettingsIssueChange: @MainActor (NotificationSettingsIssue?) -> Void
 
-    private var unreadGate = UnreadNotificationGate()
+    private var unreadGate: UnreadNotificationGate
+    private let dedupStore: NotificationDedupStore?
     private var isConfigured = false
     private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
     private(set) var settingsIssue: NotificationSettingsIssue?
@@ -39,7 +40,8 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         onMuteAccount: @escaping @MainActor (UUID) -> Void,
         onAuthorizationDenied: @escaping @MainActor () -> Void,
         onDeliveryStatus: @escaping @MainActor (String, Bool) -> Void,
-        onSettingsIssueChange: @escaping @MainActor (NotificationSettingsIssue?) -> Void = { _ in }
+        onSettingsIssueChange: @escaping @MainActor (NotificationSettingsIssue?) -> Void = { _ in },
+        dedupStore: NotificationDedupStore? = NotificationBridge.makeDefaultDedupStore()
     ) {
         self.onOpenNotification = onOpenNotification
         self.onQuickReply = onQuickReply
@@ -47,7 +49,18 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
         self.onAuthorizationDenied = onAuthorizationDenied
         self.onDeliveryStatus = onDeliveryStatus
         self.onSettingsIssueChange = onSettingsIssueChange
+        self.dedupStore = dedupStore
+        self.unreadGate = UnreadNotificationGate(persistentStore: dedupStore)
         super.init()
+    }
+
+    private static func makeDefaultDedupStore() -> NotificationDedupStore {
+        if let customPath = ProcessInfo.processInfo.environment["GVMULTICHAT_DEDUP_STORE_PATH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !customPath.isEmpty {
+            return NotificationDedupStore(storageURL: URL(fileURLWithPath: customPath))
+        }
+        return NotificationDedupStore()
     }
 
     func configure() {
@@ -98,6 +111,14 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
 
     func resetAccountMonitor(accountID: UUID, clearHistory: Bool = true) {
         unreadGate.reset(for: accountID, clearHistory: clearHistory)
+    }
+
+    func recordBaselineSeen(accountID: UUID, items: [BaselineSeenItem]) {
+        unreadGate.recordBaselineSeen(accountID: accountID, items: items)
+    }
+
+    func flushDedupStore() {
+        dedupStore?.flush()
     }
 
     func isPastSettleWindow(for accountID: UUID) -> Bool {
@@ -307,6 +328,11 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
             content.subtitle = formatted.subtitle
         }
         content.body = formatted.body
+        content.threadIdentifier = NotificationContentFormatter.threadIdentifier(
+            accountID: account.id,
+            conversationKey: payload.conversationId ?? payload.conversationHref,
+            senderTitle: rawTitle
+        )
         content.sound = .default
         content.interruptionLevel = .active
         content.relevanceScore = 1.0
@@ -462,6 +488,11 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
             content.subtitle = formatted.subtitle
         }
         content.body = formatted.body
+        content.threadIdentifier = NotificationContentFormatter.threadIdentifier(
+            accountID: account.id,
+            conversationKey: payload.conversationId ?? payload.conversationHref,
+            senderTitle: title
+        )
         content.sound = .default
         content.interruptionLevel = .active
         content.relevanceScore = 1.0
@@ -521,6 +552,7 @@ final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
                         "title": content.title,
                         "subtitle": content.subtitle,
                         "body": content.body,
+                        "threadIdentifier": content.threadIdentifier,
                         "accountID": (content.userInfo[NotificationPayload.UserInfoKey.accountID] as? String) ?? "",
                         "conversationHref": (content.userInfo[NotificationPayload.UserInfoKey.conversationHref] as? String) ?? "",
                         "conversationId": (content.userInfo[NotificationPayload.UserInfoKey.conversationId] as? String) ?? "",

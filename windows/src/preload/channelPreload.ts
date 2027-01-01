@@ -656,7 +656,16 @@ const AUTH_EXACT_HOSTS = new Set([
   'passport-va.tiktokv.com',
   'accounts.shopee.vn',
   'id.shopee.vn',
-  'auth.lazada.vn'
+  'auth.lazada.vn',
+  'recaptcha.net',
+  'www.recaptcha.net',
+  'hcaptcha.com',
+  'js.hcaptcha.com',
+  'newassets.hcaptcha.com',
+  'challenges.cloudflare.com',
+  'arkoselabs.com',
+  'client-api.arkoselabs.com',
+  'funcaptcha.com'
 ]);
 
 function isAuthOrLoginContext(): boolean {

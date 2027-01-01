@@ -109,10 +109,28 @@ export function evaluateQuickReplySafety(
     };
   }
 
+  const expectedTokens = expectedLabel.split(/[^a-z0-9\u00C0-\u024F\u1E00-\u1EFF]+/i).filter(Boolean);
+  const activeTokens = activeLabel.split(/[^a-z0-9\u00C0-\u024F\u1E00-\u1EFF]+/i).filter(Boolean);
+  const hasContiguousTokens = (needle: string[], haystack: string[]): boolean => {
+    if (needle.length === 0 || needle.length > haystack.length) return false;
+    for (let start = 0; start <= haystack.length - needle.length; start += 1) {
+      let ok = true;
+      for (let k = 0; k < needle.length; k += 1) {
+        if (haystack[start + k] !== needle[k]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return true;
+    }
+    return false;
+  };
+  const shorterTokens = expectedTokens.length <= activeTokens.length ? expectedTokens : activeTokens;
+  const longerTokens = expectedTokens.length <= activeTokens.length ? activeTokens : expectedTokens;
+  const shorterChars = Math.min(expectedLabel.length, activeLabel.length);
   const matches =
     activeLabel === expectedLabel ||
-    activeLabel.includes(expectedLabel) ||
-    expectedLabel.includes(activeLabel);
+    ((shorterTokens.length >= 2 || shorterChars >= 5) && hasContiguousTokens(shorterTokens, longerTokens));
 
   if (!matches) {
     return {

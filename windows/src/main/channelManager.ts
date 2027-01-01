@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   BrowserWindow,
+  Menu,
   WebContentsView,
   app,
   dialog,
@@ -1051,7 +1052,12 @@ export class ChannelManager {
       if (permission === 'storage-access' || permission === 'top-level-storage-access') {
         return isStorageAccessAllowedOrigin(requestingOrigin, account);
       }
-      if (permission === 'notifications' || permission === 'fullscreen' || permission === 'mediaKeySystem') {
+      if (
+        permission === 'notifications' ||
+        permission === 'fullscreen' ||
+        permission === 'mediaKeySystem' ||
+        permission === 'clipboard-sanitized-write'
+      ) {
         return isTrustedChannelOrigin(requestingOrigin, account);
       }
       if (permission === 'media') {
@@ -1148,6 +1154,32 @@ export class ChannelManager {
     wc.on('page-title-updated', (_event, title) => {
       emitNav({ title });
       this.updateUnreadForAccount(accountId, title, this.domCounts.get(accountId) ?? 0);
+    });
+
+    wc.on('context-menu', (_event, params) => {
+      const template: Electron.MenuItemConstructorOptions[] = [];
+      if (params.selectionText) {
+        template.push({ role: 'copy' });
+      }
+      if (params.isEditable) {
+        if (params.selectionText) {
+          template.push({ role: 'cut' });
+        }
+        template.push({ role: 'paste' }, { role: 'selectAll' });
+      }
+      if (params.mediaType === 'image' && params.hasImageContents) {
+        if (template.length > 0) template.push({ type: 'separator' });
+        template.push({
+          label: 'Copy Image',
+          click: () => wc.copyImageAt(params.x, params.y)
+        });
+      }
+      if (template.length === 0) {
+        return;
+      }
+      const win = this.callbacks.getMainWindow();
+      const menu = Menu.buildFromTemplate(template);
+      menu.popup({ window: win && !win.isDestroyed() ? win : undefined });
     });
 
     wc.on('did-start-loading', () => {

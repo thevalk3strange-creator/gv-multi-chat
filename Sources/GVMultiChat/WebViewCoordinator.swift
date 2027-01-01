@@ -480,6 +480,8 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     private let onUnreadSignal: (UUID, String?, Int) -> Void
     private let onWebNotification: (UUID, WebNotificationSignal) -> Void
     private let onDomIncomingMessage: (UUID, IncomingDomMessageSignal) -> Void
+    private let onBaselineSeen: (UUID, [BaselineSeenItem]) -> Void
+    private let onClipboardWrite: (UUID, ClipboardWritePayload) -> Void
     private let onOpenPopup: (UUID, WKWebView, CGSize) -> Void
     private let onStatusMessage: (String, Bool) -> Void
     private let onNavigationStateChange: (UUID, WebNavigationState) -> Void
@@ -499,6 +501,8 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         onUnreadSignal: @escaping (UUID, String?, Int) -> Void,
         onWebNotification: @escaping (UUID, WebNotificationSignal) -> Void,
         onDomIncomingMessage: @escaping (UUID, IncomingDomMessageSignal) -> Void,
+        onBaselineSeen: @escaping (UUID, [BaselineSeenItem]) -> Void = { _, _ in },
+        onClipboardWrite: @escaping (UUID, ClipboardWritePayload) -> Void = { _, _ in },
         onOpenPopup: @escaping (UUID, WKWebView, CGSize) -> Void,
         onStatusMessage: @escaping (String, Bool) -> Void,
         onNavigationStateChange: @escaping (UUID, WebNavigationState) -> Void,
@@ -510,6 +514,8 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         self.onUnreadSignal = onUnreadSignal
         self.onWebNotification = onWebNotification
         self.onDomIncomingMessage = onDomIncomingMessage
+        self.onBaselineSeen = onBaselineSeen
+        self.onClipboardWrite = onClipboardWrite
         self.onOpenPopup = onOpenPopup
         self.onStatusMessage = onStatusMessage
         self.onNavigationStateChange = onNavigationStateChange
@@ -630,6 +636,36 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
                     conversationId: conversationId
                 )
             )
+        case "baselineSeen":
+            guard message.frameInfo.isMainFrame,
+                  let rawItems = dict["items"] as? [[String: Any]],
+                  !rawItems.isEmpty else {
+                return
+            }
+            let parsed: [BaselineSeenItem] = rawItems.prefix(40).compactMap { item in
+                let sender = (item["sender"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !sender.isEmpty else { return nil }
+                let body = (item["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let convKey = item["conversationKey"] as? String
+                return BaselineSeenItem(sender: sender, body: body, conversationKey: convKey)
+            }
+            if !parsed.isEmpty {
+                onBaselineSeen(accountID, parsed)
+            }
+        case "clipboardWrite":
+            // Security boundary: reject clipboard writes from untrusted third-party subframes.
+            if !message.frameInfo.isMainFrame {
+                guard let account = accountProvider(),
+                      NavigationPolicyRouter.isTrustedChannelOrigin(
+                          host: message.frameInfo.securityOrigin.host,
+                          for: account
+                      ) else {
+                    return
+                }
+            }
+            if let payload = ClipboardWritePayload(bridgeDictionary: dict) {
+                onClipboardWrite(accountID, payload)
+            }
         default:
             break
         }
