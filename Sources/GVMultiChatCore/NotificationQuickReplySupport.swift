@@ -56,6 +56,20 @@ public struct WebNotificationSignal: Equatable, Sendable {
     }
 }
 
+/// Lightweight signal representing an already-existing or scroll-revealed unread row
+/// so native `NotificationDedupStore` remembers it across app restarts without notifying.
+public struct BaselineSeenItem: Equatable, Sendable {
+    public let sender: String
+    public let body: String
+    public let conversationKey: String?
+
+    public init(sender: String, body: String, conversationKey: String? = nil) {
+        self.sender = sender
+        self.body = body
+        self.conversationKey = NotificationPayload.normalizedOptional(conversationKey)
+    }
+}
+
 /// Signal emitted by the realtime DOM conversation-list observer when a new unread message arrives
 /// (including when `window.Notification` is skipped by the web app or total unread is capped at `99+`).
 public struct IncomingDomMessageSignal: Equatable, Sendable {
@@ -206,11 +220,17 @@ public enum NotificationContentFormatter {
         "bạn có tin nhắn mới",
         "có tin nhắn mới",
         "notification",
-        "new notification"
+        "new notification",
+        "unread",
+        "unread message",
+        "unread messages",
+        "facebook unread",
+        "messenger unread",
+        "tin nhắn chưa đọc"
     ]
 
     private static let genericCountBodyRegex = try! NSRegularExpression(
-        pattern: #"^(?:you have\s+)?\d+\s+new\s+messages?$|^(?:bạn có\s+)?\d+\s+tin nhắn mới$"#,
+        pattern: #"^(?:you have\s+)?\d+\+?\s+(?:new\s+|unread\s+)?messages?(?:\s*\(\d+\+?\s+unread\))?$|^(?:new\s+messages?\s*\(\d+\+?\s+unread\))$|^(?:bạn có\s+)?\d+\+?\s+tin nhắn (?:mới|chưa đọc)$|^(?:facebook|messenger)\s+\d*\s*unread$"#,
         options: [.caseInsensitive]
     )
 
@@ -278,6 +298,20 @@ public enum NotificationContentFormatter {
 
     public static func cleanDisplayBody(_ body: String) -> String {
         UnreadNotificationGate.cleanDisplayTimestampNoise(body)
+    }
+
+    public static func threadIdentifier(
+        accountID: UUID,
+        conversationKey: String?,
+        senderTitle: String
+    ) -> String {
+        let normalizedKey = NotificationPayload.normalizedOptional(conversationKey)?
+            .precomposedStringWithCanonicalMapping
+            .lowercased()
+        let senderPart = ConversationMatcher.normalizeText(senderTitle)
+        let threadScope = normalizedKey ?? (senderPart.isEmpty ? "account" : senderPart)
+        let hashHex = stableFNV128Hex("\(accountID.uuidString)\u{1F}\(threadScope)")
+        return "gvmc-thread-\(accountID.uuidString)-\(hashHex)"
     }
 
     public static func deterministicRequestIdentifier(
@@ -540,6 +574,7 @@ public struct UnreadNotificationGate: Sendable {
         options: [.caseInsensitive]
     )
 
+    private let persistentStore: NotificationDedupStore?
     private var monitorStartedAt: [UUID: Date] = [:]
     private var explicitConvHistory = SnippetHistoryIndex()
     private var senderHistory = SnippetHistoryIndex()
@@ -557,7 +592,8 @@ public struct UnreadNotificationGate: Sendable {
         maxSnippetsPerConversation: Int = 25,
         maxTrackedConversations: Int = 300,
         conversationBurstLimit: Int = 4,
-        conversationBurstWindow: TimeInterval = 15.0
+        conversationBurstWindow: TimeInterval = 15.0,
+        persistentStore: NotificationDedupStore? = nil
     ) {
         self.settleInterval = settleInterval
         self.webDedupInterval = webDedupInterval
@@ -567,6 +603,7 @@ public struct UnreadNotificationGate: Sendable {
         self.maxTrackedConversations = max(1, maxTrackedConversations)
         self.conversationBurstLimit = max(1, conversationBurstLimit)
         self.conversationBurstWindow = max(0, conversationBurstWindow)
+        self.persistentStore = persistentStore
     }
 
     public mutating func markMonitorStarted(for accountID: UUID, at now: Date = Date()) {
@@ -585,10 +622,53 @@ public struct UnreadNotificationGate: Sendable {
             senderHistory.removeAll(for: accountID)
             withoutExplicitConvHistory.removeAll(for: accountID)
             recentBurstTimestamps = recentBurstTimestamps.filter { $0.key.accountID != accountID }
+            persistentStore?.removeAccount(accountID)
         } else {
-            // Preserve session-persistent notified snippet history across page reloads;
+            // Preserve session-persistent and disk-persisted notified snippet history across reloads;
             // only re-arm the startup settle window for unread-delta fallback.
             monitorStartedAt[accountID] = now
+        }
+    }
+
+    /// Records baseline/scroll-revealed messages as already seen in memory and in the persistent
+    /// cross-restart dedup store so scrolling, tab switching, reloading, or restarting never
+    /// triggers notifications for old messages.
+    public mutating func recordBaselineSeen(
+        accountID: UUID,
+        items: [BaselineSeenItem],
+        at now: Date = Date()
+    ) {
+        guard !items.isEmpty else { return }
+        for item in items {
+            guard let descriptor = Self.dedupDescriptor(
+                senderOrTitle: item.sender,
+                body: item.body,
+                conversationKey: item.conversationKey
+            ) else {
+                continue
+            }
+            for variant in descriptor.senderVariants {
+                let senderKey = AccountKey(accountID: accountID, key: variant)
+                senderHistory.record(
+                    descriptor.normalizedBody,
+                    for: senderKey,
+                    maxSnippetsPerConversation: maxSnippetsPerConversation,
+                    maxTrackedConversations: maxTrackedConversations
+                )
+            }
+            if let convKey = descriptor.explicitConvKey {
+                let explicitKey = AccountKey(accountID: accountID, key: convKey)
+                explicitConvHistory.record(
+                    descriptor.normalizedBody,
+                    for: explicitKey,
+                    maxSnippetsPerConversation: maxSnippetsPerConversation,
+                    maxTrackedConversations: maxTrackedConversations
+                )
+            }
+            if let persistentStore {
+                let spec = NotificationDedupStore.watermarkSpec(accountID: accountID, descriptor: descriptor)
+                persistentStore.recordWatermark(scopeKeys: spec.scopeKeys, bodyHash: spec.bodyHash, now: now)
+            }
         }
     }
 
@@ -687,6 +767,33 @@ public struct UnreadNotificationGate: Sendable {
             return false
         }
 
+        // Cross-restart persistent watermark check: suppress unchanged latest message per conversation
+        // across restarts while still allowing future distinct messages or subsequent repeats after new messages.
+        let watermarkSpec = persistentStore != nil
+            ? NotificationDedupStore.watermarkSpec(accountID: accountID, descriptor: descriptor)
+            : nil
+        if let persistentStore,
+           let spec = watermarkSpec,
+           persistentStore.matchesLatestWatermark(scopeKeys: spec.scopeKeys, bodyHash: spec.bodyHash, now: now) {
+            for variant in descriptor.senderVariants {
+                senderHistory.record(
+                    descriptor.normalizedBody,
+                    for: AccountKey(accountID: accountID, key: variant),
+                    maxSnippetsPerConversation: maxSnippetsPerConversation,
+                    maxTrackedConversations: maxTrackedConversations
+                )
+            }
+            if let convKey = descriptor.explicitConvKey {
+                explicitConvHistory.record(
+                    descriptor.normalizedBody,
+                    for: AccountKey(accountID: accountID, key: convKey),
+                    maxSnippetsPerConversation: maxSnippetsPerConversation,
+                    maxTrackedConversations: maxTrackedConversations
+                )
+            }
+            return false
+        }
+
         if let convKey = descriptor.explicitConvKey {
             let explicitKey = AccountKey(accountID: accountID, key: convKey)
             if explicitConvHistory.contains(descriptor.normalizedBody, for: explicitKey) {
@@ -756,6 +863,10 @@ public struct UnreadNotificationGate: Sendable {
                 maxSnippetsPerConversation: maxSnippetsPerConversation,
                 maxTrackedConversations: maxTrackedConversations
             )
+        }
+
+        if let spec = watermarkSpec {
+            persistentStore?.recordWatermark(scopeKeys: spec.scopeKeys, bodyHash: spec.bodyHash, now: now)
         }
 
         var updatedBurst = activeBurstTimestamps
@@ -1241,14 +1352,15 @@ public enum ConversationMatcher {
             return false
         }
 
-        // Allow contiguous token-sequence containment only when the shorter candidate has >= 3 chars
-        // so short names like "An" never match "Andy".
+        // Allow contiguous token-sequence containment only when the shorter candidate has
+        // >= 2 tokens (e.g. "Trần Bảo" in "Trần Bảo · Active now") or >= 5 chars (preventing
+        // common short single-word names like "An", "Anh", "Minh", "Nam" from matching longer names).
         let (shorterTokens, longerTokens, shorterCharCount) =
             observedTokens.count <= senderTokens.count
             ? (observedTokens, senderTokens, observed.count)
             : (senderTokens, observedTokens, sender.count)
 
-        guard shorterCharCount >= 3 else {
+        guard shorterTokens.count >= 2 || shorterCharCount >= 5 else {
             return false
         }
 
@@ -1490,7 +1602,20 @@ public enum QuickReplyScriptBuilder {
           }
 
           var siteHeaderSelectors = {
-            zalo: ['#header .header-title', '[data-id="div_Header_Title"]', '.chat-header .title', 'header .truncate', 'header h1', 'header h2'],
+            zalo: [
+              '#header .header-title',
+              '[data-id="div_Header_Title"]',
+              '[data-id*="Header_Title" i]',
+              '.header-title',
+              '[class*="header-title"]',
+              '.chat-header .title',
+              '[class*="chat-header"] [class*="title"]',
+              '#header .truncate',
+              '#header [class*="title"]',
+              'header .truncate',
+              'header h1',
+              'header h2'
+            ],
             zaloOA: ['.conv-header .name', '.chat-header .name', '.header-title', 'header h1', 'header h2'],
             messenger: [
               '[role="main"] header [role="heading"]',
@@ -1862,7 +1987,34 @@ public enum QuickReplyScriptBuilder {
         document.execCommand('insertText', false, replyText);
       } catch (_) {}
 
-      // 2. Fallback to synthetic beforeinput for editors ignoring execCommand.
+      // 2. Fallback to DataTransfer paste/beforeinput for modern Lexical (Messenger) & DraftJS editors
+      //    when the WebView is in the background and execCommand('insertText') is ignored.
+      if (readComposerText(composer).trim().length === 0) {
+        try {
+          if (typeof DataTransfer === 'function') {
+            var dt = new DataTransfer();
+            dt.setData('text/plain', replyText);
+            if (typeof InputEvent === 'function') {
+              composer.dispatchEvent(new InputEvent('beforeinput', {
+                bubbles: true,
+                cancelable: true,
+                inputType: 'insertFromPaste',
+                data: replyText,
+                dataTransfer: dt
+              }));
+            }
+            if (readComposerText(composer).trim().length === 0 && typeof ClipboardEvent === 'function') {
+              composer.dispatchEvent(new ClipboardEvent('paste', {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: dt
+              }));
+            }
+          }
+        } catch (_) {}
+      }
+
+      // 3. Fallback to synthetic beforeinput('insertText') for editors ignoring execCommand & DataTransfer.
       if (readComposerText(composer).trim().length === 0) {
         try {
           composer.dispatchEvent(new InputEvent('beforeinput', {
@@ -1874,7 +2026,7 @@ public enum QuickReplyScriptBuilder {
         } catch (_) {}
       }
 
-      // 3. Final fallback: set textContent and notify via InputEvent.
+      // 4. Final fallback: set textContent and notify via InputEvent.
       if (readComposerText(composer).trim().length === 0) {
         composer.textContent = replyText;
         try {
@@ -1897,7 +2049,16 @@ public enum QuickReplyScriptBuilder {
     }
 
     var siteSendSelectors = {
-      zalo: ['[data-id="btn_Send_Msg"]', '.send-msg-btn', 'button[title*="Gửi" i]', 'button[title*="Send" i]'],
+      zalo: [
+        '[data-id="btn_Send_Msg"]',
+        '.send-msg-btn',
+        '[data-translate-title*="STR_SEND" i]',
+        'div[title*="Gửi" i]',
+        'div[title*="Send" i]',
+        '[role="button"][aria-label*="Gửi" i]',
+        'button[title*="Gửi" i]',
+        'button[title*="Send" i]'
+      ],
       zaloOA: ['button[type="submit"]', 'button[aria-label*="Gửi" i]', 'button[aria-label*="Send" i]'],
       messenger: [
         '[role="main"] div[aria-label*="Press enter to send" i][role="button"]',

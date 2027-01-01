@@ -124,7 +124,16 @@ public enum WebViewScripts {
             'passport-va.tiktokv.com': true,
             'accounts.shopee.vn': true,
             'id.shopee.vn': true,
-            'auth.lazada.vn': true
+            'auth.lazada.vn': true,
+            'recaptcha.net': true,
+            'www.recaptcha.net': true,
+            'hcaptcha.com': true,
+            'js.hcaptcha.com': true,
+            'newassets.hcaptcha.com': true,
+            'challenges.cloudflare.com': true,
+            'arkoselabs.com': true,
+            'client-api.arkoselabs.com': true,
+            'funcaptcha.com': true
           };
           if (authExactHosts[host] || host.slice(-10) === '.fbsbx.com') {
             return true;
@@ -821,9 +830,9 @@ public enum WebViewScripts {
         try {
           var originalPermissionsQuery = navigator.permissions.query.bind(navigator.permissions);
           navigator.permissions.query = function (descriptor) {
-            if (descriptor && descriptor.name === 'notifications') {
+            if (descriptor && (descriptor.name === 'notifications' || descriptor.name === 'clipboard-write')) {
               return Promise.resolve({
-                name: 'notifications',
+                name: descriptor.name,
                 state: 'granted',
                 status: 'granted',
                 onchange: null,
@@ -835,6 +844,435 @@ public enum WebViewScripts {
             return originalPermissionsQuery(descriptor);
           };
         } catch (_) {}
+      }
+
+      // Native macOS System Clipboard Bridge (ensures Zalo "Sao chép" button, custom right-click
+      // "Copy" menus, async navigator.clipboard.writeText/write, and execCommand('copy') reliably
+      // write text/HTML/image to NSPasteboard.general without exposing webkit.messageHandlers).
+      if (!window.__gvMultiChatClipboardBridged) {
+        window.__gvMultiChatClipboardBridged = true;
+        var lastClipboardGestureAt = 0;
+        var activeCopyCapture = null;
+        var MAX_CLIP_TEXT = 2000000;
+        var MAX_CLIP_HTML = 4000000;
+        var MAX_CLIP_IMG_BYTES = 15000000;
+
+        function markClipboardGesture() {
+          lastClipboardGestureAt = Date.now();
+        }
+
+        try {
+          var gestureEvents = ['pointerdown', 'mousedown', 'mouseup', 'click', 'contextmenu', 'keydown'];
+          for (var g = 0; g < gestureEvents.length; g++) {
+            window.addEventListener(gestureEvents[g], markClipboardGesture, true);
+          }
+        } catch (_) {}
+
+        function hasRecentClipboardGesture() {
+          return lastClipboardGestureAt > 0 && (Date.now() - lastClipboardGestureAt) <= 6000;
+        }
+
+        function relayClipboardToClient(payload) {
+          if (!payload) return false;
+          var hasText = typeof payload.text === 'string' && payload.text.length > 0;
+          var hasHtml = typeof payload.html === 'string' && payload.html.length > 0;
+          var hasImg = typeof payload.imageBase64 === 'string' && payload.imageBase64.length > 0;
+          if (!hasText && !hasHtml && !hasImg) return false;
+          try {
+            var root = document.documentElement;
+            if (!root || typeof root.setAttribute !== 'function') return false;
+            var body = {
+              type: 'clipboardWrite',
+              source: payload.source || 'bridge'
+            };
+            if (hasText) body.text = payload.text.slice(0, MAX_CLIP_TEXT);
+            if (hasHtml) body.html = payload.html.slice(0, MAX_CLIP_HTML);
+            if (hasImg) {
+              body.imageBase64 = payload.imageBase64;
+              if (payload.imageMime) body.imageMime = String(payload.imageMime);
+            }
+            root.setAttribute('data-gvmc-clipboard-relay', JSON.stringify(body));
+            window.dispatchEvent(new Event('__gvmc_clipboard_write__'));
+            return true;
+          } catch (_) {
+            return false;
+          }
+        }
+
+        function getActiveSelectedText() {
+          try {
+            var active = document.activeElement;
+            if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) {
+              var start = typeof active.selectionStart === 'number' ? active.selectionStart : 0;
+              var end = typeof active.selectionEnd === 'number' ? active.selectionEnd : 0;
+              if (end > start && typeof active.value === 'string') {
+                return active.value.slice(start, end);
+              }
+            }
+            if (typeof window.getSelection === 'function') {
+              var sel = window.getSelection();
+              if (sel) {
+                var str = String(sel.toString() || '');
+                if (str.length > 0) return str;
+              }
+            }
+          } catch (_) {}
+          return '';
+        }
+
+        if (typeof DataTransfer !== 'undefined' && DataTransfer.prototype &&
+            typeof DataTransfer.prototype.setData === 'function' &&
+            !DataTransfer.prototype.setData.__gvClipboardPatched) {
+          try {
+            var origSetData = DataTransfer.prototype.setData;
+            var wrappedSetData = function (format, data) {
+              if (activeCopyCapture && typeof format === 'string' && typeof data === 'string') {
+                var lowerFmt = format.toLowerCase();
+                if (lowerFmt === 'text/plain' || lowerFmt === 'text') {
+                  activeCopyCapture.text = data;
+                } else if (lowerFmt === 'text/html') {
+                  activeCopyCapture.html = data;
+                }
+              }
+              return origSetData.apply(this, arguments);
+            };
+            wrappedSetData.__gvClipboardPatched = true;
+            DataTransfer.prototype.setData = wrappedSetData;
+          } catch (_) {}
+        }
+
+        var copyEventFired = false;
+
+        function hookClipboardDataObject(cd, targetCapture) {
+          if (!cd || typeof cd.setData !== 'function' || cd.__gvSetDataHooked) return;
+          try {
+            var origCdSetData = cd.setData.bind(cd);
+            Object.defineProperty(cd, 'setData', {
+              configurable: true,
+              writable: true,
+              value: function (format, data) {
+                var capture = targetCapture || activeCopyCapture;
+                if (capture && typeof format === 'string' && typeof data === 'string') {
+                  var lowerFmt = format.toLowerCase();
+                  if (lowerFmt === 'text/plain' || lowerFmt === 'text') {
+                    capture.text = data;
+                  } else if (lowerFmt === 'text/html') {
+                    capture.html = data;
+                  }
+                }
+                return origCdSetData(format, data);
+              }
+            });
+            cd.__gvSetDataHooked = true;
+          } catch (_) {}
+        }
+
+        function handleCopyCapture(event) {
+          copyEventFired = true;
+          if (!activeCopyCapture) {
+            var capture = { text: '', html: '', relayed: false, managedByExec: false };
+            activeCopyCapture = capture;
+            // Schedule cleanup & conditional relay from capture phase so page listeners calling
+            // event.stopPropagation() can never leak activeCopyCapture or lose custom setData writes.
+            Promise.resolve().then(function () {
+              try {
+                if (activeCopyCapture === capture) {
+                  activeCopyCapture = null;
+                }
+                if (capture.relayed || capture.managedByExec) return;
+                // Only override native WebKit copy when the page wrote custom clipboardData
+                // (e.g. Zalo's custom copy handler); preserve WebKit's native rich HTML/RTF/image Cmd+C.
+                var hasCustomData = Boolean(capture.text || capture.html);
+                var defaultPrevented = Boolean(event && event.defaultPrevented);
+                if (!hasCustomData && !defaultPrevented) return;
+                if (!hasRecentClipboardGesture() && !(event && event.isTrusted)) return;
+                var text = capture.text || (defaultPrevented ? getActiveSelectedText() : '');
+                var html = capture.html || '';
+                if (text || html) {
+                  var ok = relayClipboardToClient({
+                    text: text,
+                    html: html,
+                    source: hasCustomData ? 'copy-event-custom' : 'copy-event-prevented'
+                  });
+                  if (ok) capture.relayed = true;
+                }
+              } catch (_) {}
+            });
+          }
+          if (event && event.clipboardData) {
+            hookClipboardDataObject(event.clipboardData, activeCopyCapture);
+          }
+        }
+        try {
+          window.addEventListener('copy', handleCopyCapture, true);
+        } catch (_) {}
+
+        function dispatchSyntheticCopyFallback(localCapture) {
+          try {
+            var target = (document.activeElement && document.activeElement !== document.body)
+              ? document.activeElement
+              : (document.body || document);
+            var ev = new Event('copy', { bubbles: true, cancelable: true });
+            var store = Object.create(null);
+            Object.defineProperty(ev, 'clipboardData', {
+              configurable: true,
+              value: {
+                clearData: function () {
+                  store = Object.create(null);
+                  localCapture.text = '';
+                  localCapture.html = '';
+                },
+                setData: function (fmt, val) {
+                  if (typeof fmt === 'string' && typeof val === 'string') {
+                    var lf = fmt.toLowerCase();
+                    store[lf] = val;
+                    if (lf === 'text/plain' || lf === 'text') localCapture.text = val;
+                    else if (lf === 'text/html') localCapture.html = val;
+                  }
+                },
+                getData: function (fmt) {
+                  return store[String(fmt || '').toLowerCase()] || '';
+                }
+              }
+            });
+            target.dispatchEvent(ev);
+          } catch (_) {}
+        }
+
+        if (typeof document.execCommand === 'function' && !document.execCommand.__gvClipboardPatched) {
+          try {
+            var origExecCommand = document.execCommand.bind(document);
+            var wrappedExecCommand = function (commandId, showUI, value) {
+              var cmd = commandId ? String(commandId).toLowerCase() : '';
+              if (cmd !== 'copy') {
+                return origExecCommand(commandId, showUI, value);
+              }
+              var prevCapture = activeCopyCapture;
+              var localCapture = { text: '', html: '', relayed: false, managedByExec: true };
+              activeCopyCapture = localCapture;
+              copyEventFired = false;
+              var preSelectedText = getActiveSelectedText();
+              var nativeOk = false;
+              try {
+                nativeOk = Boolean(origExecCommand(commandId, showUI, value));
+              } catch (_) {
+                nativeOk = false;
+              }
+              // When WebKit drops execCommand('copy') due to async user-gesture expiration, it does
+              // not even fire the DOM 'copy' event that libraries like copy-to-clipboard/Zalo rely on.
+              if (!copyEventFired && hasRecentClipboardGesture()) {
+                dispatchSyntheticCopyFallback(localCapture);
+              }
+              activeCopyCapture = prevCapture;
+              if (localCapture.relayed) {
+                return true;
+              }
+              var finalText = localCapture.text || preSelectedText || getActiveSelectedText();
+              var finalHtml = localCapture.html || '';
+              if ((finalText || finalHtml) && (hasRecentClipboardGesture() || nativeOk)) {
+                var relayed = relayClipboardToClient({
+                  text: finalText,
+                  html: finalHtml,
+                  source: 'execCommand-copy'
+                });
+                return nativeOk || relayed;
+              }
+              return nativeOk;
+            };
+            wrappedExecCommand.__gvClipboardPatched = true;
+            document.execCommand = wrappedExecCommand;
+          } catch (_) {}
+        }
+
+        function readBlobAsText(blob) {
+          if (!blob) return Promise.resolve('');
+          if (typeof blob === 'string') return Promise.resolve(blob);
+          if (typeof blob.text === 'function') {
+            return blob.text().catch(function () { return ''; });
+          }
+          return new Promise(function (resolve) {
+            try {
+              var reader = new FileReader();
+              reader.onload = function () { resolve(typeof reader.result === 'string' ? reader.result : ''); };
+              reader.onerror = function () { resolve(''); };
+              reader.readAsText(blob);
+            } catch (_) {
+              resolve('');
+            }
+          });
+        }
+
+        function readBlobAsDataURL(blob) {
+          if (!blob || (typeof blob.size === 'number' && blob.size > MAX_CLIP_IMG_BYTES)) {
+            return Promise.resolve('');
+          }
+          return new Promise(function (resolve) {
+            try {
+              var reader = new FileReader();
+              reader.onload = function () { resolve(typeof reader.result === 'string' ? reader.result : ''); };
+              reader.onerror = function () { resolve(''); };
+              reader.readAsDataURL(blob);
+            } catch (_) {
+              resolve('');
+            }
+          });
+        }
+
+        function extractClipboardItemsPayload(items) {
+          if (!items || typeof items.length !== 'number' || items.length === 0) {
+            return Promise.resolve(null);
+          }
+          var payload = { text: '', html: '', imageBase64: '', imageMime: '', source: 'clipboard-write' };
+          var tasks = [];
+          for (var i = 0; i < items.length && i < 4; i++) {
+            var item = items[i];
+            if (!item || !Array.isArray(item.types) || typeof item.getType !== 'function') continue;
+            for (var t = 0; t < item.types.length; t++) {
+              (function (clipItem, mimeType) {
+                var lower = String(mimeType || '').toLowerCase();
+                if (lower === 'text/plain') {
+                  tasks.push(
+                    Promise.resolve(clipItem.getType(mimeType))
+                      .then(readBlobAsText)
+                      .then(function (txt) { if (txt && !payload.text) payload.text = txt; })
+                      .catch(function () {})
+                  );
+                } else if (lower === 'text/html') {
+                  tasks.push(
+                    Promise.resolve(clipItem.getType(mimeType))
+                      .then(readBlobAsText)
+                      .then(function (h) { if (h && !payload.html) payload.html = h; })
+                      .catch(function () {})
+                  );
+                } else if (lower === 'image/png' || lower === 'image/jpeg' || lower === 'image/webp') {
+                  tasks.push(
+                    Promise.resolve(clipItem.getType(mimeType))
+                      .then(readBlobAsDataURL)
+                      .then(function (dataUrl) {
+                        if (dataUrl && !payload.imageBase64) {
+                          payload.imageBase64 = dataUrl;
+                          payload.imageMime = lower;
+                        }
+                      })
+                      .catch(function () {})
+                  );
+                }
+              })(item, item.types[t]);
+            }
+          }
+          return Promise.all(tasks).then(function () { return payload; });
+        }
+
+        function installAsyncClipboardWrappers() {
+          try {
+            var clip = navigator && navigator.clipboard;
+            var proto = (typeof Clipboard !== 'undefined' && Clipboard.prototype)
+              ? Clipboard.prototype
+              : (clip && Object.getPrototypeOf ? Object.getPrototypeOf(clip) : null);
+
+            var origWriteText = (clip && typeof clip.writeText === 'function')
+              ? clip.writeText
+              : (proto && typeof proto.writeText === 'function' ? proto.writeText : null);
+            var origWrite = (clip && typeof clip.write === 'function')
+              ? clip.write
+              : (proto && typeof proto.write === 'function' ? proto.write : null);
+
+            var wrappedWriteText = function (rawText) {
+              var textStr = rawText !== undefined && rawText !== null ? String(rawText) : '';
+              var allowedGesture = hasRecentClipboardGesture();
+              var relayed = allowedGesture && textStr.length > 0
+                ? relayClipboardToClient({ text: textStr, source: 'clipboard-writeText' })
+                : false;
+              if (origWriteText) {
+                try {
+                  return Promise.resolve(origWriteText.call(this, textStr)).catch(function (err) {
+                    if (relayed) return undefined;
+                    throw err;
+                  });
+                } catch (syncErr) {
+                  if (relayed) return Promise.resolve();
+                  return Promise.reject(syncErr);
+                }
+              }
+              return relayed ? Promise.resolve() : Promise.reject(new Error('Clipboard write unavailable'));
+            };
+            wrappedWriteText.__gvClipboardPatched = true;
+
+            var wrappedWrite = function (items) {
+              var selfClip = this;
+              var allowedGesture = hasRecentClipboardGesture();
+              function relayFromItems() {
+                if (!allowedGesture) return Promise.resolve(false);
+                return extractClipboardItemsPayload(items).then(function (payload) {
+                  return payload ? relayClipboardToClient(payload) : false;
+                }).catch(function () { return false; });
+              }
+
+              if (origWrite) {
+                var nativePromise;
+                try {
+                  nativePromise = Promise.resolve(origWrite.call(selfClip, items));
+                } catch (syncErr) {
+                  nativePromise = Promise.reject(syncErr);
+                }
+                return nativePromise.catch(function (err) {
+                  // Only fall back to native NSPasteboard relay if WebKit rejected clipboard.write
+                  // (preserves WebKit's native rich MIME types whenever it succeeds).
+                  return relayFromItems().then(function (relayed) {
+                    if (relayed) return undefined;
+                    throw err;
+                  });
+                });
+              }
+              return relayFromItems().then(function (relayed) {
+                if (relayed) return undefined;
+                throw new Error('Clipboard write unavailable');
+              });
+            };
+            wrappedWrite.__gvClipboardPatched = true;
+
+            if (proto && (!proto.writeText || !proto.writeText.__gvClipboardPatched)) {
+              try {
+                Object.defineProperty(proto, 'writeText', {
+                  configurable: true,
+                  writable: true,
+                  value: wrappedWriteText
+                });
+              } catch (_) {}
+            }
+            if (proto && (!proto.write || !proto.write.__gvClipboardPatched)) {
+              try {
+                Object.defineProperty(proto, 'write', {
+                  configurable: true,
+                  writable: true,
+                  value: wrappedWrite
+                });
+              } catch (_) {}
+            }
+            if (clip) {
+              if (!clip.writeText || !clip.writeText.__gvClipboardPatched) {
+                try {
+                  Object.defineProperty(clip, 'writeText', {
+                    configurable: true,
+                    writable: true,
+                    value: wrappedWriteText
+                  });
+                } catch (_) {}
+              }
+              if (!clip.write || !clip.write.__gvClipboardPatched) {
+                try {
+                  Object.defineProperty(clip, 'write', {
+                    configurable: true,
+                    writable: true,
+                    value: wrappedWrite
+                  });
+                } catch (_) {}
+              }
+            }
+          } catch (_) {}
+        }
+
+        installAsyncClipboardWrappers();
       }
     """# + "\n" + backgroundMediaControllerJS + "\n})();"
 
@@ -961,12 +1399,34 @@ public enum WebViewScripts {
         return false;
       }
 
+      function isFacebookNonMessagePage() {
+        try {
+          var host = String((window.location && window.location.hostname) || '').toLowerCase();
+          var path = String((window.location && window.location.pathname) || '').toLowerCase();
+          if (host === 'facebook.com' || host.slice(-13) === '.facebook.com' ||
+              host === 'fb.com' || host.slice(-7) === '.fb.com') {
+            if (/^\/(?:messages|e2ee\/t|t)(?:\/|$)/.test(path)) {
+              return false;
+            }
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      }
+
       function collectCandidateRows(explicitTemplate) {
         if (typeof document.querySelectorAll !== 'function') return [];
         var template = resolveTemplate(explicitTemplate);
+        // Never scrape News Feed, Stories ("Create story"), Reels, or Groups on facebook.com outside /messages.
+        if ((template === 'facebook' || isFacebookNonMessagePage()) && isFacebookNonMessagePage()) {
+          return [];
+        }
         var selectors = siteRowSelectors[template] || [];
         var rows = [];
         var seen = typeof Set !== 'undefined' ? new Set() : null;
+        var hasDedicatedMessengerSidebar = (template === 'messenger' || template === 'facebook') && Boolean(
+          document.querySelector('[role="navigation"] [role="grid"], [aria-label*="Chats" i], [aria-label*="Đoạn chat" i], [aria-label*="Tin nhắn" i]')
+        );
 
         function pushFrom(selectorList) {
           for (var i = 0; i < selectorList.length && rows.length < 30; i++) {
@@ -977,8 +1437,12 @@ public enum WebViewScripts {
               if (row.closest && (
                 row.closest('[role="log"]') ||
                 row.closest('[aria-label*="Messages in conversation" i]') ||
+                row.closest('[aria-label*="Tin nhắn trong cuộc trò chuyện" i]') ||
+                row.closest('[aria-label*="Stories" i]') ||
+                row.closest('[aria-label*="Tin của" i]') ||
                 row.closest('[class*="message-list" i]') ||
-                row.closest('[data-testid*="message-container" i]')
+                row.closest('[data-testid*="message-container" i]') ||
+                (hasDedicatedMessengerSidebar && row.closest('[role="main"]') && !row.closest('[role="navigation"]'))
               )) {
                 continue;
               }
@@ -995,7 +1459,7 @@ public enum WebViewScripts {
         if (selectors.length > 0) {
           pushFrom(selectors);
         }
-        if (rows.length === 0) {
+        if (rows.length === 0 && template !== 'facebook') {
           pushFrom(genericRowSelectors);
         }
         return rows;
@@ -1171,21 +1635,26 @@ public enum WebViewScripts {
           var indicators = row.querySelectorAll(
             '[data-unread-count], [data-unread], .unread-count, .badge-unread, .conv-unread, .unread-dot, .dialog-subtitle-badge, .ant-badge-count, [class*="unread" i], [class*="badge" i], [aria-label*="unread" i], [aria-label*="chưa đọc" i], [aria-label*="Mark as read" i], [aria-label*="Đánh dấu là đã đọc" i]'
           );
-          for (var i = 0; i < indicators.length && i < 12; i++) {
+          for (var i = 0; i < indicators.length && i < 16; i++) {
             var ind = indicators[i];
-            if (!isVisualNodeVisible(ind)) continue;
+            var indLabel = ind.getAttribute ? (ind.getAttribute('aria-label') || '') : '';
+            var indClass = getClassString(ind);
+            var isSrOrHoverUnread = /(\bunread\b|chưa đọc|mark as read|đánh dấu là đã đọc)/i.test(indLabel);
+            if (!isSrOrHoverUnread && !isVisualNodeVisible(ind)) continue;
+            if (isSrOrHoverUnread && typeof window.getComputedStyle === 'function') {
+              var indStyle = window.getComputedStyle(ind);
+              if (indStyle && (indStyle.display === 'none' || indStyle.visibility === 'hidden')) continue;
+            }
             var indCount = extractNumericBadge(
               ind.getAttribute('data-unread-count') || ind.getAttribute('data-unread') || ind.textContent
             );
-            var indLabel = ind.getAttribute('aria-label') || '';
-            var indClass = getClassString(ind);
             if (indCount > 0) {
               explicitUnread = true;
               badgeText = String(indCount);
               break;
             }
             if (/\bunread\b/i.test(indClass) ||
-                /(\bunread\b|chưa đọc|mark as read|đánh dấu là đã đọc)/i.test(indLabel) ||
+                isSrOrHoverUnread ||
                 ind.getAttribute('data-unread') === 'true') {
               explicitUnread = true;
               if (!badgeText) badgeText = extractBadgeFromLabel(indLabel);
@@ -1195,6 +1664,33 @@ public enum WebViewScripts {
 
         if (explicitUnread) {
           return { isUnread: true, badgeText: badgeText };
+        }
+
+        // Check Messenger's blue unread indicator dot (small circular 4-16px dot with blue bg)
+        if (!isRowSelected(row) && typeof window.getComputedStyle === 'function' && row.querySelectorAll) {
+          var tplNow = resolveTemplate();
+          if (tplNow === 'messenger' || tplNow === 'facebook') {
+            var dotCandidates = row.querySelectorAll('span, div');
+            for (var d = 0; d < dotCandidates.length && d < 32; d++) {
+              var dotEl = dotCandidates[d];
+              if (dotEl.textContent && dotEl.textContent.trim().length > 0) continue;
+              if (typeof dotEl.getBoundingClientRect !== 'function') continue;
+              var dr = dotEl.getBoundingClientRect();
+              if (!dr || dr.width < 4 || dr.width > 16 || dr.height < 4 || dr.height > 16) continue;
+              if (Math.abs(dr.width - dr.height) > 3) continue;
+              var dStyle = window.getComputedStyle(dotEl);
+              if (!dStyle || dStyle.display === 'none' || dStyle.visibility === 'hidden' || dStyle.opacity === '0') continue;
+              var bgColor = dStyle.backgroundColor || '';
+              var bm = bgColor.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+              if (bm) {
+                var br = parseInt(bm[1], 10), bg = parseInt(bm[2], 10), bb = parseInt(bm[3], 10);
+                // Messenger blue dot (e.g. #0084ff, #0866ff, #1877f2, #0099ff)
+                if (bb >= 200 && br <= 80 && bg >= 80 && bg <= 175) {
+                  return { isUnread: true, badgeText: '' };
+                }
+              }
+            }
+          }
         }
 
         // Bold-snippet heuristic (Messenger/Instagram/Lark/Pancake often mark unread threads
@@ -1239,10 +1735,25 @@ public enum WebViewScripts {
         return { isUnread: false, badgeText: '' };
       }
 
+      function extractInlineEmojiAlt(imgEl) {
+        if (!imgEl || !imgEl.getAttribute) return '';
+        var alt = String(imgEl.getAttribute('alt') || '').trim();
+        if (!alt || alt.length > 16) return '';
+        if (/(profile|avatar|picture|ảnh đại diện|hình đại diện)/i.test(alt)) return '';
+        if (typeof imgEl.getBoundingClientRect === 'function') {
+          var r = imgEl.getBoundingClientRect();
+          if (r && (r.width > 36 || r.height > 36)) return '';
+        }
+        return alt;
+      }
+
       function isNoiseElement(el) {
         if (!el || el.nodeType !== 1) return false;
         var tag = el.tagName ? String(el.tagName).toLowerCase() : '';
-        if (tag === 'time' || tag === 'button' || tag === 'svg' || tag === 'img') return true;
+        if (tag === 'img') {
+          return !extractInlineEmojiAlt(el);
+        }
+        if (tag === 'time' || tag === 'button' || tag === 'svg') return true;
         if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return true;
         if (el.getAttribute && el.getAttribute('role') === 'button') return true;
         var cls = getClassString(el);
@@ -1254,6 +1765,10 @@ public enum WebViewScripts {
 
       function isLeafNoiseTextElement(el) {
         if (!el || el.nodeType !== 1) return false;
+        var tag = el.tagName ? String(el.tagName).toLowerCase() : '';
+        if (tag === 'img') {
+          return !extractInlineEmojiAlt(el);
+        }
         if (el.childNodes && el.childNodes.length) {
           for (var i = 0; i < el.childNodes.length; i++) {
             var ch = el.childNodes[i];
@@ -1279,6 +1794,12 @@ public enum WebViewScripts {
             return;
           }
           if (node.nodeType !== 1) return;
+          var tag = node.tagName ? String(node.tagName).toLowerCase() : '';
+          if (tag === 'img') {
+            var emojiAlt = extractInlineEmojiAlt(node);
+            if (emojiAlt) parts.push(emojiAlt);
+            return;
+          }
           if (node !== el && (isNoiseElement(node) || isLeafNoiseTextElement(node))) return;
           if (node.childNodes && node.childNodes.length) {
             for (var i = 0; i < node.childNodes.length; i++) {
@@ -1350,6 +1871,11 @@ public enum WebViewScripts {
           }
           if (node.nodeType !== 1) return;
           var tag = node.tagName ? String(node.tagName).toLowerCase() : '';
+          if (tag === 'img') {
+            var emojiAlt = extractInlineEmojiAlt(node);
+            if (emojiAlt) currentLine += emojiAlt;
+            return;
+          }
           if (tag === 'br' || tag === 'hr') {
             flushLine();
             return;
@@ -1499,7 +2025,8 @@ public enum WebViewScripts {
         sender = cleanTrailingTimestamp(sender).slice(0, 120).trim();
         snippet = cleanTrailingTimestamp(snippet).slice(0, 240).trim();
 
-        if (!sender || isTimestampOrNoise(sender) || /^(new chat|search|tìm kiếm|tin nhắn mới)$/i.test(sender)) {
+        if (!sender || isTimestampOrNoise(sender) ||
+            /^(new chat|search|tìm kiếm|tin nhắn mới|create story|tạo tin|your story|tin của bạn|stories|reels|thước phim|watch|marketplace|groups|nhóm|events|sự kiện|memories|kỷ niệm|notifications|thông báo|sponsored|được tài trợ|suggested for you|gợi ý cho bạn|people you may know|những người bạn có thể biết|facebook|facebook unread|messenger unread)$/i.test(sender)) {
           return null;
         }
 
@@ -1519,10 +2046,77 @@ public enum WebViewScripts {
       var baselineReady = false;
       var firstListSeenAt = 0;
       var lastSuppressedAt = 0;
+      var lastUserScrollAt = 0;
       var maxTrackedConversations = 300;
       var maxSnippetsPerConversation = 25;
       var notifiedSnippetsByConv = Object.create(null);
       var trackedConvKeys = [];
+      var seenRowKeys = Object.create(null);
+
+      try {
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          var markUserScroll = function () { lastUserScrollAt = Date.now(); };
+          document.addEventListener('scroll', markUserScroll, true);
+          document.addEventListener('wheel', markUserScroll, { capture: true, passive: true });
+          document.addEventListener('keydown', function (ev) {
+            var k = ev && ev.key;
+            if (k === 'ArrowUp' || k === 'ArrowDown' || k === 'PageUp' || k === 'PageDown' || k === 'Home' || k === 'End') {
+              lastUserScrollAt = Date.now();
+            }
+          }, true);
+        }
+      } catch (_) {}
+
+      function isRowInScrolledContainer(row) {
+        try {
+          var cur = row && row.parentElement;
+          var depth = 0;
+          while (cur && depth < 10) {
+            if (typeof cur.scrollTop === 'number' && cur.scrollTop > 20) {
+              return true;
+            }
+            cur = cur.parentElement;
+            depth += 1;
+          }
+        } catch (_) {}
+        return false;
+      }
+
+      var pureOldTimestampRegex = /^(?:(?:[5-9]|[1-9]\d+)\s*(?:m|min|mins|minute|minutes|p|phút)(?:\s+(?:ago|trước))?|\d+\s*(?:h|hr|hrs|hour|hours|tiếng|giờ|d|day|days|ngày|w|wk|wks|week|weeks|tuần|mo|mos|month|months|tháng|y|yr|yrs|year|years|năm)(?:\s+(?:ago|trước))?|yesterday|hôm\s+qua|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)$/i;
+
+      function rowHasOldTimestamp(row) {
+        if (!row || typeof row.querySelectorAll !== 'function') return false;
+        // Inspect ONLY dedicated timestamp/leaf nodes (never message body text, so messages like
+        // "Giao hàng lúc 5h" or "Hẹn 10 phút nữa" are never mistaken for old conversation timestamps).
+        var nodes = row.querySelectorAll('time, [class*="time" i], [class*="date" i], span');
+        for (var i = 0; i < nodes.length && i < 20; i++) {
+          var n = nodes[i];
+          if (n.querySelector && n.querySelector('span, div, p')) continue;
+          var txt = String(n.textContent || '').replace(/^[·•|—–\-\s]+|[·•|—–\-\s]+$/g, '').trim();
+          if (!txt || txt.length > 24) continue;
+          if (pureOldTimestampRegex.test(txt)) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      function emitBaselineSeen(items) {
+        if (!items || items.length === 0) return;
+        var batch = [];
+        for (var i = 0; i < items.length && batch.length < 40; i++) {
+          var it = items[i];
+          if (!it || !it.sender) continue;
+          batch.push({
+            sender: it.sender,
+            body: it.snippet || '',
+            conversationKey: it.conversationId || it.conversationHref || it.rowKey || ''
+          });
+        }
+        if (batch.length > 0) {
+          post({ type: 'baselineSeen', items: batch });
+        }
+      }
 
       function normalizeSnippetForDedup(sender, snippet) {
         var cleaned = cleanTrailingTimestamp(snippet || '');
@@ -1581,21 +2175,36 @@ public enum WebViewScripts {
 
         var now = Date.now();
         var pendingNew = [];
+        var baselineBatch = [];
         var activeUnreadRowCount = 0;
+        var recentlyScrolled = lastUserScrollAt > 0 && (now - lastUserScrollAt) < 2000;
 
         for (var i = 0; i < rows.length; i++) {
           var row = rows[i];
+          var selected = isRowSelected(row);
           var status = detectRowUnread(row);
+          var info = (status.isUnread || selected) ? extractSenderAndSnippet(row) : null;
+
+          // Record currently open/selected rows as seen so switching away or scrolling back never re-notifies them.
+          if (selected && info && !isTransientStatusText(info.snippet)) {
+            var selectedNorm = normalizeSnippetForDedup(info.sender, info.snippet);
+            if (!hasNotifiedSnippet(info.rowKey, selectedNorm)) {
+              rememberNotifiedSnippet(info.rowKey, selectedNorm);
+              baselineBatch.push(info);
+            }
+            seenRowKeys[info.rowKey] = true;
+          }
+
           if (!status.isUnread) {
             // Preserve per-conversation snippet history across transient read/re-render flickers.
             continue;
           }
 
-          var info = extractSenderAndSnippet(row);
           if (!info) continue;
 
           var muted = isRowMuted(row);
           if (muted || info.isOutgoing) {
+            seenRowKeys[info.rowKey] = true;
             if (!isTransientStatusText(info.snippet)) {
               var suppressedNorm = normalizeSnippetForDedup(info.sender, info.snippet);
               if (!hasNotifiedSnippet(info.rowKey, suppressedNorm)) {
@@ -1611,12 +2220,29 @@ public enum WebViewScripts {
           activeUnreadRowCount += 1;
 
           if (isTransientStatusText(info.snippet)) {
+            seenRowKeys[info.rowKey] = true;
             // Ignore typing / active-now flicker without touching notified snippet history.
             continue;
           }
 
           var normSnippet = normalizeSnippetForDedup(info.sender, info.snippet);
+          var wasSeenBefore = Boolean(seenRowKeys[info.rowKey]);
+          seenRowKeys[info.rowKey] = true;
+
           if (!hasNotifiedSnippet(info.rowKey, normSnippet)) {
+            // Suppress previously-unseen old conversations revealed while scrolling the chat list
+            // or mounted below the top of the list (index 0 stays eligible for new messages even if
+            // the sidebar was left scrolled down without active scrolling).
+            var scrolledReveal = baselineReady && !wasSeenBefore && (
+              recentlyScrolled ||
+              (i >= 1 && isRowInScrolledContainer(row)) ||
+              (i >= 2 && rowHasOldTimestamp(row))
+            );
+            if (scrolledReveal) {
+              rememberNotifiedSnippet(info.rowKey, normSnippet);
+              baselineBatch.push(info);
+              continue;
+            }
             pendingNew.push({
               rowKey: info.rowKey,
               sender: info.sender,
@@ -1634,17 +2260,23 @@ public enum WebViewScripts {
           firstListSeenAt = now;
           for (var b = 0; b < pendingNew.length; b++) {
             rememberNotifiedSnippet(pendingNew[b].rowKey, pendingNew[b].normSnippet);
+            baselineBatch.push(pendingNew[b]);
           }
+          emitBaselineSeen(baselineBatch);
           return activeUnreadRowCount;
         }
 
         // Guard against multi-batch initial SPA hydration flooding many pre-existing unread rows.
-        if (now - firstListSeenAt < 1800 && pendingNew.length >= 3) {
+        if (now - firstListSeenAt < 2500 && pendingNew.length >= 3) {
           for (var h = 0; h < pendingNew.length; h++) {
             rememberNotifiedSnippet(pendingNew[h].rowKey, pendingNew[h].normSnippet);
+            baselineBatch.push(pendingNew[h]);
           }
+          emitBaselineSeen(baselineBatch);
           return activeUnreadRowCount;
         }
+
+        emitBaselineSeen(baselineBatch);
 
         for (var p = 0; p < pendingNew.length; p++) {
           var item = pendingNew[p];
@@ -2229,7 +2861,36 @@ public enum WebViewScripts {
         return false;
       }
 
+      var clientLastGestureAt = 0;
       if (typeof window.addEventListener === 'function') {
+        try {
+          var markClientGesture = function () { clientLastGestureAt = Date.now(); };
+          var cEvents = ['pointerdown', 'mousedown', 'mouseup', 'click', 'contextmenu', 'keydown', 'copy'];
+          for (var ce = 0; ce < cEvents.length; ce++) {
+            window.addEventListener(cEvents[ce], markClientGesture, true);
+          }
+        } catch (_) {}
+
+        window.addEventListener('__gvmc_clipboard_write__', function () {
+          var root = document.documentElement;
+          if (!root || typeof root.getAttribute !== 'function') return;
+          var raw = '';
+          try {
+            raw = root.getAttribute('data-gvmc-clipboard-relay') || '';
+          } finally {
+            try { root.removeAttribute('data-gvmc-clipboard-relay'); } catch (_) {}
+          }
+          if (!raw) return;
+          // Independent gesture check inside isolated .defaultClient world blocks spoofed DOM events
+          // dispatched by unsolicited background page scripts.
+          if (clientLastGestureAt === 0 || (Date.now() - clientLastGestureAt) > 6000) return;
+          try {
+            var payload = JSON.parse(raw);
+            if (!payload || payload.type !== 'clipboardWrite') return;
+            post(payload);
+          } catch (_) {}
+        });
+
         window.addEventListener('__gvmc_web_notification__', function () {
           try {
             var root = document.documentElement;
@@ -2391,9 +3052,9 @@ public enum WebViewScripts {
         try {
           var originalPermissionsQuery = navigator.permissions.query.bind(navigator.permissions);
           navigator.permissions.query = function (descriptor) {
-            if (descriptor && descriptor.name === 'notifications') {
+            if (descriptor && (descriptor.name === 'notifications' || descriptor.name === 'clipboard-write')) {
               return Promise.resolve({
-                name: 'notifications',
+                name: descriptor.name,
                 state: 'granted',
                 status: 'granted',
                 onchange: null,

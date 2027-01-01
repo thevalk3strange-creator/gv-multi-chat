@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import { BrowserWindow, Notification, app, nativeImage } from 'electron';
 import {
+  allowsUnreadSummaryFallback,
+  extractMessengerSenderAndBody,
+  shouldAllowFacebookOrMessengerNotification
+} from '../shared/facebookNotificationFilter';
+import {
   escapeXml,
   evaluateQuickReplySafety,
   type ConversationProbeResult
@@ -97,12 +102,24 @@ export class NotificationBridge {
     if (account.isMuted || this.deps.isAppFocused()) {
       return;
     }
+    if (
+      !shouldAllowFacebookOrMessengerNotification({
+        template: account.template,
+        accountName: account.name,
+        title,
+        body,
+        currentUrl
+      })
+    ) {
+      return;
+    }
     if (!this.shouldDeliver(account.id)) {
       return;
     }
 
-    const senderTitle = this.truncate(title.trim() || account.name, 160);
-    const cleanBody = this.truncate(body.trim() || 'New message received', 450);
+    const extracted = extractMessengerSenderAndBody(title, body, account.name);
+    const senderTitle = this.truncate(extracted.sender || account.name, 160);
+    const cleanBody = this.truncate(extracted.body || 'New message received', 450);
     const expectedOrigin = this.extractOrigin(currentUrl ?? account.urlString);
 
     this.deliver({
@@ -122,6 +139,9 @@ export class NotificationBridge {
     currentUrl: string | null
   ): void {
     if (newCount <= previousCount || account.isMuted || this.deps.isAppFocused()) {
+      return;
+    }
+    if (!allowsUnreadSummaryFallback(account.template)) {
       return;
     }
     if (!this.shouldDeliver(account.id)) {

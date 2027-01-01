@@ -69,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.appNapActivity = nil
         }
         viewModel?.stopBackgroundTasks()
+        viewModel?.notificationBridge.flushDedupStore()
         viewModel?.webViewPool.teardownAll()
     }
 }
@@ -155,6 +156,14 @@ struct GVMultiChatApp: App {
                     )
                 )
                 .keyboardShortcut("p", modifiers: [.command, .shift])
+
+                Toggle(
+                    "Facebook Feed & Story Notifications",
+                    isOn: Binding(
+                        get: { viewModel.allowFacebookNonMessageNotifications },
+                        set: { viewModel.setAllowFacebookNonMessageNotifications($0) }
+                    )
+                )
 
                 Button(
                     viewModel.selectedAccount?.allowBackgroundAudio == true
